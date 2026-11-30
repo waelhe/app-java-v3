@@ -717,6 +717,65 @@ class S3MediaStorageTest {
     }
 
     @Test
+    void r4_aFailingKeyListingStillRunsTheIndependentKeysBatchesThenReRaises() {
+        // R-2 (CodeRabbit full review 2026-11-30T18:45Z, round 4 — finding 2):
+        // a listing failure on ONE key no longer aborts the whole erasure.
+        // The other keys are independent — their versions still enumerate and
+        // their identifiers still ride the batched deletes — and only after
+        // those complete does the failure re-raise (the tombstone stays
+        // PURGE_PENDING for the resubmission sweep; re-deleting an
+        // already-deleted versionId is a no-op, so the partial progress is
+        // safe to build on). The bucket's versioning-status read itself stays
+        // an immediate stop (pinned by the unknown-status tests above).
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET,
+                    Duration.ofMinutes(15), neverOpens());
+            String firstKey = "listings/1/survives.jpg";
+            String failingKey = "listings/2/listing-fails.jpg";
+            String lastKey = "listings/3/survives-too.jpg";
+            when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
+                    .thenReturn(GetBucketVersioningResponse.builder()
+                            .status(BucketVersioningStatus.ENABLED).build());
+            when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class);
+                        if (failingKey.equals(request.prefix())) {
+                            throw software.amazon.awssdk.services.s3.model.S3Exception.builder()
+                                    .statusCode(500)
+                                    .message("injected listing failure")
+                                    .build();
+                        }
+                        String key = firstKey.equals(request.prefix()) ? firstKey : lastKey;
+                        return software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
+                                .versions(java.util.List.of(
+                                        software.amazon.awssdk.services.s3.model.ObjectVersion.builder()
+                                                .key(key).versionId("v-" + key).build()))
+                                .build();
+                    });
+            givenSuccessfulDeleteObjects();
+
+            org.assertj.core.api.Assertions
+                    .assertThatThrownBy(() -> storage.deleteObjects(
+                            java.util.List.of(firstKey, failingKey, lastKey)))
+                    .isInstanceOf(software.amazon.awssdk.services.s3.model.S3Exception.class)
+                    .hasMessageContaining("injected listing failure");
+
+            // The two independent keys' identifiers STILL rode the batched
+            // deletes before the re-raise — exactly one bounded batch.
+            var captor = org.mockito.ArgumentCaptor.forClass(
+                    software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
+            verify(client).deleteObjects(captor.capture());
+            var deletedKeys = captor.getAllValues().get(0).delete().objects().stream()
+                    .map(software.amazon.awssdk.services.s3.model.ObjectIdentifier::key)
+                    .toList();
+            org.assertj.core.api.Assertions.assertThat(deletedKeys)
+                    .as("the enumerable keys' identifiers ride the batched deletes despite the failing key")
+                    .containsExactlyInAnyOrder(firstKey, lastKey);
+        }
+    }
+
+    @Test
     void close_shutsDownPresignerAndClient() {
         S3Presigner presigner = org.mockito.Mockito.mock(S3Presigner.class);
         S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET, Duration.ofMinutes(15), neverOpens());

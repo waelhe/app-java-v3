@@ -56,6 +56,19 @@ import java.util.UUID;
  * cleanup scheduling window, plus the retry duration for incomplete
  * publications. The declared bound reflects that maximum so it can never
  * understate the payload's actual longest residency.</p>
+ *
+ * <p><b>R-3 (the full review 2026-11-30T18:45Z, round 4 — finding 3, owner
+ * gate #858):</b> the F-A5 bound is precise for <i>completed</i>
+ * publications — the EventPublicationCleanup sweep removes completed
+ * publications only. An <i>incomplete</i> publication (a consumer that
+ * keeps failing) has <b>no defined retention bound</b> under the current
+ * settings: the resubmission retry has no deadline, so the retry-duration
+ * term above is unbounded for this leg and this Javadoc does NOT claim a
+ * residency ceiling for incomplete publications. Whether that unbounded
+ * leg is acceptable documentation (option 1) or deserves a final
+ * time-bounded cleanup path with owner-decided conditions (option 2) is a
+ * REGISTERED owner decision (issue #858); the current behavior for
+ * completed publications is unchanged.</p>
  */
 public record AccountIdentityErased(
         UUID userId,

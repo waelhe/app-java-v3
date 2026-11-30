@@ -121,6 +121,27 @@ class MediaPurgeEnversMirrorsIntegrationTest {
                 "media-upload-staging/" + UUID.randomUUID(),
                 "image/jpeg", 64L, 1));
 
+        // R-nitpick (CodeRabbit full review 2026-11-30T18:45Z, round 4): the
+        // CONTROL rows — a DIFFERENT owner's asset and review media. Without
+        // them the mirror assertions below could not distinguish an
+        // owner-scoped erasure (the erasure path's own contract) from a
+        // wholesale table wipe: both readings agree when only one owner's
+        // rows exist. The other owner's rows and mirrors must survive the
+        // purge untouched.
+        UUID otherOwnerId = UUID.randomUUID();
+        UUID otherListingId = UUID.randomUUID();
+        UUID otherReviewId = UUID.randomUUID();
+        MediaAsset otherOwnerAsset = mediaAssetRepository.save(MediaAsset.create(
+                otherListingId, otherOwnerId,
+                "listings/" + otherListingId + "/mirrors.jpg",
+                "media-upload-staging/" + UUID.randomUUID(),
+                "image/jpeg", 96L, 1));
+        ReviewMedia otherOwnerReviewMedia = reviewMediaRepository.save(ReviewMedia.create(
+                otherReviewId, otherOwnerId,
+                "reviews/" + otherReviewId + "/mirrors.jpg",
+                "media-upload-staging/" + UUID.randomUUID(),
+                "image/jpeg", 48L, 1));
+
         // The witnesses: both mirrors exist before the purge.
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT count(*) FROM media_assets_aud WHERE provider_id = ?",
@@ -131,6 +152,17 @@ class MediaPurgeEnversMirrorsIntegrationTest {
                 "SELECT count(*) FROM review_media_aud WHERE uploader_id = ?",
                 Integer.class, ownerId))
                 .as("the seeded review-media's Envers mirror exists before the purge")
+                .isEqualTo(1);
+        // The control witnesses exist before the purge too.
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM media_assets_aud WHERE provider_id = ?",
+                Integer.class, otherOwnerId))
+                .as("the OTHER owner's asset Envers mirror exists before the purge")
+                .isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM review_media_aud WHERE uploader_id = ?",
+                Integer.class, otherOwnerId))
+                .as("the OTHER owner's review-media Envers mirror exists before the purge")
                 .isEqualTo(1);
         Long assetVersionBefore = jdbcTemplate.queryForObject(
                 "SELECT version FROM media_assets WHERE id = ?", Long.class, asset.getId());
@@ -166,5 +198,28 @@ class MediaPurgeEnversMirrorsIntegrationTest {
                 Integer.class, ownerId))
                 .as("the erased subject's review_media_aud mirror left with the PURGED state")
                 .isZero();
+
+        // The control verdicts (R-nitpick): the OTHER owner's rows, status,
+        // and mirrors all survive — the erasure is OWNER-SCOPED, not a
+        // wholesale table wipe (the two readings the single-owner seeding
+        // could not tell apart).
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM media_assets_aud WHERE provider_id = ?",
+                Integer.class, otherOwnerId))
+                .as("the OTHER owner's media_assets_aud mirror survives the target owner's purge")
+                .isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM review_media_aud WHERE uploader_id = ?",
+                Integer.class, otherOwnerId))
+                .as("the OTHER owner's review_media_aud mirror survives the target owner's purge")
+                .isEqualTo(1);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM media_assets WHERE id = ?", String.class, otherOwnerAsset.getId()))
+                .as("the OTHER owner's asset stays UPLOADED — owner-scoped erasure")
+                .isEqualTo("UPLOADED");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM review_media WHERE id = ?", String.class, otherOwnerReviewMedia.getId()))
+                .as("the OTHER owner's review media stays UPLOADED — owner-scoped erasure")
+                .isEqualTo("UPLOADED");
     }
 }

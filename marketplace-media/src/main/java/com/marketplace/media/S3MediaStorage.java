@@ -3,6 +3,8 @@ package com.marketplace.media;
 import com.marketplace.shared.api.BadRequestException;
 import com.marketplace.shared.api.ConflictException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.ResponseBytes;
@@ -74,6 +76,8 @@ import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
  * computation, never a network call.
  */
 final class S3MediaStorage implements AutoCloseable {
+
+    private static final Logger log = LoggerFactory.getLogger(S3MediaStorage.class);
 
     private final S3Presigner presigner;
     private final S3Client client;
@@ -372,10 +376,34 @@ final class S3MediaStorage implements AutoCloseable {
         // Finish enumerating one key before issuing deletes for its versions.
         // This avoids shifting that key's pagination while still batching
         // identifiers across keys up to the service's 1,000-item ceiling.
+        //
+        // R-2 (CodeRabbit full review 2026-11-30T18:45Z, round 4 — finding 2):
+        // a listing failure on ONE key no longer aborts the whole erasure —
+        // the other keys are independent (each key's versions are its own), so
+        // their enumeration continues, the accumulated batches are issued, and
+        // ONLY THEN does the failure re-raise (the tombstone stays
+        // PURGE_PENDING and the resubmission sweep retries — re-deleting an
+        // already-deleted versionId is a no-op, so the partial progress is
+        // safe to build on). The bucket's versioning-status read above stays
+        // an immediate stop: it is the capability check on which every key
+        // leg depends, not per-key state.
         java.util.List<ObjectIdentifier> pendingBatch = new java.util.ArrayList<>(
                 DELETE_OBJECTS_MAX_KEYS_PER_REQUEST);
+        RuntimeException listingFailure = null;
         for (String key : keys) {
-            java.util.List<ObjectIdentifier> versions = listAllVersionsAndMarkers(key);
+            java.util.List<ObjectIdentifier> versions;
+            try {
+                versions = listAllVersionsAndMarkers(key);
+            } catch (RuntimeException ex) {
+                if (listingFailure == null) {
+                    listingFailure = ex;
+                }
+                log.error("S3 version listing failed for key {} — continuing with the "
+                                + "remaining keys, the batched deletes, and the final re-raise "
+                                + "(the rows stay PURGE_PENDING for the retry)",
+                        key, ex);
+                continue;
+            }
             for (ObjectIdentifier identifier : versions) {
                 pendingBatch.add(identifier);
                 if (pendingBatch.size() == DELETE_OBJECTS_MAX_KEYS_PER_REQUEST) {
@@ -386,6 +414,9 @@ final class S3MediaStorage implements AutoCloseable {
         }
         if (!pendingBatch.isEmpty()) {
             deleteIdentifierBatches(pendingBatch);
+        }
+        if (listingFailure != null) {
+            throw listingFailure;
         }
     }
 

@@ -142,6 +142,29 @@ if [[ "$BOOTSTRAP" -eq 0 ]]; then
     echo "FAIL: .mvn/wrapper/maven-wrapper.properties carries uncommitted modifications — the baseline phase restores it from the index and would destroy them. Commit or stash the file first."
     exit 1
   fi
+  # R-1 (CodeRabbit full review 2026-11-30T18:45Z, round 4 — finding 1): the
+  # interruption cleanup, armed AFTER the guard and BEFORE the wrapper prep —
+  # exactly the window in which the tree gets detached at $LATEST_TAG with a
+  # modified wrapper file and the dump test class in place. A SIGINT/SIGTERM
+  # (or any early exit) mid-phase used to leave exactly that state: the two
+  # existing restorations only run on the scripted success/failure legs. The
+  # EXIT trap makes the cleanup run on EVERY exit path from here on (the
+  # current phase below inherits it); the INT/TERM handlers terminate the
+  # script (exit 130/143) so the EXIT trap fires for them too. The cleanup is
+  # IDEMPOTENT (checkout -- of a tracked file, rm -f, checkout of the
+  # recorded branch head) and keeps the two in-script restorations: they run
+  # EARLIER on their legs and the trap's repeat is a no-op by construction.
+  # $CURRENT_SHA is captured before any checkout moves the tree, so the trap
+  # restores the branch head even when the interrupt lands while detached at
+  # the baseline tag.
+  graphql_compat_cleanup() {
+    git checkout -q -- .mvn/wrapper/maven-wrapper.properties || true
+    remove_dump_test
+    git checkout -q "$CURRENT_SHA" || true
+  }
+  trap graphql_compat_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   git checkout -q "$LATEST_TAG"
   prepare_baseline_maven_wrapper "$ROOT_DIR/.mvn/wrapper/maven-wrapper.properties"
   write_dump_test
