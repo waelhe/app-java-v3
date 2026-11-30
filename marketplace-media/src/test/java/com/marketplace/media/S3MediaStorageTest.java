@@ -339,7 +339,12 @@ class S3MediaStorageTest {
         // Exactly 1,000 keys ride ONE call (the ceiling is inclusive), and a
         // key collected twice (an original re-listed under the same object
         // key) is deduped first — the service rejects a request holding the
-        // same key twice.
+        // same key twice. R-nitpick-2 (CodeRabbit full review 2026-11-30T23:12Z,
+        // round 7): the input now holds 1,000 UNIQUE keys after the dedup
+        // (999 + the added posts/999 + the duplicated first), so the single
+        // call is pinned at the FULL ceiling with the duplicate gone — the
+        // 1,001-unique-keys test below keeps proving the second batch's
+        // start.
         try (S3Presigner presigner = realPresigner()) {
             S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET, Duration.ofMinutes(15), neverOpens());
             givenUnversionedBucket();
@@ -349,6 +354,7 @@ class S3MediaStorageTest {
             for (int i = 0; i < 999; i++) {
                 thousand.add("posts/" + i + "/img.jpg");
             }
+            thousand.add("posts/999/img.jpg"); // the 1,000th unique key
             thousand.add("posts/0/img.jpg"); // a duplicate of the first
             storage.deleteObjects(thousand);
 
@@ -358,8 +364,9 @@ class S3MediaStorageTest {
                     software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
             verify(client).deleteObjects(captor.capture());
             org.assertj.core.api.Assertions.assertThat(captor.getValue().delete().objects())
-                    .as("the duplicate never reaches the wire")
-                    .hasSize(999);
+                    .as("the duplicate never reaches the wire and the full 1,000-key "
+                            + "ceiling rides exactly one call")
+                    .hasSize(1_000);
         }
     }
 

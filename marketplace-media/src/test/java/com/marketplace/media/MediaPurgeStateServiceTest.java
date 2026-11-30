@@ -132,6 +132,19 @@ class MediaPurgeStateServiceTest {
                 eq("UPDATE review_media SET status = 'PURGED', version = version + 1 "
                         + "WHERE uploader_id = ? AND id IN (?) AND status = 'PURGE_PENDING'"),
                 aryEq(new Object[]{userId, reviewMediaId}));
+
+        // R-nitpick-1 (CodeRabbit full review 2026-11-30T23:12Z, round 7): the
+        // two mirror DELETE statements carry the SAME owner and the SAME
+        // captured-batch identifiers as the base-table UPDATEs above — the
+        // 833-05 law's delete-side parameters now pinned beside them (the
+        // mirrors die scoped to exactly this batch, never a broad subject
+        // sweep).
+        verify(jdbcTemplate).update(
+                eq("DELETE FROM media_assets_aud WHERE provider_id = ? AND id IN (?,?)"),
+                aryEq(new Object[]{userId, assetOne, assetTwo}));
+        verify(jdbcTemplate).update(
+                eq("DELETE FROM review_media_aud WHERE uploader_id = ? AND id IN (?)"),
+                aryEq(new Object[]{userId, reviewMediaId}));
     }
 
     @Test
