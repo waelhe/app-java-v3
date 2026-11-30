@@ -215,11 +215,11 @@ class MediaPurgeEnversMirrorsIntegrationTest {
                 .isEqualTo(1);
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT status FROM media_assets WHERE id = ?", String.class, otherOwnerAsset.getId()))
-                .as("the OTHER owner's asset stays UPLOADED — owner-scoped erasure")
-                .isEqualTo("UPLOADED");
+                .as("the OTHER owner's asset stays PENDING_UPLOAD (its initial state) — owner-scoped erasure")
+                .isEqualTo("PENDING_UPLOAD");
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT status FROM review_media WHERE id = ?", String.class, otherOwnerReviewMedia.getId()))
-                .as("the OTHER owner's review media stays UPLOADED — owner-scoped erasure")
-                .isEqualTo("UPLOADED");
+                .as("the OTHER owner's review media stays PENDING_UPLOAD (its initial state) — owner-scoped erasure")
+                .isEqualTo("PENDING_UPLOAD");
     }
 }
