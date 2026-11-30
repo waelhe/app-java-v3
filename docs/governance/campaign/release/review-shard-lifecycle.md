@@ -34,10 +34,25 @@ The earlier 2026-11-01 alignment to `1fcb6b87` (the then-current main tip after 
 **Gap-closure + gitleaks-closure re-alignment — 2026-11-22:**
 
 - `main` advanced to `9b5e29af` (owner merged #839); the candidate merged it (head `5da24546`), and all six shards were re-cut on that base with per-path blobs at candidate head.
-- The union of the six partitions had covered only **541/568** paths — a measured 27-path partition gap (pre-existing design gap, list preserved in the campaign evidence). The gap was closed by affinity redistribution within the 100-file cap: the six shards now carry **100 / 100 / 98 / 89 / 91 / 100** paths; the union is again **568/568** with zero missing, zero extra, zero overlap, and per-path blobs identical to the candidate head.
+- The union of the six partitions had covered only **541/568** paths — a measured 27-path partition gap (pre-existing design gap, list preserved in the campaign evidence). The gap was closed by affinity redistribution within the 100-file cap: the six shards then carried **100 / 100 / 98 / 89 / 91 / 100** paths.
+  - **Correction 2026-11-30 (arithmetic + measurement):** the original line here concluded "the union is again 568/568 with zero missing, zero extra, zero overlap" — that conclusion contradicted the line's own arithmetic: the six sizes sum to **578**, so a 568-path union implies **10 doubly-carried paths**, and the "zero overlap" claim was an arithmetic artifact, not a verified fact. The live 2026-11-30 measurement (section below) confirms the partition overlap as a real, present defect of the same shape.
 - The 2026-11-01 shard-05 re-cut of the previous wave was pushed to a wrong branch name (missing the `-w4` suffix): PR #810 kept a stale head on the old base until the 2026-11-22 correction (push to the correct `-w4` ref; the no-suffix ref restored to its own PR #798 recorded head).
 - The re-cut commits put first-parent diff hunks under the Build job's gitleaks step that the candidate's own merge-tested scan ranges had never walked: the `#807` re-cut fired the pseudonymization fixture (already exempted in the candidate's `.gitleaks.toml`, main's copy on the shard lacked the exemption) and exposed the one remaining unexempted fixture of the same family — the mail-journey IT house password (entropy 4.21 above the 4.0 high-fail threshold). Root fix per the round-9 closed-family precedent: commit `181ddc32` on the integration branch adds the exact-declaration allow entry (adversarially probed: appended-key, different-value and second-literal lines stay detected). Candidate head is now `181ddc32`; the ONE shard whose partition intersects the fix (`.gitleaks.toml` rides shard 01) was re-cut at `c8b33abb`; the other five keep heads and blobs. Full verification after the re-cut: all six shards' per-path blobs equal `181ddc32`, union 568/568.
-- Fresh CodeRabbit reviews remain required on the current shard heads: #806@c8b33abb and #807–#811@their 2026-11-22 heads. The provider was rate-limited across both the 09:50–10:20Z and 15:18–15:53Z request cycles (measured: every request answered "Review rate limited"); the next trigger windows follow the ≥75-minute rule after the latest rejection.
+- Fresh CodeRabbit reviews remain required for the current shard heads: #806@c8b33abb and #807–#811@their 2026-11-22 heads. The provider was rate-limited across both the 09:50–10:20Z and 15:18–15:53Z request cycles (measured: every request answered "Review rate limited"); the next trigger windows follow the ≥75-minute rule after the latest rejection.
+
+**Partition-overlap measurement — 2026-11-30 (GitHub live, adversarial review of this documentation PR):**
+
+- The six current shard heads (re-cut at candidate `a57a5d238f` on 2026-11-25): #806@`5b44bc87d0`, #807@`a38839a9be`, #808@`0712881746`, #809@`aa5c8ad38a`, #810@`de0c7668d5`, #811@`777f0b49d9` — all six bases exactly `main@9b5e29afd0` (the alignment requirement holds).
+- Measured sizes: **100 / 100 / 100 / 89 / 92 / 100** (sum **581**). The union is **571 distinct paths** — exactly the candidate #787's current 571 changed paths at the current head `a57a5d238f` (the 568 of the 2026-11-13/22 snapshots is the dated count of those days): **zero missing, zero extra**.
+- **However, 10 paths are carried by TWO shards each** (sum 581 − union 571 = 10):
+  - `.github/workflows/ci.yml`
+  - `docs/agent-handoffs/agent-1-roots.csv`, `agent-2-roots.csv`, `agent-3-roots.csv`
+  - `docs/governance/campaign/saleor-458-root-inventory.csv`
+  - `docs/governance/campaign/sdl/P2/a2-typed-attributes-read.graphqls`, `a2b-attributes-read.graphqls`, `b4-a-categories-read.graphqls`
+  - `docs/governance/plans/saleor-contract-divergences.csv`
+  - `docs/governance/plans/saleor-source-pins.json`
+- **Consequence (fail-closed):** `.ci/check_coderabbit_review_coverage.py` rejects any path covered by more than one CodeRabbit shard (`"path covered by more than one CodeRabbit shard"`), so a coverage-manifest verification on the CURRENT partition cannot pass regardless of which reviews land — requesting shard reviews on these heads would waste the serial review quota.
+- **Required action before the endgame:** one more re-cut of the six shards redistributing each of the 10 doubly-carried paths to EXACTLY ONE shard (all stay within the 100-file cap; every shard keeps base `main@9b5e29afd0` and per-path blobs identical to the candidate head), THEN request the six fresh shard reviews on the zero-overlap heads, THEN write the manifest from the six actual review IDs.
 
 
  
