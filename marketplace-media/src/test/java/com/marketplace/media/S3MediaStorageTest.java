@@ -776,6 +776,81 @@ class S3MediaStorageTest {
     }
 
     @Test
+    void r5_aFailedBatchStillAttemptsTheNextBatchesVersionsThenReRaises() {
+        // R-5 (CodeRabbit full review 2026-11-30T20:38Z, round 5 — finding 3):
+        // the flush-level resilience. An ENABLED bucket: the first key rides
+        // EXACTLY the 1,000-identifier batch ceiling, that batch fails all
+        // three of its own per-batch attempts — and the erasure still
+        // continues: the second key's version (the 1,001st identifier) STILL
+        // gets its delete attempt, and only then does the first batch's
+        // failure re-raise (the rows stay PURGE_PENDING for the retry;
+        // re-deleting an already-deleted versionId is a no-op).
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET,
+                    Duration.ofMinutes(15), neverOpens());
+            String thousandVersionKey = "listings/1/thousand-versions.jpg";
+            String singleVersionKey = "listings/2/the-1001st-version.jpg";
+            when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
+                    .thenReturn(GetBucketVersioningResponse.builder()
+                            .status(BucketVersioningStatus.ENABLED).build());
+            java.util.List<software.amazon.awssdk.services.s3.model.ObjectVersion> thousandVersions =
+                    new java.util.ArrayList<>(1_000);
+            for (int i = 0; i < 1_000; i++) {
+                thousandVersions.add(software.amazon.awssdk.services.s3.model.ObjectVersion.builder()
+                        .key(thousandVersionKey).versionId("v-" + i).build());
+            }
+            when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class);
+                        if (thousandVersionKey.equals(request.prefix())) {
+                            return software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
+                                    .versions(thousandVersions)
+                                    .build();
+                        }
+                        return software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
+                                .versions(java.util.List.of(
+                                        software.amazon.awssdk.services.s3.model.ObjectVersion.builder()
+                                                .key(singleVersionKey).versionId("v-1001st").build()))
+                                .build();
+                    });
+            // The first batch's three attempts all fail; the FOURTH call —
+            // the 1,001st version's own batch — succeeds. (The builder chain's
+            // static type is the parent AwsServiceException — the runtime
+            // object is the S3Exception the mock throws.)
+            software.amazon.awssdk.awscore.exception.AwsServiceException batchFailure =
+                    software.amazon.awssdk.services.s3.model.S3Exception.builder()
+                            .statusCode(500)
+                            .message("injected batch failure")
+                            .build();
+            when(client.deleteObjects(any(software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class)))
+                    .thenThrow(batchFailure, batchFailure, batchFailure)
+                    .thenReturn(software.amazon.awssdk.services.s3.model.DeleteObjectsResponse.builder().build());
+
+            org.assertj.core.api.Assertions
+                    .assertThatThrownBy(() -> storage.deleteObjects(
+                            java.util.List.of(thousandVersionKey, singleVersionKey)))
+                    .isInstanceOf(software.amazon.awssdk.services.s3.model.S3Exception.class)
+                    .hasMessageContaining("injected batch failure");
+
+            // Exactly four attempts: the failed batch's three retries plus
+            // the 1,001st version's own attempt — which carried exactly the
+            // single identifier of the second key.
+            var attempts = org.mockito.ArgumentCaptor.forClass(
+                    software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
+            verify(client, org.mockito.Mockito.times(4)).deleteObjects(attempts.capture());
+            var lastAttempt = attempts.getAllValues().get(3);
+            org.assertj.core.api.Assertions.assertThat(lastAttempt.delete().objects())
+                    .as("the 1,001st version's delete attempt still happens despite the failed first batch")
+                    .hasSize(1);
+            org.assertj.core.api.Assertions.assertThat(lastAttempt.delete().objects().get(0).key())
+                    .isEqualTo(singleVersionKey);
+            org.assertj.core.api.Assertions.assertThat(lastAttempt.delete().objects().get(0).versionId())
+                    .isEqualTo("v-1001st");
+        }
+    }
+
+    @Test
     void close_shutsDownPresignerAndClient() {
         S3Presigner presigner = org.mockito.Mockito.mock(S3Presigner.class);
         S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET, Duration.ofMinutes(15), neverOpens());

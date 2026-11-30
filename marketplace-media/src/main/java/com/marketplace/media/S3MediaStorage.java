@@ -387,16 +387,23 @@ final class S3MediaStorage implements AutoCloseable {
         // safe to build on). The bucket's versioning-status read above stays
         // an immediate stop: it is the capability check on which every key
         // leg depends, not per-key state.
+        //
+        // R-5 (CodeRabbit full review 2026-11-30T20:38Z, round 5 — finding 3):
+        // the same resilience at the FLUSH level — a failed batch (after its
+        // own three per-batch attempts inside deleteIdentifierBatches) is
+        // recorded and the erasure continues: the remaining keys still
+        // enumerate and their batches still issue, and the first recorded
+        // failure re-raises after everything has been attempted.
         java.util.List<ObjectIdentifier> pendingBatch = new java.util.ArrayList<>(
                 DELETE_OBJECTS_MAX_KEYS_PER_REQUEST);
-        RuntimeException listingFailure = null;
+        RuntimeException erasureFailure = null;
         for (String key : keys) {
             java.util.List<ObjectIdentifier> versions;
             try {
                 versions = listAllVersionsAndMarkers(key);
             } catch (RuntimeException ex) {
-                if (listingFailure == null) {
-                    listingFailure = ex;
+                if (erasureFailure == null) {
+                    erasureFailure = ex;
                 }
                 log.error("S3 version listing failed for key {} — continuing with the "
                                 + "remaining keys, the batched deletes, and the final re-raise "
@@ -407,17 +414,39 @@ final class S3MediaStorage implements AutoCloseable {
             for (ObjectIdentifier identifier : versions) {
                 pendingBatch.add(identifier);
                 if (pendingBatch.size() == DELETE_OBJECTS_MAX_KEYS_PER_REQUEST) {
-                    deleteIdentifierBatches(pendingBatch);
+                    erasureFailure = flushPendingBatch(pendingBatch, erasureFailure);
                     pendingBatch.clear();
                 }
             }
         }
         if (!pendingBatch.isEmpty()) {
-            deleteIdentifierBatches(pendingBatch);
+            erasureFailure = flushPendingBatch(pendingBatch, erasureFailure);
         }
-        if (listingFailure != null) {
-            throw listingFailure;
+        if (erasureFailure != null) {
+            throw erasureFailure;
         }
+    }
+
+    /**
+     * R-5: issues one accumulated batch, recording (not propagating) its
+     * failure so the erasure continues with the remaining keys and batches;
+     * the FIRST recorded failure re-raises after the caller finishes every
+     * attempt (the rows stay PURGE_PENDING — the resubmission retry builds on
+     * the partial progress safely, re-deleting an already-deleted versionId
+     * is a no-op).
+     */
+    private RuntimeException flushPendingBatch(java.util.List<ObjectIdentifier> batch,
+                                                RuntimeException failure) {
+        try {
+            deleteIdentifierBatches(batch);
+        } catch (RuntimeException ex) {
+            log.error("S3 batched delete failed for {} identifiers — continuing the erasure; "
+                            + "the failure re-raises after the remaining keys and batches "
+                            + "(the rows stay PURGE_PENDING for the retry)",
+                    batch.size(), ex);
+            return failure != null ? failure : ex;
+        }
+        return failure;
     }
 
     private java.util.List<ObjectIdentifier> listAllVersionsAndMarkers(String exactKey) {
