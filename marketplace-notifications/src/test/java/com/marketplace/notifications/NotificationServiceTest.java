@@ -830,6 +830,44 @@ class NotificationServiceTest {
     }
 
     @Test
+    void legacyNullOccurrenceDeliveryDeclinesTheKeyToTheTransportFallback() {
+        // CodeRabbit full review on 41b2432ac5 (finding 3) + the R6 law:
+        // publications persisted BEFORE this PR widened the community events
+        // deserialize commentId/reactionId as null on a registry replay. A
+        // null occurrence id must NEVER be stringified into the key —
+        // "…-null" would collapse distinct legacy occurrences into one
+        // false shared identity. The delivery declines the caller key
+        // entirely and the transport's fallback content fingerprint applies,
+        // exactly the pre-widening behavior those publications were first
+        // sent under.
+        NotificationRepository repository = mock(NotificationRepository.class);
+        BookingParticipantProvider bookingProvider = mock(BookingParticipantProvider.class);
+        PaymentIntentLookupPort paymentIntentLookupPort = mock(PaymentIntentLookupPort.class);
+        CurrentUserProvider currentUserProvider = mock(CurrentUserProvider.class);
+        UserLookupPort userLookupPort = mockUserLookup();
+        com.marketplace.shared.email.EmailSender emailService = mock(com.marketplace.shared.email.EmailSender.class);
+        NotificationService service = createService(repository, bookingProvider, paymentIntentLookupPort,
+                currentUserProvider, userLookupPort, Optional.empty(), Optional.of(emailService));
+
+        UUID postId = create(UUID.class);
+
+        // the law itself: a null occurrence id declines the key outright
+        assertThat(NotificationService.deliveryKey("POST_COMMENTED", PROVIDER_ID, (Object) null)).isNull();
+        assertThat(NotificationService.deliveryKey("POST_COMMENTED", PROVIDER_ID, postId, (Object) null)).isNull();
+        assertThat(NotificationService.deliveryKey("POST_COMMENTED", PROVIDER_ID, postId)).isNotNull();
+
+        // the two widened event legs behave the same through the full path
+        service.onPostCommented(postId, null, PROVIDER_ID);
+        service.onPostReacted(postId, null, PROVIDER_ID);
+
+        org.mockito.ArgumentCaptor<String> deliveryKeys =
+                org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(emailService, times(2)).send(anyString(), anyString(), anyString(), anyMap(),
+                deliveryKeys.capture());
+        assertThat(deliveryKeys.getAllValues()).containsExactly(null, null);
+    }
+
+    @Test
     void onPostCommentedAlertsThePostAuthorOnEveryDefaultChannel() {
         // L42 (neighborhood community plan §5): the recipient is the post's
         // author id — the users.id space, the same seam onLeadReceived uses.

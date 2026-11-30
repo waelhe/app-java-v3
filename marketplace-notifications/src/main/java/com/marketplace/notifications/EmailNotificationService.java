@@ -64,6 +64,20 @@ public class EmailNotificationService {
      * the provider's idempotency distinguishes two distinct occurrences that
      * render identically. Callers without a natural occurrence key keep the
      * legacy overload (the transport's fallback fingerprint).
+     *
+     * <p><b>Current payload policy (fail-closed, documented — owner gate
+     * #857 open):</b> the key stays stable across redelivery attempts while
+     * the payload (recipient address resolved per attempt, subject,
+     * variables) must ALSO stay stable — the transport's documented
+     * contract is "stable occurrence key AND stable payload"; a payload
+     * drift on the same key is rejected by the provider with 409 until
+     * its bounded retention window expires, which keeps the failure
+     * explicit rather than silently re-keying or silently re-delivering
+     * a changed payload. Whether this layer should instead re-key when the
+     * payload changes is a REGISTERED owner decision (issue #857, the
+     * CodeRabbit full review on 41b2432ac5, finding 2): pin-payload vs
+     * key-follows-payload is a product-policy fork this method does not
+     * decide unilaterally.</p>
      */
     public void sendEmail(UUID userId, String subject, String template, Map<String, Object> variables,
                           String deliveryKey) {

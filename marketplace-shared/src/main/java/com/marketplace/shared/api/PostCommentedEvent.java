@@ -26,6 +26,15 @@ import java.util.UUID;
  * {@code postAuthorId} and skips the notification when they match. A
  * publisher-side skip would have made the registry blind to self-comments
  * for no consumer's benefit.
+ *
+ * <p><b>Legacy registry replays deserialize {@code commentId} as null</b>
+ * (this PR widened the record; publications persisted before the widening
+ * carry the older three-field shape). The notifications side never
+ * stringifies that null into an email delivery key — a null occurrence id
+ * declines the caller key and the transport's fallback content fingerprint
+ * applies, exactly the pre-widening behavior (see
+ * {@code NotificationService.deliveryKey}; the R6 law "never a null
+ * stringified into the key").</p>
  */
 public record PostCommentedEvent(
         UUID postId,

@@ -1062,10 +1062,29 @@ public class NotificationService {
      * dispute deliveries included) composes the ONE house format —
      * "marketplace-email-<TYPE>-<recipient>-<occurrence ids>" — instead of
      * each class re-deriving its own.
+     *
+     * <p><b>Never a null stringified into the key</b> — the R6 law, now
+     * enforced HERE instead of per call site. A null occurrence id marks a
+     * publication that predates the field's widening (a legacy registry
+     * replay — the deserializer leaves the added id null, e.g. the
+     * {@code commentId}/{@code reactionId} this same PR added to the
+     * community events). Stringifying the null would collapse DISTINCT
+     * legacy occurrences into one false shared identity ("…-null"), so the
+     * method declines the caller key entirely: the caller sends NO key and
+     * the transport's fallback content fingerprint applies — exactly the
+     * pre-widening behavior those publications were first sent under
+     * (CodeRabbit full review on 41b2432ac5, finding 3: derive/exclude/
+     * defer — exclusion chosen; deriving a distinctive identity from the
+     * legacy event is impossible by mechanism (the data never carried the
+     * id), and deferral would drop legacy emails outright — a
+     * regression).</p>
      */
     public static String deliveryKey(String type, UUID recipientId, Object... occurrenceIds) {
         StringBuilder key = new StringBuilder("marketplace-email-").append(type).append('-').append(recipientId);
         for (Object id : occurrenceIds) {
+            if (id == null) {
+                return null;
+            }
             key.append('-').append(id);
         }
         return key.toString();
