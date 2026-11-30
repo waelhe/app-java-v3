@@ -84,6 +84,14 @@ import static test.config.AuthorizationServerFixture.TOKEN_PATH;
         "marketplace.security.oauth2.client.redirect-uris=" + REDIRECT_URI,
         // The b-2(b) secret channel for the erasure chain — a test value.
         "marketplace.security.pseudonymization.subject-hmac-key=it-pseudonymization-key",
+        // R-6 (the full review 2026-11-30T21:53Z): pin the storage endpoint
+        // EMPTY so the outage leg stays deterministic EVEN IF the CI or the
+        // developer shell exports MEDIA_S3_* — the application.yml binds
+        // marketplace.media.storage.endpoint from ${MEDIA_S3_ENDPOINT:}, so
+        // an exported var would configure the channel and turn the
+        // ServiceUnavailableException leg into a real network call. The
+        // test profile's blank-env assumption becomes an explicit invariant.
+        "marketplace.media.storage.endpoint=",
 })
 @ActiveProfiles("test")
 @Testcontainers(disabledWithoutDocker = true)

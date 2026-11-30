@@ -68,10 +68,14 @@ regexes = [
   # (the standing pseudonymization test-key precedent the file's own comment
   # names — AccountPseudonymizationIntegrationTest's env-bound shape). The
   # scan surface is all-refs (fetch-depth:0), so the archived branch's
-  # fixture poisons every NEW PR's gitleaks gate; the complete-statement
-  # anchor (line start to the statement-terminating quote+paren) exempts
-  # exactly that fixture line — anything appended to the line, or any other
-  # line in the file, or anywhere else, stays DETECTED. The key value
-  # itself is a hyphenated test label, not a credential shape.
-  '''^\s*"marketplace\.security\.pseudonymization\.subject-hmac-key=b4-supply-pseudonymization-key",?\s*$'''
+  # fixture poisons every NEW PR's gitleaks gate; the complete-line anchor
+  # (line start to the ACTUAL line ending — the statement-internal quote+
+  # COMMA the archived line carries, verified 2026-11-30 on c1138ea7's
+  # UncoveredRootsSupplyIntegrationTest:92; the statement's closing paren
+  # lives on a LATER line, it is not part of this line) exempts exactly
+  # that fixture line — anything appended to the line, or the same line
+  # without its comma, or any other line in the file, or anywhere else,
+  # stays DETECTED. The key value itself is a hyphenated test label, not a
+  # credential shape.
+  '''^\s*"marketplace\.security\.pseudonymization\.subject-hmac-key=b4-supply-pseudonymization-key",\s*$'''
 ]
