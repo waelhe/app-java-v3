@@ -131,6 +131,17 @@ remove_dump_test() {
 
 # ------------------------------------------------------------- baseline phase
 if [[ "$BOOTSTRAP" -eq 0 ]]; then
+  # F-A1 (CodeRabbit full review 2026-11-30): the baseline phase restores the
+  # wrapper file from the INDEX on BOTH its success and failure paths (the two
+  # `git checkout -q -- .mvn/wrapper/maven-wrapper.properties` sites below).
+  # A locally modified, uncommitted wrapper file would be silently overwritten
+  # by either restore — the run must refuse up front (fail-closed, the house
+  # gate posture) instead of destroying the developer's uncommitted work.
+  if ! git diff --quiet -- .mvn/wrapper/maven-wrapper.properties \
+          || ! git diff --cached --quiet -- .mvn/wrapper/maven-wrapper.properties; then
+    echo "FAIL: .mvn/wrapper/maven-wrapper.properties carries uncommitted modifications — the baseline phase restores it from the index and would destroy them. Commit or stash the file first."
+    exit 1
+  fi
   git checkout -q "$LATEST_TAG"
   prepare_baseline_maven_wrapper "$ROOT_DIR/.mvn/wrapper/maven-wrapper.properties"
   write_dump_test

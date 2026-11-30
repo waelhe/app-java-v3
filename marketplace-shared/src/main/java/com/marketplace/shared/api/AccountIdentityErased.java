@@ -46,7 +46,16 @@ import java.util.UUID;
  * deleted by that sweep, bounding the payload's post-erasure residency to
  * the 7-day window plus the retry duration. The value is declared here and
  * enforced by the existing cleanup job — changing it is a settings decision
- * (the sweep's Duration), not a payload change.</p>
+ * (the sweep's Duration), not a payload change.
+ *
+ * <p><b>F-A5 (the full review 2026-11-30) — the documented ceiling is the
+ * MAXIMUM residency:</b> the sweep runs daily at 03:00 UTC over completed
+ * publications older than 7 days, so a completed publication can sit in the
+ * archive up to 7 days PLUS up to one extra day before the next sweep
+ * reaches it — the ceiling is 7 days, one additional day at most for the
+ * cleanup scheduling window, plus the retry duration for incomplete
+ * publications. The declared bound reflects that maximum so it can never
+ * understate the payload's actual longest residency.</p>
  */
 public record AccountIdentityErased(
         UUID userId,

@@ -25,7 +25,7 @@ import java.util.Optional;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
@@ -97,7 +97,11 @@ class ProductMediaJourneyIntegrationTest {
         // journey died at its second step).
         when(providerLookupPort.findByUserId(ownerId))
                 .thenReturn(Optional.of(new ProviderSummary(providerId, "P", "VERIFIED", ownerId)));
-        when(storage.verifyUploaded(anyString(), anyString(), eq(1024L))).thenReturn(true);
+        // Nitpick (CodeRabbit full review 2026-11-30): the old
+        // verifyUploaded stub is REPLACED by the journey's own explicit
+        // copyVerifiedObject verification below — the staging path's
+        // anti-forgery gate is the atomic conditional copy (F3), so the
+        // outer HEAD stub only fed a call the code no longer makes.
         when(storage.presignUpload(anyString(), anyString())).thenReturn("https://signed-put");
         when(storage.presignDownload(anyString())).thenReturn("https://signed-get");
     }
@@ -121,7 +125,11 @@ class ProductMediaJourneyIntegrationTest {
         // (2) The upload is requested for the productId target. The presigned
         // PUT is deliberately issued against an isolated staging key; the
         // final products/{productId}/ key is promoted only after verification.
-        String assetId = mockMvc.perform(post("/api/v1/media/uploads")
+        // The response body is kept whole: BOTH issued facts — the asset id and
+        // the staging key itself — are read from it (the key is matched against
+        // the row and drives the copy verification below — the full review's
+        // 2026-11-30 nitpick).
+        String uploadBody = mockMvc.perform(post("/api/v1/media/uploads")
                         .with(jwt().authorities(() -> "ROLE_PROVIDER"))
                         .contentType("application/json")
                         .content("{\"productId\":\"" + productId + "\",\"contentType\":\"image/jpeg\","
@@ -130,14 +138,17 @@ class ProductMediaJourneyIntegrationTest {
                 .andExpect(jsonPath("$.objectKey").value(org.hamcrest.Matchers
                         .startsWith("media-upload-staging/")))
                 .andExpect(jsonPath("$.uploadUrl").value("https://signed-put"))
+                .andReturn().getResponse().getContentAsString();
+        String assetId = uploadBody
                 // The view's id field is "mediaId" (MediaUploadView's own record
                 // component), never a bare "id": the 2026-10-09 CI trace printed
                 // the body — {"mediaId":...,"objectKey":...,"uploadUrl":...,
                 // "urlLifetime":...} — and a regex that matches nothing leaves
                 // the WHOLE body as the "asset id", which then rides the
                 // /media/{id}/complete path and dies at a 400 with no handler.
-                .andReturn().getResponse().getContentAsString()
                 .replaceAll(".*\"mediaId\":\"([^\"]+)\".*", "$1");
+        String stagingKey = uploadBody
+                .replaceAll(".*\"objectKey\":\"([^\"]+)\".*", "$1");
 
         // (3) The confirm runs the server-side verification (the storage
         // seam) and moves the asset to UPLOADED.
@@ -156,7 +167,16 @@ class ProductMediaJourneyIntegrationTest {
         assertThat(persistedKeys.get("object_key").toString())
                 .startsWith("products/" + productId + "/");
         assertThat(persistedKeys.get("upload_object_key").toString())
-                .startsWith("media-upload-staging/");
+                .startsWith("media-upload-staging/")
+                // Nitpick (CodeRabbit full review 2026-11-30): the row's
+                // staging key must be the EXACT key the request issued.
+                .isEqualTo(stagingKey);
+        // Nitpick (CodeRabbit full review 2026-11-30): the confirm's
+        // promotion IS this journey's verification — the atomic conditional
+        // copy must have been called with the exact staging key issued in (2),
+        // the persisted final key, and the declared content type and size.
+        verify(storage).copyVerifiedObject(stagingKey,
+                persistedKeys.get("object_key").toString(), "image/jpeg", 1024L);
 
         // (4) The owner's read carries the freshly presigned GET URLs.
         mockMvc.perform(get("/api/v1/media/products/{productId}", productId)

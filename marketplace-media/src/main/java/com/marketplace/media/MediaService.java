@@ -301,6 +301,22 @@ public class MediaService {
                 // the state read under the row lock this method already holds;
                 // PURGE_PENDING, PURGED and every other state keep the honest
                 // 409 (an erased subject's asset must never re-answer a link).
+                //
+                // F-A3 (CodeRabbit full review 2026-11-30): the re-answer
+                // re-runs the SAME post gates the first confirmation ran
+                // (the #484 round's snapshot rule applies to the retry too):
+                // the author's community-write right and the post's
+                // visibility can change between the original confirm and its
+                // retry, and a freshly presigned read URL must not answer a
+                // requester who no longer holds them. Non-post assets and
+                // admins bypass — the same exemption the first confirmation
+                // applies; PURGE_PENDING/PURGED keep answering 409 BEFORE any
+                // post check (the erased-subject rule above).
+                if (asset.getPostId() != null && !currentUserProvider.isAdmin(authentication)) {
+                    PostLookupPort.PostInfo post = postLookupPort.getPostInfo(asset.getPostId());
+                    verifyPostAuthorship(post.authorId(), authentication);
+                    verifyPostWriteRight(post);
+                }
                 return toView(asset, s3.presignDownload(asset.getObjectKey()));
             }
             throw new ConflictException("Media upload is not pending confirmation: " + mediaId);

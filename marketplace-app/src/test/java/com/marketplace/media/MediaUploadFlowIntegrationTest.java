@@ -27,6 +27,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
@@ -186,7 +187,30 @@ class MediaUploadFlowIntegrationTest {
                             + "WHERE pid = ? AND wait_event_type = 'Lock')",
                     Boolean.class, backendPid);
             if (Boolean.TRUE.equals(waiting)) {
-                return;
+                // Nitpick (CodeRabbit full review 2026-11-30): 'Lock' waiting
+                // alone proves only that the purge blocks on SOME lock. The
+                // literal suggestion — capture the worker's PID from its
+                // transaction — cannot be done from this test:
+                // processThumbnail is REQUIRES_NEW, so its backend session is
+                // never this thread's connection. The worker's identity is
+                // instead proven by its uniquely identifiable state: the ONLY
+                // session in this test's world that can sit
+                // 'idle in transaction' on a client backend is the parked
+                // thumbnail worker — it holds the media row lock and is parked
+                // on the allowThumbnailWrite latch (the purge's own session is
+                // 'active' waiting on this very lock; the test's jdbcTemplate
+                // reads are auto-commit, never idle-in-transaction). The
+                // worker's pid must appear in the purge session's
+                // pg_blocking_pids as that parked transaction.
+                Boolean blockedByParkedWorker = jdbcTemplate.queryForObject(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a "
+                                + "WHERE a.pid = ANY(pg_blocking_pids(?)) "
+                                + "AND a.state = 'idle in transaction' "
+                                + "AND a.backend_type = 'client backend')",
+                        Boolean.class, backendPid);
+                if (Boolean.TRUE.equals(blockedByParkedWorker)) {
+                    return;
+                }
             }
             if (purge.isDone()) {
                 // Surface the task's exception first when it failed; otherwise
@@ -196,7 +220,8 @@ class MediaUploadFlowIntegrationTest {
             }
             Thread.sleep(20);
         }
-        throw new AssertionError("account purge never became a PostgreSQL lock waiter");
+        throw new AssertionError(
+                "account purge never became a PostgreSQL lock waiter blocked by the parked thumbnail worker");
     }
 
     @Test
@@ -360,11 +385,12 @@ class MediaUploadFlowIntegrationTest {
 
         var view = mediaService.requestUpload(listingId, "image/webp", 512L, null);
 
-        try {
-            mediaService.confirmUpload(view.mediaId(), null);
-        } catch (com.marketplace.shared.api.BadRequestException expected) {
-            // the anti-forgery gate: unverified confirm is rejected
-        }
+        // F-A2 (CodeRabbit full review 2026-11-30): assert the rejection
+        // explicitly — the old try/catch shape could swallow a confirm that
+        // unexpectedly SUCCEEDED and still pass the row-status leg alone.
+        assertThatThrownBy(() -> mediaService.confirmUpload(view.mediaId(), null))
+                .isInstanceOf(com.marketplace.shared.api.BadRequestException.class)
+                .hasMessage("Staged upload is no longer available for confirmation");
         assertThat(mediaAssetRepository.findById(view.mediaId()).orElseThrow().getStatus())
                 .isEqualTo(MediaAssetStatus.PENDING_UPLOAD);
     }
