@@ -185,7 +185,9 @@ class MediaServiceOwnershipTest {
         UUID owner = UUID.randomUUID();
         MediaAsset asset = MediaAsset.create(
                 UUID.randomUUID(), owner, "listings/x/y.jpg", "image/jpeg", 1L, 1);
-        when(mediaAssetRepository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        // Round 9 (2026-12-01): delete reads the row under the row lock the
+        // thumbnail worker writes under — the mock follows the locked read.
+        when(mediaAssetRepository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         when(currentUserProvider.getCurrentUserId(null)).thenReturn(UUID.randomUUID());
         when(currentUserProvider.isAdmin(null)).thenReturn(false);
 
