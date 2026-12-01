@@ -294,6 +294,20 @@ final class S3MediaStorage implements AutoCloseable {
             // client-retry 409; only the source-condition failure (412) is the
             // "upload again" case. AWS S3 answers CopyObject precondition
             // failures with 412, so the 412 branch keeps its exact meaning.
+            //
+            // Round 9 (2026-12-01): a NoSuchKey HERE is the SAME client-facing
+            // condition the HEAD branch classifies — the staged source vanished
+            // (a lifecycle rule removed it after the HEAD, the documented
+            // staging-expiration mechanism) — so it answers the same
+            // "no longer available" 400, never a raw 500-family S3Exception.
+            // The errorCode (not the bare status) carries the distinction:
+            // NoSuchBucket (also 404) is an operational failure, and R2
+            // documents NoSuchKey for the vanished source
+            // (developers.cloudflare.com/r2/api/error-codes).
+            if (ex.statusCode() == 404 && "NoSuchKey".equals(ex.awsErrorDetails() != null
+                    ? ex.awsErrorDetails().errorCode() : null)) {
+                throw new BadRequestException("Staged upload is no longer available for confirmation");
+            }
             throw ex;
         }
     }
@@ -581,6 +595,32 @@ final class S3MediaStorage implements AutoCloseable {
                 continue;
             }
             if (response.errors() == null || response.errors().isEmpty()) {
+                // Round 9 (2026-12-01, the 7ygI finding): a KEY-ONLY delete that
+                // answers deleteMarker=true proves the bucket was VERSIONED at
+                // delete time — the request only added a delete marker and the
+                // earlier data version remains retrievable as a noncurrent
+                // version. AWS documents that a newly enabled versioning state
+                // can take up to 15 minutes to propagate, so the capability read
+                // ("no versioning status") can be stale exactly here. A marker
+                // therefore FAILS CLOSED: the erasure stays PURGE_PENDING and
+                // the resubmission sweep retries on a status read that now
+                // answers ENABLED, enumerating and deleting every version. The
+                // check is inert on the versioned path — identifiers there
+                // carry an explicit versionId, and deleting an explicit version
+                // never creates a marker.
+                if (response.deleted() != null) {
+                    for (var deletedEntry : response.deleted()) {
+                        if (Boolean.TRUE.equals(deletedEntry.deleteMarker())) {
+                            throw new IllegalStateException(
+                                    "S3 key-only delete created a delete marker for key '"
+                                            + deletedEntry.key()
+                                            + "' — the bucket became versioned after the versioning-status "
+                                            + "read (AWS: a newly enabled versioning state propagates for up "
+                                            + "to 15 minutes); the erasure stays PURGE_PENDING and the retry "
+                                            + "enumerates and deletes every version");
+                        }
+                    }
+                }
                 return;
             }
 

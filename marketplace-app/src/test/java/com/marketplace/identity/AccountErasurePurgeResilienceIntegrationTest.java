@@ -66,8 +66,13 @@ import static test.config.AuthorizationServerFixture.TOKEN_PATH;
  * leaves {@code MEDIA_S3_*} blank, so no {@code S3MediaStorage} bean exists
  * and {@code MediaService.destroyObjectsForErasure} answers
  * {@code ServiceUnavailableException} deterministically. The seeded
- * authored review is the isolation witness: the reviews adapter runs after
- * the media adapter in the orchestration's injection order.</p>
+ * authored review is the isolation witness: the reviews adapter runs AFTER
+ * the media adapter in the orchestration's DETERMINISTIC order (round 9,
+ * 2026-12-01: {@code AuthoredContentPurgeService} sorts its ports by the
+ * adapter class's simple name, so {@code MediaPurgeAdapter} always precedes
+ * {@code ReviewsContentPurgeAdapter} — the continuation assertion below
+ * proves the loop ran PAST the failing media leg, never merely that the
+ * reviews purger happened to be registered first).</p>
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         // The production-shaped schema: real Flyway, no ddl-auto.
@@ -145,8 +150,9 @@ class AccountErasurePurgeResilienceIntegrationTest {
         UUID userId = UUID.fromString(objectMapper.readTree(me.body()).path("id").asString());
 
         // The subject owns authored content across the witness pair: a
-        // review (the reviews adapter runs AFTER the media adapter) and
-        // media (the failing leg — its tier-2 channel is unconfigured here).
+        // review (the reviews adapter runs AFTER the media adapter — the
+        // orchestration's documented deterministic order) and media (the
+        // failing leg — its tier-2 channel is unconfigured here).
         UUID reviewId = seedReviewAndReviewMedia(userId);
         UUID mediaAssetId = UUID.randomUUID();
         jdbcTemplate.update(

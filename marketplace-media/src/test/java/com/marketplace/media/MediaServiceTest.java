@@ -713,7 +713,9 @@ class MediaServiceTest {
     void delete_removesRecordAndBestEffortObject() {
         when(storageProvider.getIfAvailable()).thenReturn(storage);
         MediaAsset asset = pendingAsset();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        // Round 9 (2026-12-01): delete reads the row under the SAME pessimistic
+        // lock the thumbnail worker writes under — the mock follows the read.
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         mockOwner();
 
         service.delete(asset.getId(), authentication);
@@ -729,7 +731,7 @@ class MediaServiceTest {
         String stagingKey = "media-upload-staging/" + UUID.randomUUID();
         MediaAsset asset = MediaAsset.create(listingId, providerId, finalKey, stagingKey,
                 "image/jpeg", 1024L, 1);
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         mockOwner();
 
         service.delete(asset.getId(), authentication);
@@ -743,7 +745,7 @@ class MediaServiceTest {
     void delete_whenStorageRemovalFails_isStillAcknowledged() {
         when(storageProvider.getIfAvailable()).thenReturn(storage);
         MediaAsset asset = pendingAsset();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         mockOwner();
         doThrow(new RuntimeException("storage down")).when(storage).deleteObject(asset.getObjectKey());
 

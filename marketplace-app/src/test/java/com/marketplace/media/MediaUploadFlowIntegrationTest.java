@@ -177,7 +177,8 @@ class MediaUploadFlowIntegrationTest {
      * would only prove that both tasks were scheduled, not that the critical
      * section actually overlapped.
      */
-    private void awaitPostgresRowLockWait(int backendPid, java.util.concurrent.Future<?> purge)
+    private void awaitPostgresRowLockWait(int backendPid, java.util.concurrent.Future<?> purge,
+                                         java.util.concurrent.CompletableFuture<Integer> workerBackendPid)
             throws Exception {
         long deadline = System.nanoTime()
                 + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
@@ -189,26 +190,47 @@ class MediaUploadFlowIntegrationTest {
             if (Boolean.TRUE.equals(waiting)) {
                 // Nitpick (CodeRabbit full review 2026-11-30): 'Lock' waiting
                 // alone proves only that the purge blocks on SOME lock. The
-                // literal suggestion — capture the worker's PID from its
-                // transaction — cannot be done from this test:
-                // processThumbnail is REQUIRES_NEW, so its backend session is
-                // never this thread's connection. The worker's identity is
-                // instead proven by its uniquely identifiable state: the ONLY
-                // session in this test's world that can sit
-                // 'idle in transaction' on a client backend is the parked
-                // thumbnail worker — it holds the media row lock and is parked
-                // on the allowThumbnailWrite latch (the purge's own session is
+                // worker's identity is now DIRECTLY proven (round 9,
+                // 2026-12-01): the thenAnswer above captured the worker's
+                // own pg_backend_pid from inside its REQUIRES_NEW transaction
+                // — the purge session's pg_blocking_pids must contain exactly
+                // that pid, and it must be parked 'idle in transaction' on a
+                // client backend (it holds the media row lock and is parked
+                // on the allowThumbnailWrite latch; the purge's own session is
                 // 'active' waiting on this very lock; the test's jdbcTemplate
-                // reads are auto-commit, never idle-in-transaction). The
-                // worker's pid must appear in the purge session's
-                // pg_blocking_pids as that parked transaction.
-                Boolean blockedByParkedWorker = jdbcTemplate.queryForObject(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity a "
+                // reads are auto-commit, never idle-in-transaction).
+                Integer blockingWorkerPid = jdbcTemplate.queryForObject(
+                        "SELECT a.pid FROM pg_stat_activity a "
                                 + "WHERE a.pid = ANY(pg_blocking_pids(?)) "
                                 + "AND a.state = 'idle in transaction' "
-                                + "AND a.backend_type = 'client backend')",
-                        Boolean.class, backendPid);
-                if (Boolean.TRUE.equals(blockedByParkedWorker)) {
+                                + "AND a.backend_type = 'client backend' "
+                                + "LIMIT 1",
+                        Integer.class, backendPid);
+                Integer workerPid = workerBackendPid.isDone()
+                        ? workerBackendPid.get() : null;
+                if (blockingWorkerPid != null && workerPid != null
+                        && blockingWorkerPid.equals(workerPid)) {
+                    // Round 9 (2026-12-01, the 7yfy finding): WHICH statement
+                    // is blocked matters — the proof must pin that the
+                    // KEY-CAPTURE SELECT (… FOR UPDATE) is the waiting
+                    // statement, not the later state UPDATE. If the FOR
+                    // UPDATE were dropped from the capture query, the purge
+                    // would only block later at the state update and every
+                    // other assertion could still pass without the capture
+                    // ever waiting on the worker. pg_stat_activity.query of a
+                    // blocked session is the currently-executing (blocked)
+                    // statement — require it to be the capture query on
+                    // media_assets carrying FOR UPDATE.
+                    String blockedStatement = jdbcTemplate.queryForObject(
+                            "SELECT query FROM pg_stat_activity WHERE pid = ?",
+                            String.class, backendPid);
+                    org.assertj.core.api.Assertions.assertThat(blockedStatement)
+                            .as("the purge session's blocked statement is the key-capture "
+                                    + "SELECT ... FROM media_assets ... FOR UPDATE, not the "
+                                    + "state UPDATE")
+                            .containsIgnoringCase("FOR UPDATE")
+                            .containsIgnoringCase("media_assets")
+                            .doesNotContainIgnoringCase("UPDATE media_assets SET");
                     return;
                 }
             }
@@ -437,7 +459,17 @@ class MediaUploadFlowIntegrationTest {
 
         var sourceReadStarted = new java.util.concurrent.CountDownLatch(1);
         var allowThumbnailWrite = new java.util.concurrent.CountDownLatch(1);
+        // Round 9 (2026-12-01): capture the WORKER transaction's backend pid
+        // from INSIDE its parked call — the thenAnswer executes on the worker
+        // thread while its REQUIRES_NEW transaction is bound to that thread,
+        // so this jdbcTemplate read joins the worker's own session and
+        // answers its pg_backend_pid (the prior round's "cannot be captured"
+        // note was wrong about this leg: the mock's answer is not the
+        // transaction boundary, it runs INSIDE the transaction).
+        var workerBackendPid = new java.util.concurrent.CompletableFuture<Integer>();
         when(storage.getObject(anyString())).thenAnswer(invocation -> {
+            workerBackendPid.complete(jdbcTemplate.queryForObject(
+                    "SELECT pg_backend_pid()", Integer.class));
             sourceReadStarted.countDown();
             if (!allowThumbnailWrite.await(30, java.util.concurrent.TimeUnit.SECONDS)) {
                 throw new IllegalStateException("test did not release the thumbnail worker");
@@ -462,7 +494,7 @@ class MediaUploadFlowIntegrationTest {
                                     return mediaPurgeStateService.markPendingAndCollectKeys(userId);
                                 }));
                 int waitingPid = purgeBackendPid.get(10, java.util.concurrent.TimeUnit.SECONDS);
-                awaitPostgresRowLockWait(waitingPid, purge);
+                awaitPostgresRowLockWait(waitingPid, purge, workerBackendPid);
 
                 // The purge is now proven to be waiting on PostgreSQL's row
                 // lock. Let the worker finish the derivative write and commit;

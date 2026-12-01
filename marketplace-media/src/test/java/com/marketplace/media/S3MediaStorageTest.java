@@ -262,6 +262,73 @@ class S3MediaStorageTest {
     }
 
     @Test
+    void copyVerifiedObjectMapsAVanishedSourceNoSuchKeyToTheUnavailableUpload400() {
+        // Round 9 (2026-12-01, the 7ygE finding): the lifecycle rule can remove
+        // the staged source AFTER the successful HEAD and BEFORE the copy — R2
+        // answers CopyObject with 404 NoSuchKey. The client-facing condition is
+        // the SAME one the HEAD branch classifies (the source vanished), so it
+        // answers the same "no longer available" 400, never a raw 500-family
+        // S3Exception. The errorCode carries the distinction: NoSuchBucket
+        // (also 404) stays an operational failure.
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET,
+                    Duration.ofMinutes(15), neverOpens());
+            when(client.headObject(any(software.amazon.awssdk.services.s3.model.HeadObjectRequest.class)))
+                    .thenReturn(HeadObjectResponse.builder()
+                            .contentLength(2048L)
+                            .contentType("image/jpeg")
+                            .eTag("verified-etag")
+                            .build());
+            when(client.copyObject(any(software.amazon.awssdk.services.s3.model.CopyObjectRequest.class)))
+                    .thenThrow(software.amazon.awssdk.services.s3.model.S3Exception.builder()
+                            .statusCode(404)
+                            .awsErrorDetails(software.amazon.awssdk.awscore.exception.AwsErrorDetails.builder()
+                                    .errorCode("NoSuchKey")
+                                    .errorMessage("The specified key does not exist.")
+                                    .build())
+                            .build());
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    storage.copyVerifiedObject("media-upload-staging/random", "listings/abc/photo.jpg",
+                            "image/jpeg", 2048L))
+                    .isInstanceOf(com.marketplace.shared.api.BadRequestException.class)
+                    .hasMessageContaining("no longer available");
+        }
+    }
+
+    @Test
+    void copyVerifiedObjectKeepsNoSuchBucketAndBareStorage404sOperational() {
+        // The other 404 family members are NOT the vanished-source case: a
+        // missing bucket is an operational failure (and a bare 404 without
+        // the NoSuchKey errorCode — e.g. an access-denied masking — never
+        // becomes a client 400 either).
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET,
+                    Duration.ofMinutes(15), neverOpens());
+            when(client.headObject(any(software.amazon.awssdk.services.s3.model.HeadObjectRequest.class)))
+                    .thenReturn(HeadObjectResponse.builder()
+                            .contentLength(2048L)
+                            .contentType("image/jpeg")
+                            .eTag("verified-etag")
+                            .build());
+            when(client.copyObject(any(software.amazon.awssdk.services.s3.model.CopyObjectRequest.class)))
+                    .thenThrow(software.amazon.awssdk.services.s3.model.S3Exception.builder()
+                            .statusCode(404)
+                            .awsErrorDetails(software.amazon.awssdk.awscore.exception.AwsErrorDetails.builder()
+                                    .errorCode("NoSuchBucket")
+                                    .errorMessage("The specified bucket does not exist.")
+                                    .build())
+                            .build());
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    storage.copyVerifiedObject("media-upload-staging/random", "listings/abc/photo.jpg",
+                            "image/jpeg", 2048L))
+                    .isInstanceOf(software.amazon.awssdk.services.s3.model.S3Exception.class)
+                    .isNotInstanceOf(com.marketplace.shared.api.BadRequestException.class);
+        }
+    }
+
+    @Test
     void copyVerifiedObjectRejectsAChangedSourceBeforeCopy() {
         try (S3Presigner presigner = realPresigner()) {
             S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET,
@@ -279,6 +346,66 @@ class S3MediaStorageTest {
                     .isInstanceOf(com.marketplace.shared.api.BadRequestException.class);
             verify(client, org.mockito.Mockito.never()).copyObject(any(
                     software.amazon.awssdk.services.s3.model.CopyObjectRequest.class));
+        }
+    }
+
+    @Test
+    void g3_unversionedDeleteThatCreatesADeleteMarkerFailsClosedInsteadOfRecordingPurged() {
+        // Round 9 (2026-12-01, the 7ygI finding): a KEY-ONLY delete on a bucket
+        // that BECAME versioned between the capability read and the delete
+        // (AWS: a newly enabled versioning state propagates for up to 15
+        // minutes) answers deleteMarker=true on the deleted entry — the
+        // request only added a marker and the earlier data version remains
+        // retrievable as a noncurrent version. Recording PURGED on that answer
+        // would strand stored data behind a terminal row, so the marker FAILS
+        // CLOSED: the erasure stays PURGE_PENDING and the resubmission sweep
+        // retries on a status read that now answers ENABLED, enumerating and
+        // deleting every version.
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET,
+                    Duration.ofMinutes(15), neverOpens());
+            givenUnversionedBucket();
+            when(client.deleteObjects(any(software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class)))
+                    .thenReturn(software.amazon.awssdk.services.s3.model.DeleteObjectsResponse.builder()
+                            .deleted(java.util.List.of(software.amazon.awssdk.services.s3.model.DeletedObject
+                                    .builder()
+                                    .key("listings/1/a.jpg")
+                                    .deleteMarker(true)
+                                    .build()))
+                            .build());
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                            () -> storage.deleteObjects(java.util.List.of("listings/1/a.jpg")))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("delete marker")
+                    .hasMessageContaining("PURGE_PENDING");
+        }
+    }
+
+    @Test
+    void g3_unversionedDeleteWithoutMarkersStaysTheDocumentedSuccessPath() {
+        // The inert side of the same check: an unversioned-bucket delete whose
+        // deleted entries carry no deleteMarker (or false/null — the R2 shape)
+        // stays the plain success path, and a deleteMarker=null entry never
+        // trips the guard.
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET,
+                    Duration.ofMinutes(15), neverOpens());
+            givenUnversionedBucket();
+            when(client.deleteObjects(any(software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class)))
+                    .thenReturn(software.amazon.awssdk.services.s3.model.DeleteObjectsResponse.builder()
+                            .deleted(java.util.List.of(
+                                    software.amazon.awssdk.services.s3.model.DeletedObject.builder()
+                                            .key("listings/1/a.jpg")
+                                            .deleteMarker(Boolean.FALSE)
+                                            .build(),
+                                    software.amazon.awssdk.services.s3.model.DeletedObject.builder()
+                                            .key("listings/1/b.jpg")
+                                            .build()))
+                            .build());
+
+            storage.deleteObjects(java.util.List.of("listings/1/a.jpg", "listings/1/b.jpg"));
+            verify(client).deleteObjects(any(software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class));
         }
     }
 

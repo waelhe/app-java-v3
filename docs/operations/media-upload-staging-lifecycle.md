@@ -31,6 +31,15 @@ Apply an enabled one-day expiration rule to the exact prefix
   noncurrent versions, and remove expired delete markers. Object Lock/legal
   holds may prevent permanent deletion; the staging prefix must not inherit a
   retention lock.
+  **Eligibility is not removal (round 9, 2026-12-01):** on a versioned bucket
+  the one-day expiration of the CURRENT version adds a DELETE MARKER first;
+  the noncurrent version it leaves behind then enters its OWN noncurrent-version
+  expiration countdown, and the expired-delete-marker cleanup removes the marker
+  only after the noncurrent versions themselves expire. S3 also rounds each
+  object's expiry time up to the NEXT MIDNIGHT UTC and may execute the removal
+  later. Passage of one calendar day is therefore NEVER proof that the staged
+  version is actually gone — verification must use the provider's own read
+  (version listing), not the calendar.
 - For Cloudflare R2, use
   `deploy/storage/r2-media-upload-staging-lifecycle.json`. R2 documents prefix
   filtering and object expiration and typically removes objects within 24
@@ -66,13 +75,22 @@ Before accepting a production environment:
    delete-marker cleanup too.
 4. Verify staging keys are not subject to Object Lock or legal-hold retention.
    On R2 this must ALSO check bucket locks, which the S3 Object Lock surface
-does not reveal: run `npx wrangler r2 bucket lock list <bucket>` and verify
-no lock rule covers the staging prefix — a rule matching
-`media-upload-staging/` OR a prefixless bucket-wide rule blocks both explicit
-deletes and removal by lifecycle rules for the whole retention period
-(developers.cloudflare.com/r2/buckets/bucket-locks: lock rules take
-precedence over lifecycle rules and also block completing uploads that
-started earlier).
+   does not reveal: run `npx wrangler r2 bucket lock list <bucket>` and verify
+   no lock rule covers the staging prefix — a rule matching
+   `media-upload-staging/` OR a prefixless bucket-wide rule blocks both explicit
+   deletes and removal by lifecycle rules for the whole retention period
+   (developers.cloudflare.com/r2/buckets/bucket-locks: lock rules take
+   precedence over lifecycle rules and also block completing uploads that
+   started earlier).
+   **The FINAL prefixes too (round 9, 2026-12-01):** the same lock check must
+   cover the permanent key prefixes — `listings/`, `posts/`, `products/`, and
+   `review-media/` — in addition to `media-upload-staging/`. A bucket can
+   pass the staging-only check while a lock rule pins the final prefixes:
+   account erasure would then refuse the deletion of a subject's published
+   objects (AccessDenied), the media row stays `PURGE_PENDING`, and the GDPR
+   purge cannot complete. A prefixless (bucket-wide) lock rule covers both
+   namespaces at once, so check for rules overlapping ANY of the five prefixes
+   — including rules with no prefix at all.
 5. Exercise an upload, confirm it, and verify that the staging key disappears
    while the permanent key remains. Then repeat with an account-erasure race:
    the account must remain unreadable, the final key must be deleted, and any

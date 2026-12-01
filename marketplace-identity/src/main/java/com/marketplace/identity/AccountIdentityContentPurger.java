@@ -84,7 +84,23 @@ public class AccountIdentityContentPurger {
             // closure is recovered from users_aud before deleting that
             // mirror, and its idempotent scrub is safe to repeat on the
             // resubmitted delivery that finishes the failing adapters.
-            auditHistoryPurgeService.purge(event.userId(), REASON, ACTOR);
+            //
+            // Round 9 (2026-12-01): b-4's OWN failure must not replace the
+            // incomplete exception this listener rethrows — the incomplete
+            // (with its failedAdapters summary) is what the resubmission
+            // semantics stand on. An audit-purge failure is captured as a
+            // SUPPRESSED exception on the incomplete (visible in its stack
+            // trace and logged here for the operator), never swallowed.
+            try {
+                auditHistoryPurgeService.purge(event.userId(), REASON, ACTOR);
+            } catch (RuntimeException auditFailure) {
+                log.error("Account erasure audit-history stage ALSO failed on the incomplete "
+                                + "delivery: userId={} — the failure is attached as a suppressed "
+                                + "exception on the content-stage incomplete; the publication stays "
+                                + "open for the resubmission sweep",
+                        event.userId(), auditFailure);
+                incomplete.addSuppressed(auditFailure);
+            }
             // Never swallowed: the rethrow is what keeps the publication
             // incomplete (the registry's own completion marking).
             throw incomplete;

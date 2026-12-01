@@ -88,7 +88,20 @@ public class AuthoredContentPurgeService {
     public AuthoredContentPurgeService(UserRepository userRepository,
                                        List<AuthoredContentPurgePort> contentPurgePorts) {
         this.userRepository = userRepository;
-        this.contentPurgePorts = List.copyOf(contentPurgePorts);
+        // Round 9 (2026-12-01): the adapter iteration order is made
+        // DETERMINISTIC (sorted by the adapter class's simple name) instead
+        // of riding Spring's unspecified collection-injection order. The
+        // adapters are independent by design (each in its own transaction,
+        // idempotent, failure-isolated), so no semantic coupling changes —
+        // but a deterministic order makes every continuation/isolation
+        // assertion about this loop reproducible (the erasure-resilience
+        // integration test's "the reviews adapter still ran although the
+        // media leg failed" witness only proves continuation because
+        // MediaPurgeAdapter sorts before ReviewsContentPurgeAdapter).
+        this.contentPurgePorts = contentPurgePorts.stream()
+                .sorted(java.util.Comparator.comparing(
+                        port -> port.getClass().getSimpleName()))
+                .toList();
     }
 
     /**

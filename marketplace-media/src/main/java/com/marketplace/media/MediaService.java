@@ -542,12 +542,25 @@ public class MediaService {
      * pointing at a vanished object whenever the transaction rolls back.
      * A storage-side removal failure is logged, never fatal — bucket
      * lifecycle rules own orphans.
+     *
+     * <p><b>Row lock (round 9, 2026-12-01):</b> the row is read with the
+     * SAME pessimistic lock the thumbnail worker writes under
+     * ({@code findByIdForUpdate}) — MediaAsset carries no {@code @Version}
+     * optimistic guard, so an unlocked read cannot be rejected as stale.
+     * If the thumbnail worker commits {@code thumbObjectKey} after an
+     * unlocked read, this delete still removes the row and its cleanup
+     * would carry the OLD (null) thumbnail key — the worker's new object
+     * would stay in storage with no row pointing at it. Reading under the
+     * row lock makes this delete wait for the worker's commit and see the
+     * committed {@code thumbObjectKey} (the not-found handling keeps the
+     * {@code getById} shape verbatim).
      */
     @Observed(name = "media.asset.delete")
     @PreAuthorize("isAuthenticated()")
     public void delete(UUID mediaId, Authentication authentication) {
         S3MediaStorage s3 = requireStorage();
-        MediaAsset asset = getById(mediaId);
+        MediaAsset asset = mediaAssetRepository.findByIdForUpdate(mediaId)
+                .orElseThrow(() -> new ResourceNotFoundException("Media asset not found: " + mediaId));
         verifyAssetOwnership(asset, authentication);
 
         mediaAssetRepository.delete(asset);

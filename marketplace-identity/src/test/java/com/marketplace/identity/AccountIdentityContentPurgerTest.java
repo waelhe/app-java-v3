@@ -82,4 +82,37 @@ class AccountIdentityContentPurgerTest {
                 .as("the erasure purge runs as a durable, asynchronous publication")
                 .isNotNull();
     }
+
+    @Test
+    void anAuditPurgeFailureInsideTheIncompleteLegKeepsTheIncompleteExceptionAndSuppressesTheAuditFailure() {
+        // Round 9 (2026-12-01, the 7yf3 finding): when b-4 ALSO fails on the
+        // incomplete delivery, the exception that leaves the listener must
+        // remain the CONTENT-STAGE incomplete (its failedAdapters summary is
+        // what the resubmission semantics stand on) — the audit failure is
+        // attached as a SUPPRESSED exception, visible in the stack trace and
+        // logged, never replacing the incomplete and never swallowed.
+        AuthoredContentPurgeService contentPurge = mock(AuthoredContentPurgeService.class);
+        AuditHistoryPurgeService auditPurge = mock(AuditHistoryPurgeService.class);
+        AccountIdentityContentPurger listener = new AccountIdentityContentPurger(contentPurge, auditPurge);
+        UUID userId = UUID.randomUUID();
+        AuthoredContentPurgeIncompleteException incomplete = new AuthoredContentPurgeIncompleteException(
+                userId, List.of("MediaPurgeAdapter"));
+        when(contentPurge.purge(userId, "account identity erased", "system"))
+                .thenThrow(incomplete);
+        RuntimeException auditFailure = new IllegalStateException("audit scrub channel failed");
+        when(auditPurge.purge(userId, "account identity erased", "system"))
+                .thenThrow(auditFailure);
+
+        assertThatThrownBy(() ->
+                listener.onAccountIdentityErased(new AccountIdentityErased(userId, "member@example.test")))
+                .isInstanceOf(AuthoredContentPurgeIncompleteException.class)
+                .isSameAs(incomplete)
+                .hasSuppressedException(auditFailure);
+
+        // Both stages ran on this delivery — b-3 failed, b-4 failed, the
+        // rethrow is the incomplete itself.
+        var order = inOrder(contentPurge, auditPurge);
+        order.verify(contentPurge).purge(userId, "account identity erased", "system");
+        order.verify(auditPurge).purge(userId, "account identity erased", "system");
+    }
 }
