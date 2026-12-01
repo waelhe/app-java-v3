@@ -78,11 +78,14 @@ public class ResendEmailSender implements EmailSender {
      * occurrences that render identically (two messages of one
      * conversation: same subject, same template, same composed text) kept
      * collapsing into one provider idempotency record — the second email
-     * silently never went out while its event completed as delivered. With
-     * no caller key the fallback fingerprints the exact provider body
-     * (sender, recipient, subject, rendered HTML), so a different body never
-     * reuses a key. A retryable event must carry a stable occurrence key and
-     * render a stable body, as the password-reset flow now does. The
+     * silently never went out while its event completed as delivered.
+     * With no caller key the transport deliberately omits the
+     * {@code Idempotency-Key} header: Resend does not deduplicate that request.
+     * This avoids suppressing two independent legacy occurrences whose
+     * rendered bodies happen to be identical. The trade-off is that an
+     * ambiguous retry of a keyless legacy event can send a duplicate; modern
+     * retryable events must carry a stable occurrence key and stable body,
+     * as the password-reset flow now does. The
      * resilience annotations live HERE (the once-annotated legacy overload
      * delegates into this method, so retry/circuit/observation wrap the
      * actual network call exactly once per send).
