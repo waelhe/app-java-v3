@@ -17,6 +17,7 @@ import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
 import software.amazon.awssdk.services.s3.model.MetadataDirective;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningRequest;
@@ -434,9 +435,48 @@ final class S3MediaStorage implements AutoCloseable {
                     "Unsupported S3 bucket versioning status '" + status + "'; refusing key-only erasure");
         }
 
-        // Finish enumerating one key before issuing deletes for its versions.
-        // This avoids shifting that key's pagination while still batching
-        // identifiers across keys up to the service's 1,000-item ceiling.
+        // Round 12 (CodeRabbit 2026-12-01T17:10:08Z — the Ly-M finding, Major):
+        // MARKER-FIRST. On a versioned bucket an un-versioned GET (a presigned
+        // link issued BEFORE the erasure began) resolves the CURRENT version —
+        // a partial delete (the current v2 gone, the older v1 held by a legal
+        // hold) would REPUBLISH v1 through those still-live links, and a
+        // PURGE_PENDING row only blocks NEW links, never the issued ones.
+        // Installing a delete marker on every key FIRST blocks every
+        // un-versioned read for the whole erasure window. The markers are
+        // removed LAST — only after every data version of every key is
+        // confirmed gone — and STAY installed whenever any version failed:
+        // the failed erasure keeps the keys unreadable through the
+        // un-versioned surface, and the resubmission retry re-runs the whole
+        // sequence idempotently (a fresh marker, then the versions AND the
+        // older attempts' markers — the enumeration collects them all — then
+        // the fresh marker's own removal). A marker-install failure on one
+        // key is recorded like a listing failure: the other keys still erase,
+        // the failure re-raises at the end, the rows stay PURGE_PENDING.
+        java.util.Map<String, String> freshMarkers = new java.util.LinkedHashMap<>();
+        java.util.List<ObjectIdentifier> pendingBatch = new java.util.ArrayList<>(
+                DELETE_OBJECTS_MAX_KEYS_PER_REQUEST);
+        RuntimeException erasureFailure = null;
+        for (String key : keys) {
+            try {
+                DeleteObjectResponse markerInstall = circuitBreaker.executeSupplier(() ->
+                        client.deleteObject(DeleteObjectRequest.builder().bucket(bucket).key(key).build()));
+                // SDK 2.57.3: the response's versionId() carries the newly
+                // created marker's version id when deleteMarker() is true.
+                if (markerInstall != null && Boolean.TRUE.equals(markerInstall.deleteMarker())
+                        && markerInstall.versionId() != null) {
+                    freshMarkers.put(key, markerInstall.versionId());
+                }
+            } catch (RuntimeException ex) {
+                if (erasureFailure == null) {
+                    erasureFailure = ex;
+                }
+                log.error("S3 delete-marker installation failed for key {} — continuing with the "
+                                + "remaining keys and the versioned erasure; the failure re-raises at "
+                                + "the end (the rows stay PURGE_PENDING; the un-versioned read surface "
+                                + "for THIS key stays unblocked until the retry re-installs the marker)",
+                        key, ex);
+            }
+        }
         //
         // R-2 (CodeRabbit full review 2026-11-30T18:45Z, round 4 — finding 2):
         // a listing failure on ONE key no longer aborts the whole erasure —
@@ -455,9 +495,6 @@ final class S3MediaStorage implements AutoCloseable {
         // recorded and the erasure continues: the remaining keys still
         // enumerate and their batches still issue, and the first recorded
         // failure re-raises after everything has been attempted.
-        java.util.List<ObjectIdentifier> pendingBatch = new java.util.ArrayList<>(
-                DELETE_OBJECTS_MAX_KEYS_PER_REQUEST);
-        RuntimeException erasureFailure = null;
         for (String key : keys) {
             java.util.List<ObjectIdentifier> versions;
             try {
@@ -472,7 +509,15 @@ final class S3MediaStorage implements AutoCloseable {
                         key, ex);
                 continue;
             }
+            String freshMarkerVersion = freshMarkers.get(key);
             for (ObjectIdentifier identifier : versions) {
+                // Round 12 (Ly-M): the FRESH marker is never part of the data
+                // batch — it is removed LAST, only after every data version is
+                // confirmed gone (and it STAYS installed whenever anything
+                // failed, keeping the un-versioned GET surface blocked).
+                if (freshMarkerVersion != null && freshMarkerVersion.equals(identifier.versionId())) {
+                    continue;
+                }
                 pendingBatch.add(identifier);
                 if (pendingBatch.size() == DELETE_OBJECTS_MAX_KEYS_PER_REQUEST) {
                     erasureFailure = flushPendingBatch(pendingBatch, erasureFailure);
@@ -484,7 +529,20 @@ final class S3MediaStorage implements AutoCloseable {
             erasureFailure = flushPendingBatch(pendingBatch, erasureFailure);
         }
         if (erasureFailure != null) {
+            // Round 12 (Ly-M): the fresh markers STAY installed — a failed
+            // erasure keeps every key unreadable through the un-versioned GET
+            // surface while versions remain (the retry re-runs idempotently).
             throw erasureFailure;
+        }
+        if (!freshMarkers.isEmpty()) {
+            // Round 12 (Ly-M): every data version is confirmed gone — the
+            // markers themselves are removed LAST, by their own versionIds
+            // (a failure here throws after the batch retries: the rows stay
+            // PURGE_PENDING and the markers stay installed — safe either way).
+            deleteIdentifierBatches(freshMarkers.entrySet().stream()
+                    .map(entry -> ObjectIdentifier.builder()
+                            .key(entry.getKey()).versionId(entry.getValue()).build())
+                    .toList());
         }
     }
 

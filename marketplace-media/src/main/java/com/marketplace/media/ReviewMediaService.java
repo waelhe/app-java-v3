@@ -222,7 +222,16 @@ public class ReviewMediaService {
                     // Round 11 (the IikH finding): the twin of MediaService's
                     // staging cleanup — the background executor, not the
                     // confirmation's response thread.
-                    mediaStorageCleanupExecutor.execute(cleanup);
+                    // Round 12 (the Ly-G finding): a REJECTED submit must never
+                    // propagate to the caller (the review row is already
+                    // UPLOADED); the lifecycle rule owns the orphan.
+                    try {
+                        mediaStorageCleanupExecutor.execute(cleanup);
+                    } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                        log.warn("Review staging cleanup was not accepted by the background executor"
+                                + " (key {} — the bucket lifecycle rule owns it): {}",
+                                stagingKey, rejected.toString());
+                    }
                 }
             });
         } else {

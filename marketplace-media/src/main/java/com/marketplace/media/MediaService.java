@@ -412,7 +412,20 @@ public class MediaService {
                     // deletes of a versioned bucket. The lifecycle rule stays
                     // the backstop; the task itself is the same best-effort
                     // runnable.
-                    mediaStorageCleanupExecutor.execute(cleanup);
+                    // Round 12 (the Ly-G finding): a REJECTED submit (the
+                    // executor shut down — e.g. context closing during a
+                    // slow afterCommit) must never propagate to the caller:
+                    // the row is already UPLOADED and Spring forwards
+                    // afterCommit exceptions to the request. Log it and let
+                    // the lifecycle rule own the orphan — the delete never
+                    // re-runs on the request thread.
+                    try {
+                        mediaStorageCleanupExecutor.execute(cleanup);
+                    } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                        log.warn("Staging media cleanup was not accepted by the background executor"
+                                + " (key {} — the bucket lifecycle rule owns it): {}",
+                                stagingKey, rejected.toString());
+                    }
                 }
             });
         } else {

@@ -97,7 +97,13 @@ fi
 # archive-URL override still applied. An EXIT trap restores the file on ANY
 # early exit from that window; it is cleared right after the explicit
 # successful restore below so the normal path never runs it twice.
-trap 'git -C "$ROOT_DIR" checkout -q -- .mvn/wrapper/maven-wrapper.properties 2>/dev/null || true' EXIT
+# Round 12 (CodeRabbit 2026-12-01T17:10:08Z — the Ly9q finding): the trap
+# ALSO returns the worktree to the CURRENT_SHA the check started from — a
+# baseline-phase failure used to leave the developer's tree detached on the
+# LATEST_TAG, needing a manual restore (the wrapper alone was restored).
+# Both restore legs carry || true (idempotent, never masking the original
+# failure) and mirror the GraphQL cleanup's shape.
+trap 'git -C "$ROOT_DIR" checkout -q -- .mvn/wrapper/maven-wrapper.properties 2>/dev/null || true; git -C "$ROOT_DIR" checkout -q "$CURRENT_SHA" 2>/dev/null || true' EXIT
 git checkout -q "$LATEST_TAG"
 prepare_baseline_maven_wrapper "$ROOT_DIR/.mvn/wrapper/maven-wrapper.properties"
 generate_spec "baseline" "$WORK_DIR/baseline-openapi.json"

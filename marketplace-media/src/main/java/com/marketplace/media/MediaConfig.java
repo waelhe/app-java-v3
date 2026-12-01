@@ -35,8 +35,18 @@ class MediaConfig {
      * task. The staging lifecycle rule stays the authoritative backstop for
      * a lost/failed task; the cleanup never runs on rollback (the
      * synchronization is afterCommit-only, unchanged).
+     *
+     * <p><b>Round 12 (the Ly99 finding): {@code defaultCandidate = false}.</b>
+     * Spring Boot's documented back-off rule replaces the auto-configured
+     * {@code applicationTaskExecutor} the moment ANY Executor bean exists —
+     * this dedicated bean would have silently become the app-wide executor
+     * (the {@code @Async}/{@code @ApplicationModuleListener} legs ride it,
+     * and {@code spring.task.execution.*} would stop applying to them). A
+     * non-default candidate keeps the Boot executor in its place; the
+     * {@code @Qualifier("mediaStorageCleanupExecutor")} injections resolve
+     * this bean exactly as before.</p>
      */
-    @Bean(name = "mediaStorageCleanupExecutor", destroyMethod = "close")
+    @Bean(name = "mediaStorageCleanupExecutor", defaultCandidate = false, destroyMethod = "close")
     Executor mediaStorageCleanupExecutor() {
         return Executors.newVirtualThreadPerTaskExecutor();
     }

@@ -67,10 +67,18 @@ merge is therefore an explicit three-step procedure:
 `npx wrangler r2 bucket lifecycle get <bucket>`, or
 `GetBucketLifecycleConfiguration`) — and SAVE the answer (the rollback
 reference too).
-2. **ADD the staging rule to the READ collection** — append the
-`marketplace-media-upload-staging-expire` rule (from the attached file) to
-the rules just read, preserving every existing rule's id, status, filter,
-and dates VERBATIM. Construct the FULL rule set in one document.
+2. **MERGE the provider file's rules into the READ collection — ALL of
+   them, repeatable (round 12, CodeRabbit 2026-12-01T17:10:08Z — the
+   Ly9y + Ly94 findings):** for EACH rule the attached file carries (the
+   AWS file's TWO rules — `marketplace-media-upload-staging-expire` AND
+   `marketplace-media-upload-staging-delete-markers`; the R2 file's one),
+   apply the idempotent merge: a read rule with the SAME id stays UNCHANGED;
+   an existing rule with the same id whose content DIFFERS from the file's
+   is UPDATED to the file's shape; a rule whose id is ABSENT is APPENDED
+   (AWS requires rule ids to be unique inside one configuration — a blind
+   append would send two rules with the same id and the provider rejects
+   the whole configuration). Every OTHER pre-existing rule stays VERBATIM
+   (id, status, filter, dates). Construct the FULL rule set in one document.
 3. **SEND the FULL rule set** — `PutBucketLifecycleConfiguration` (or
 `wrangler r2 bucket lifecycle set`) with the merged collection, never the
 attached file alone.

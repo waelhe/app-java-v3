@@ -350,6 +350,118 @@ class S3MediaStorageTest {
     }
 
     @Test
+    void g3_versionedErasureInstallsTheDeleteMarkerFirstAndRemovesItOnlyAfterAllVersions() {
+        // Round 12 (CodeRabbit 2026-12-01T17:10:08Z — the Ly-M finding, Major):
+        // a partial delete (the current v2 gone, the older v1 held) would
+        // REPUBLISH v1 through still-live un-versioned presigned GET links.
+        // The fix installs a delete marker FIRST (blocking un-versioned reads
+        // for the whole erasure window), batches the data versions WITHOUT
+        // the fresh marker, and removes the marker LAST by its own versionId.
+        // InOrder pins the wire sequence: deleteObject (marker install) →
+        // deleteObjects (the data versions, marker EXCLUDED) → deleteObjects
+        // (the marker's own versionId).
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET,
+                    Duration.ofMinutes(15), neverOpens());
+            String key = "listings/1/protected.jpg";
+            when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
+                    .thenReturn(GetBucketVersioningResponse.builder()
+                            .status(BucketVersioningStatus.ENABLED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenReturn(software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder()
+                            .deleteMarker(true).versionId("fresh-marker").build());
+            when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
+                    .thenReturn(software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
+                            .versions(java.util.List.of(
+                                    software.amazon.awssdk.services.s3.model.ObjectVersion.builder()
+                                            .key(key).versionId("v2").build(),
+                                    software.amazon.awssdk.services.s3.model.ObjectVersion.builder()
+                                            .key(key).versionId("v1").build(),
+                                    software.amazon.awssdk.services.s3.model.ObjectVersion.builder()
+                                            .key(key).versionId("fresh-marker").build()))
+                            .build());
+            when(client.deleteObjects(any(software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class)))
+                    .thenReturn(software.amazon.awssdk.services.s3.model.DeleteObjectsResponse.builder().build());
+
+            storage.deleteObjects(java.util.List.of(key));
+
+            var order = org.mockito.Mockito.inOrder(client);
+            order.verify(client).deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class));
+            var captor = org.mockito.ArgumentCaptor.forClass(
+                    software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
+            order.verify(client, org.mockito.Mockito.times(2))
+                    .deleteObjects(captor.capture());
+            // batch 1 = the data versions ONLY (v1, v2) — the fresh marker
+            // excluded; batch 2 = the fresh marker's own versionId, LAST.
+            var firstBatch = captor.getAllValues().get(0).delete().objects();
+            org.assertj.core.api.Assertions.assertThat(firstBatch)
+                    .extracting(software.amazon.awssdk.services.s3.model.ObjectIdentifier::versionId)
+                    .containsExactlyInAnyOrder("v1", "v2")
+                    .doesNotContain("fresh-marker");
+            var secondBatch = captor.getAllValues().get(1).delete().objects();
+            org.assertj.core.api.Assertions.assertThat(secondBatch)
+                    .singleElement()
+                    .satisfies(id -> {
+                        org.assertj.core.api.Assertions.assertThat(id.key()).isEqualTo(key);
+                        org.assertj.core.api.Assertions.assertThat(id.versionId()).isEqualTo("fresh-marker");
+                    });
+        }
+    }
+
+    @Test
+    void g3_aFailedVersionedErasureKeepsTheFreshMarkerInstalled() {
+        // Round 12 (Ly-M), the failure leg: the data-version delete fails
+        // after its three attempts — the fresh marker must STAY installed
+        // (never deleted by this attempt), keeping the un-versioned GET
+        // surface blocked while versions remain; the failure re-raises and
+        // the rows stay PURGE_PENDING for the resubmission sweep.
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET,
+                    Duration.ofMinutes(15), neverOpens());
+            String key = "listings/1/held.jpg";
+            when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
+                    .thenReturn(GetBucketVersioningResponse.builder()
+                            .status(BucketVersioningStatus.ENABLED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenReturn(software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder()
+                            .deleteMarker(true).versionId("fresh-marker").build());
+            when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
+                    .thenReturn(software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
+                            .versions(java.util.List.of(
+                                    software.amazon.awssdk.services.s3.model.ObjectVersion.builder()
+                                            .key(key).versionId("v1-locked").build(),
+                                    software.amazon.awssdk.services.s3.model.ObjectVersion.builder()
+                                            .key(key).versionId("fresh-marker").build()))
+                            .build());
+            when(client.deleteObjects(any(software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class)))
+                    .thenReturn(software.amazon.awssdk.services.s3.model.DeleteObjectsResponse.builder()
+                            .errors(java.util.List.of(software.amazon.awssdk.services.s3.model.S3Error.builder()
+                                    .key(key).versionId("v1-locked")
+                                    .code("AccessDenied").message("Object retention prevents deletion").build()))
+                            .build());
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                            () -> storage.deleteObjects(java.util.List.of(key)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("v1-locked");
+            // Every DeleteObjects call is a RETRY of the failed data batch
+            // (the per-batch retry loop issues it three times) — each carries
+            // the locked data version. The fresh marker's own removal NEVER
+            // issued: no request carries the marker alone (a marker-only
+            // request is exactly what the last-removal step would send).
+            var retries = org.mockito.ArgumentCaptor.forClass(
+                    software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
+            verify(client, org.mockito.Mockito.times(3))
+                    .deleteObjects(retries.capture());
+            org.assertj.core.api.Assertions.assertThat(retries.getAllValues())
+                    .allSatisfy(request -> org.assertj.core.api.Assertions
+                            .assertThat(request.delete().objects())
+                            .extracting(software.amazon.awssdk.services.s3.model.ObjectIdentifier::versionId)
+                            .contains("v1-locked"));
+        }
+    }
+
+    @Test
     void g3_versionIdDeleteWhoseAnswerCarriesDeleteMarkerTrueIsALegitimateSuccess() {
         // Round 11 (CodeRabbit 2026-12-01T15:30:50Z — the IikY finding, a
         // regression of my own round-9 guard): AWS's DeletedObject.deleteMarker
