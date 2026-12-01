@@ -119,11 +119,19 @@ class MediaPurgeStateServiceTest {
         var batch = new MediaPurgeStateService.PurgeBatch(
                 List.of("listings/1/a.jpg", "media-upload-staging/a"),
                 List.of(assetOne, assetTwo), List.of(reviewMediaId));
-        when(jdbcTemplate.update(anyString(), any(Object[].class))).thenReturn(2, 1);
+        when(jdbcTemplate.update(anyString(), any(Object[].class))).thenAnswer(invocation -> {
+            String sql = invocation.getArgument(0);
+            if (sql.startsWith("UPDATE media_assets")) return 2;
+            if (sql.startsWith("UPDATE review_media")) return 1;
+            if (sql.startsWith("DELETE FROM media_assets_aud")) return 2;
+            if (sql.startsWith("DELETE FROM review_media_aud")) return 1;
+            return 0;
+        });
 
         int result = new MediaPurgeStateService(jdbcTemplate).markPurged(userId, batch);
 
-        assertThat(result).isEqualTo(3);
+        // Contract: base rows (2 + 1) plus Envers mirrors (2 + 1).
+        assertThat(result).isEqualTo(6);
         verify(jdbcTemplate).update(
                 eq("UPDATE media_assets SET status = 'PURGED', version = version + 1 "
                         + "WHERE provider_id = ? AND id IN (?,?) AND status = 'PURGE_PENDING'"),
@@ -153,11 +161,15 @@ class MediaPurgeStateServiceTest {
         List<UUID> assetIds = java.util.stream.IntStream.range(0, 1_001)
                 .mapToObj(ignored -> UUID.randomUUID()).toList();
         var batch = new MediaPurgeStateService.PurgeBatch(List.of(), assetIds, List.of());
-        when(jdbcTemplate.update(anyString(), any(Object[].class))).thenReturn(1_000, 1);
+        when(jdbcTemplate.update(anyString(), any(Object[].class))).thenAnswer(invocation -> {
+            Object[] args = invocation.getArgument(1);
+            return args.length - 1;
+        });
 
         int result = new MediaPurgeStateService(jdbcTemplate).markPurged(userId, batch);
 
-        assertThat(result).isEqualTo(1_001);
+        // Base table and Envers mirror each contain 1,001 captured rows.
+        assertThat(result).isEqualTo(2_002);
         org.mockito.ArgumentCaptor<Object[]> arguments =
                 org.mockito.ArgumentCaptor.forClass(Object[].class);
         // B5 (base tables + mirrors): the 1,001-row finalize now issues FOUR
