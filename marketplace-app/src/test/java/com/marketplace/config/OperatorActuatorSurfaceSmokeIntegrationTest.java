@@ -1,5 +1,6 @@
 package com.marketplace.config;
 
+import com.marketplace.media.MediaObjectPurgeLock;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.actuate.audit.AuditEvent;
@@ -16,8 +17,16 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import test.config.IntegrationContainers;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
@@ -85,7 +94,63 @@ class OperatorActuatorSurfaceSmokeIntegrationTest {
     @Autowired
     private AuditEventRepository auditEventRepository;
 
+    @Autowired
+    private MediaObjectPurgeLock mediaObjectPurgeLock;
+
     /** The operator's own token — the ADMIN authority the /actuator/** rule requires. */
+    @Test
+    void mediaObjectPurgeLocksSerializeTheSameKeyAcrossDatabaseSessions() throws Exception {
+        String objectKey = "integration-test/" + UUID.randomUUID() + ".jpg";
+        CountDownLatch firstHasLock = new CountDownLatch(1);
+        CountDownLatch secondStarted = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch secondHasLock = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        try {
+            Future<?> first = executor.submit(() -> mediaObjectPurgeLock.withLocks(
+                    "test-media-bucket", List.of(objectKey), () -> {
+                        firstHasLock.countDown();
+                        try {
+                            if (!releaseFirst.await(10, TimeUnit.SECONDS)) {
+                                throw new AssertionError("Timed out waiting to release the first media purge lock");
+                            }
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError("Interrupted while holding the first media purge lock", interrupted);
+                        }
+                    }));
+
+            assertThat(firstHasLock.await(5, TimeUnit.SECONDS))
+                    .as("first PostgreSQL session acquired the advisory lock")
+                    .isTrue();
+
+            Future<?> second = executor.submit(() -> {
+                secondStarted.countDown();
+                mediaObjectPurgeLock.withLocks(
+                        "test-media-bucket", List.of(objectKey), secondHasLock::countDown);
+            });
+
+            assertThat(secondStarted.await(5, TimeUnit.SECONDS))
+                    .as("second worker started before checking lock contention")
+                    .isTrue();
+            assertThat(secondHasLock.await(250, TimeUnit.MILLISECONDS))
+                    .as("a second database session cannot enter the same object purge while the first holds its session lock")
+                    .isFalse();
+
+            releaseFirst.countDown();
+
+            assertThat(secondHasLock.await(5, TimeUnit.SECONDS))
+                    .as("second database session enters after the first releases its advisory lock")
+                    .isTrue();
+            first.get(5, TimeUnit.SECONDS);
+            second.get(5, TimeUnit.SECONDS);
+        } finally {
+            releaseFirst.countDown();
+            executor.shutdownNow();
+        }
+    }
+
     private static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors
             .JwtRequestPostProcessor operatorJwt() {
         return jwt().authorities(new SimpleGrantedAuthority("ROLE_ADMIN"));
