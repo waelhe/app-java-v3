@@ -148,13 +148,3 @@ public class MediaObjectPurgeLock implements ObjectPurgeLock {
         }
     }
 }
-
-/**
- * Narrow injection seam: the storage channel does not know how advisory locks
- * are implemented; production uses PostgreSQL, while isolated S3 tests can
- * execute the action synchronously.
- */
-@FunctionalInterface
-interface ObjectPurgeLock {
-    void withLocks(String bucket, Collection<String> objectKeys, Runnable action);
-}
