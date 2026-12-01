@@ -97,7 +97,6 @@ class OperatorActuatorSurfaceSmokeIntegrationTest {
     @Autowired
     private MediaObjectPurgeLock mediaObjectPurgeLock;
 
-    /** The operator's own token — the ADMIN authority the /actuator/** rule requires. */
     @Test
     void mediaObjectPurgeLocksSerializeTheSameKeyAcrossDatabaseSessions() throws Exception {
         String objectKey = "integration-test/" + UUID.randomUUID() + ".jpg";
@@ -151,6 +150,7 @@ class OperatorActuatorSurfaceSmokeIntegrationTest {
         }
     }
 
+    /** The operator's own token — the ADMIN authority the /actuator/** rule requires. */
     private static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors
             .JwtRequestPostProcessor operatorJwt() {
         return jwt().authorities(new SimpleGrantedAuthority("ROLE_ADMIN"));
