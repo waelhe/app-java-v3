@@ -36,6 +36,18 @@
 -- the siblings' pairs per the B1 shared-number-space discipline: gaps
 -- are benign, renumbering is not; the pair merges in creation order).
 --
+-- RENUMBER RECORD (2026-12-01, the hostile deep review of this PR): this
+-- pair was created as V303/V304 on 2026-11-20 unaware that the media
+-- erasure wave (#833, created 2026-11-12) had already taken V303/V304
+-- for its tombstone-status pair (and V305–V308 for staging keys and
+-- indexes) — a measured two-content-same-version collision: neither PR
+-- could merge after the other without a Flyway duplicate-version
+-- failure. Per the B1 creation-order discipline (the media pair predates
+-- this one), THIS pair moves above the sibling's whole V303–V308 block
+-- to V309/V310 — content preserved verbatim apart from these numbering records, never
+-- applied to any environment, so the renumber is free (the house's
+-- documented renumber precedent: V226→V229, V225→V230, V171–V182→V183–V194).
+--
 -- The eight-value set carries the SUPERSET of the in-flight waves: the
 -- constraint stays the union under any merge order — a superset is
 -- harmless (no runtime writes a value the enum lacks; the reverse (a
@@ -44,7 +56,7 @@
 --
 -- DROP + ADD (not a value-list ALTER): PostgreSQL replaces a CHECK by
 -- dropping and re-adding it; the NOT VALID half lands here, the
--- VALIDATE half in V304 under its own SHARE UPDATE EXCLUSIVE scan (the
+-- VALIDATE half in V310 under its own SHARE UPDATE EXCLUSIVE scan (the
 -- V68/V69 + V87 measured lesson).
 
 ALTER TABLE ledger_entries DROP CONSTRAINT chk_ledger_entries_entry_type;

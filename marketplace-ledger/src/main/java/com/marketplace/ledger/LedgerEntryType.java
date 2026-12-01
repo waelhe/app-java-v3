@@ -87,7 +87,7 @@ public enum LedgerEntryType {
      * carry no decision of record — their refunds stay fail-closed
      * (the documented owner-gate residual: no live inference can
      * reconstruct an unknowable historical decision). The database's
-     * closed set widens with this member through the V303/V304 pair
+     * closed set widens with this member through the V309/V310 pair
      * (the sibling pairs' own house shape verbatim).
      */
     SETTLEMENT_ZERO_COMMISSION
