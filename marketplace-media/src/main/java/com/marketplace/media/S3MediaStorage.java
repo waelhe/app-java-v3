@@ -378,8 +378,25 @@ final class S3MediaStorage implements AutoCloseable {
             return;
         }
 
-        GetBucketVersioningResponse versioning = circuitBreaker.executeSupplier(() ->
-                client.getBucketVersioning(GetBucketVersioningRequest.builder().bucket(bucket).build()));
+        // Round 10 (CodeRabbit 2026-12-01T13:03:40Z — the shared-breaker
+        // isolation): the conversion happens INSIDE the breaker's decorated
+        // supplier — Resilience4j's ignore-exceptions predicate classifies the
+        // exception the LAMBDA throws, so a 401/403 permission denial is
+        // reclassified as S3CapabilityException before the breaker sees it
+        // (the mediaStorage ignore-exceptions list carries the type; a static
+        // capability misconfiguration must not open the breaker the upload
+        // confirmations ride). The erasure still FAILS CLOSED — the exception
+        // propagates and the tombstone stays PURGE_PENDING.
+        GetBucketVersioningResponse versioning = circuitBreaker.executeSupplier(() -> {
+            try {
+                return client.getBucketVersioning(GetBucketVersioningRequest.builder().bucket(bucket).build());
+            } catch (S3Exception ex) {
+                if (S3CapabilityException.isPermissionDenial(ex)) {
+                    throw new S3CapabilityException("GetBucketVersioning", ex);
+                }
+                throw ex;
+            }
+        });
         if (versioning == null) {
             throw new IllegalStateException("S3 returned no bucket-versioning response; refusing key-only erasure");
         }
@@ -492,8 +509,21 @@ final class S3MediaStorage implements AutoCloseable {
                 request.versionIdMarker(versionIdMarker);
             }
 
-            ListObjectVersionsResponse page = circuitBreaker.executeSupplier(
-                    () -> client.listObjectVersions(request.build()));
+            // Round 10 (same shared-breaker isolation as the versioning read above):
+            // the 401/403 reclassification to S3CapabilityException happens inside
+            // the decorated supplier so the mediaStorage breaker ignores it — a
+            // missing s3:ListBucketVersions is configuration debt, not channel
+            // health; every other S3Exception still counts.
+            ListObjectVersionsResponse page = circuitBreaker.executeSupplier(() -> {
+                try {
+                    return client.listObjectVersions(request.build());
+                } catch (S3Exception ex) {
+                    if (S3CapabilityException.isPermissionDenial(ex)) {
+                        throw new S3CapabilityException("ListObjectVersions", ex);
+                    }
+                    throw ex;
+                }
+            });
             if (page == null) {
                 throw new IllegalStateException("S3 returned no version-list response for key " + exactKey);
             }

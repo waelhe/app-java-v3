@@ -619,6 +619,20 @@ resilience4j:
           - com.marketplace.shared.api.ServiceUnavailableException
       mediaStorage:
         base-config: default
+        # Round 10 (CodeRabbit 2026-12-01T13:03:40Z on 5c1f37f48 — the
+        # staging-cleanup/erasure capability reads share this breaker with
+        # copyVerifiedObject's upload-confirmation legs): a 401/403 on
+        # GetBucketVersioning/ListObjectVersions is the storage identity's
+        # missing-REQUIRED-permission configuration debt (the IAM contract
+        # S3MediaStorage documents), never channel health — the official
+        # ignore-exceptions mechanism (the paymentProcessing/aiChat
+        # precedents' own tool) keeps the breaker honest about the storage
+        # channel only, so repeated capability misconfigurations cannot open
+        # the breaker and fail NEW upload confirmations before the copy.
+        # The erasure itself still fails closed — the exception type only
+        # reclassifies the breaker's accounting (S3CapabilityException).
+        ignore-exceptions:
+          - com.marketplace.media.S3CapabilityException
   retry:
     configs:
       default:

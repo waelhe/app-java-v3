@@ -819,6 +819,58 @@ class S3MediaStorageTest {
     }
 
     @Test
+    void g3_permissionDeniedCapabilityReadAnswersS3CapabilityException_neverTheBreakerCountedS3Exception() {
+        // Round 10 (CodeRabbit 2026-12-01T13:03:40Z): a 401/403 on the
+        // GetBucketVersioning capability read is the storage identity's
+        // missing-REQUIRED-permission configuration debt — the reclassification
+        // to S3CapabilityException happens INSIDE the decorated supplier (the
+        // mediaStorage ignore-exceptions list carries the type, pinned by
+        // MediaStorageResilienceFilesTest), so the shared breaker the upload
+        // confirmations ride never counts it. The erasure itself still FAILS
+        // CLOSED — the exception propagates.
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(
+                    presigner, client, BUCKET, Duration.ofMinutes(15), neverOpens());
+            when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
+                    .thenThrow(software.amazon.awssdk.services.s3.model.S3Exception.builder()
+                            .statusCode(403).message("AccessDenied")
+                            .awsErrorDetails(software.amazon.awssdk.awscore.exception.AwsErrorDetails.builder()
+                                    .errorCode("AccessDenied")
+                                    .errorMessage("Access Denied")
+                                    .build())
+                            .build());
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                            () -> storage.deleteObjects(java.util.List.of("listings/1/perm.jpg")))
+                    .isInstanceOf(S3CapabilityException.class)
+                    .hasMessageContaining("GetBucketVersioning")
+                    .hasCauseInstanceOf(software.amazon.awssdk.services.s3.model.S3Exception.class);
+            verify(client, org.mockito.Mockito.never())
+                    .listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class));
+        }
+    }
+
+    @Test
+    void g3_otherStorageFailuresOnTheCapabilityReadStillAnswerTheRawS3Exception() {
+        // The isolation is NARROW: a 5xx/429 on the same read is a real channel
+        // answer and keeps counting toward the breaker (propagates as the raw
+        // S3Exception the breaker records).
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(
+                    presigner, client, BUCKET, Duration.ofMinutes(15), neverOpens());
+            when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
+                    .thenThrow(software.amazon.awssdk.services.s3.model.S3Exception.builder()
+                            .statusCode(503).message("ServiceUnavailable")
+                            .build());
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                            () -> storage.deleteObjects(java.util.List.of("listings/1/outage.jpg")))
+                    .isInstanceOf(software.amazon.awssdk.services.s3.model.S3Exception.class)
+                    .isNotInstanceOf(S3CapabilityException.class);
+        }
+    }
+
+    @Test
     void g3_unknownSdkVersioningStatusFailsClosedWithoutKeyOnlyDelete() {
         try (S3Presigner presigner = realPresigner()) {
             S3MediaStorage storage = new S3MediaStorage(
