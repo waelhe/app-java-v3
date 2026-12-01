@@ -64,7 +64,7 @@ file carries the `marketplace-media-upload-staging-expire` rule alone). The
 merge is therefore an explicit three-step procedure:
 
 1. **READ the current configuration first** — the provider's own read (R2:
-`npx wrangler r2 bucket lifecycle get <bucket>`, or
+`npx wrangler r2 bucket lifecycle list <bucket>`, or
 `GetBucketLifecycleConfiguration`) — and SAVE the answer (the rollback
 reference too).
 2. **MERGE the provider file's rules into the READ collection — ALL of
