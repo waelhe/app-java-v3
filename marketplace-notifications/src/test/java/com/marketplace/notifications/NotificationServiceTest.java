@@ -831,15 +831,17 @@ class NotificationServiceTest {
 
     @Test
     void legacyNullOccurrenceDeliveryDeclinesTheKeyToTheTransportFallback() {
-        // CodeRabbit full review on 41b2432ac5 (finding 3) + the R6 law:
-        // publications persisted BEFORE this PR widened the community events
-        // deserialize commentId/reactionId as null on a registry replay. A
-        // null occurrence id must NEVER be stringified into the key —
-        // "…-null" would collapse distinct legacy occurrences into one
-        // false shared identity. The delivery declines the caller key
-        // entirely and the transport's fallback content fingerprint applies,
-        // exactly the pre-widening behavior those publications were first
-        // sent under.
+        // CodeRabbit full review on 41b2432ac5 (finding 3) + the R6 law + round 5
+        // (2026-12-01): publications persisted BEFORE this PR widened the community
+        // events deserialize commentId/reactionId as null on a registry replay. A
+        // null occurrence id must NEVER be stringified into the key — "…-null"
+        // would collapse distinct legacy occurrences into one false shared
+        // identity. The delivery declines the caller key entirely: the transport
+        // sends the request with NO Idempotency-Key header (a keyless request is
+        // never deduped by Resend), so two INDEPENDENT legacy facts that render
+        // identically each get their email — the retired content fingerprint
+        // collapsed them into one provider record and silently dropped the second
+        // email within 24h.
         NotificationRepository repository = mock(NotificationRepository.class);
         BookingParticipantProvider bookingProvider = mock(BookingParticipantProvider.class);
         PaymentIntentLookupPort paymentIntentLookupPort = mock(PaymentIntentLookupPort.class);

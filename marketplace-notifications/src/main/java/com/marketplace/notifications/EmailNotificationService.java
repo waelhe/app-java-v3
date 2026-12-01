@@ -62,8 +62,12 @@ public class EmailNotificationService {
      * OCCURRENCE key rides through to the transport — the notification's own
      * event identity (its type plus the occurrence-bearing identifiers), so
      * the provider's idempotency distinguishes two distinct occurrences that
-     * render identically. Callers without a natural occurrence key keep the
-     * legacy overload (the transport's fallback fingerprint).
+     * render identically. Callers without a natural occurrence key (the
+     * legacy null-occurrence decline) send NO key: the transport carries NO
+     * Idempotency-Key header and the provider never dedupes the request
+     * (round 5, 2026-12-01 — the retired content fingerprint collapsed two
+     * INDEPENDENT legacy facts that render identically into one provider
+     * record and silently dropped the second email).
      *
      * <p><b>Current payload policy (fail-closed, documented — owner gate
      * #857 open):</b> the key stays stable across redelivery attempts while

@@ -1071,8 +1071,12 @@ public class NotificationService {
      * community events). Stringifying the null would collapse DISTINCT
      * legacy occurrences into one false shared identity ("…-null"), so the
      * method declines the caller key entirely: the caller sends NO key and
-     * the transport's fallback content fingerprint applies — exactly the
-     * pre-widening behavior those publications were first sent under
+     * the transport sends the request with NO Idempotency-Key header (round
+     * 5, 2026-12-01: the old content-fingerprint fallback collapsed two
+     * INDEPENDENT legacy facts that render identically into one provider
+     * idempotency record — Resend answered the first request's result and
+     * silently dropped the second email within 24h; a keyless request is
+     * never deduped, so every independent legacy fact gets its email)
      * (CodeRabbit full review on 41b2432ac5, finding 3: derive/exclude/
      * defer — exclusion chosen; deriving a distinctive identity from the
      * legacy event is impossible by mechanism (the data never carried the

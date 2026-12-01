@@ -1,9 +1,5 @@
 package com.marketplace.shared.email;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 
@@ -24,14 +20,22 @@ import org.thymeleaf.context.Context;
  * <p>The idempotency key rides the caller's DELIVERY KEY — the
  * notification's occurrence identity (CodeRabbit round 1: two distinct
  * occurrences that render identically must never collapse into one provider
- * idempotency record). Callers without an occurrence key fall back to a
- * SHA-256 fingerprint of the exact provider request body (from, to, subject,
- * and rendered HTML). Resend rejects a reused key with a different body.
- * Event callers therefore supply an occurrence key and keep the body stable
- * across retries. Resend retains keys for 24 hours; this is a bounded retry
- * safeguard, not a claim of permanent exactly-once delivery. A durable
- * event/delivery identifier is still required for stronger long-term
- * deduplication.
+ * idempotency record). A caller that cannot supply an occurrence key (the
+ * legacy null-occurrence decline) sends NO key at all: the request carries
+ * NO Idempotency-Key header and Resend never dedupes it (round 5,
+ * 2026-12-01: the retired content fingerprint — SHA-256 of from/to/subject/
+ * rendered HTML — collapsed two INDEPENDENT legacy facts that render
+ * identically into one provider record, and Resend answered the first
+ * request's result without sending the second email for 24 hours — resend
+ * .com/docs/dashboard/emails/idempotency-keys; the in-app notification
+ * stayed but the second legacy comment's/reaction's email vanished
+ * silently). The honest trade: an ambiguous retry of the SAME legacy
+ * delivery may re-send a rare duplicate — accepted over silently dropping
+ * an independent fact's email. Event callers supply an occurrence key and
+ * keep the body stable across retries. Resend retains keys for 24 hours;
+ * this is a bounded retry safeguard, not a claim of permanent exactly-once
+ * delivery. A durable event/delivery identifier is still required for
+ * stronger long-term deduplication.
  */
 public class ResendEmailSender implements EmailSender {
 
@@ -96,14 +100,23 @@ public class ResendEmailSender implements EmailSender {
             String html = templateEngine.process(template, context);
 
             SendEmailRequest request = new SendEmailRequest(from, List.of(to), subject, html);
-            String idempotencyKey = deliveryKey != null && !deliveryKey.isBlank()
-                    ? deliveryKey
-                    : idempotencyKey(from, to, subject, html);
+            // Round 5 (2026-12-01): a null/blank delivery key (the legacy
+            // null-occurrence decline) sends NO Idempotency-Key header at
+            // all — Resend never dedupes a keyless request. The retired
+            // content fingerprint collapsed independent legacy facts that
+            // rendered identically into one provider record, silently
+            // dropping the second email within 24h (the finding's own
+            // scenario); a rare duplicate on an ambiguous retry of the SAME
+            // legacy delivery is the accepted, honest trade.
+            boolean keyless = deliveryKey == null || deliveryKey.isBlank();
 
-            SendEmailResponse response = restClient.post()
+            RestClient.RequestBodySpec spec = restClient.post()
                     .uri("/emails")
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .header("Idempotency-Key", idempotencyKey)
+                    .contentType(MediaType.APPLICATION_JSON);
+            if (!keyless) {
+                spec.header("Idempotency-Key", deliveryKey);
+            }
+            SendEmailResponse response = spec
                     .body(request)
                     .retrieve()
                     .body(SendEmailResponse.class);
@@ -117,24 +130,6 @@ public class ResendEmailSender implements EmailSender {
         } catch (Exception ex) {
             log.error("Failed to send email via Resend: template={}", template, ex);
             throw new EmailSendException("Failed to send email via Resend", ex);
-        }
-    }
-
-    /**
-     * The fallback fingerprint covers the complete Resend request body:
-     * sender, recipient, subject, and rendered HTML.
-     * This guarantees that a changed payload cannot reuse a provider key
-     * (Resend returns 409 for that mismatch). Callers that need retry
-     * deduplication must supply a stable occurrence key AND stable payload.
-     */
-    private static String idempotencyKey(String from, String to, String subject, String html) {
-        String fingerprint = String.join("\n", from, to, subject, html);
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                    .digest(fingerprint.getBytes(StandardCharsets.UTF_8));
-            return "marketplace-email-" + HexFormat.of().formatHex(digest);
-        } catch (NoSuchAlgorithmException ex) {
-            throw new IllegalStateException("SHA-256 is unavailable", ex);
         }
     }
 

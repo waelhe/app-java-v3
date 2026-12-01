@@ -21,7 +21,11 @@ import java.util.Map;
  * mechanism (Resend: the {@code Idempotency-Key} header) — and a time-varying
  * payload (the password-reset's remaining-minutes) must ride the key's
  * STABLE occurrence identity, not its rendered instant, so the registry's
- * resubmission of the SAME event replays rather than double-sends.</p>
+ * resubmission of the SAME event replays rather than double-sends. A caller
+ * that CANNOT supply an occurrence key (the legacy null-occurrence decline)
+ * passes null: the transport sends the request with NO idempotency key at
+ * all — round 5 on #840 (2026-12-01) retired the content-fingerprint
+ * fallback exactly because it collapsed independent legacy facts.</p>
  */
 public interface EmailSender {
 

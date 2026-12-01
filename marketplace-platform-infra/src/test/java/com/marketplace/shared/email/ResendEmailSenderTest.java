@@ -24,7 +24,13 @@ class ResendEmailSenderTest {
     private static final String FROM = "Marketplace <no-reply@example.com>";
 
     @Test
-    void sendsRenderedMessageOverHttpsWithStableIdempotencyKey() {
+    void sendsRenderedMessageOverHttpsWithoutIdempotencyKeyWhenCallerSuppliesNone() {
+        // Round 5 (2026-12-01): a caller that supplies NO delivery key (the
+        // legacy null-occurrence decline) sends the request with NO
+        // Idempotency-Key header — Resend never dedupes a keyless request, so
+        // every independent legacy fact gets its email (the retired content
+        // fingerprint reused one key for identical renders and silently
+        // dropped the second send within 24h).
         RestClient.Builder builder = RestClient.builder().baseUrl("https://api.resend.com")
                 .defaultHeader("Authorization", "Bearer test-resend-key");
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
@@ -32,7 +38,6 @@ class ResendEmailSenderTest {
         when(templateEngine.process(org.mockito.ArgumentMatchers.eq("email/notification"),
                 org.mockito.ArgumentMatchers.any(Context.class))).thenReturn("<p>Booking confirmed</p>");
 
-        AtomicReference<String> firstKey = new AtomicReference<>();
         server.expect(requestTo("https://api.resend.com/emails"))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(header("Authorization", "Bearer test-resend-key"))
@@ -40,23 +45,16 @@ class ResendEmailSenderTest {
                 .andExpect(jsonPath("$.to[0]").value("member@example.com"))
                 .andExpect(jsonPath("$.subject").value("Booking confirmed"))
                 .andExpect(jsonPath("$.html").value("<p>Booking confirmed</p>"))
-                .andExpect(request -> firstKey.set(request.getHeaders().getFirst("Idempotency-Key")))
-                .andRespond(withSuccess("{\"id\":\"email_test_123\"}", MediaType.APPLICATION_JSON));
-
-        server.expect(requestTo("https://api.resend.com/emails"))
-                .andExpect(method(HttpMethod.POST))
                 .andExpect(request -> assertThat(request.getHeaders().getFirst("Idempotency-Key"))
-                        .isEqualTo(firstKey.get()))
+                        .as("a keyless send carries no Idempotency-Key header")
+                        .isNull())
                 .andRespond(withSuccess("{\"id\":\"email_test_123\"}", MediaType.APPLICATION_JSON));
 
         ResendEmailSender sender = new ResendEmailSender(builder.build(), templateEngine,
                 new MailChannelProperties(null, FROM));
         sender.send("member@example.com", "Booking confirmed", "email/notification",
                 Map.of("message", "Booking confirmed"));
-        sender.send("member@example.com", "Booking confirmed", "email/notification",
-                Map.of("message", "Booking confirmed"));
 
-        assertThat(firstKey.get()).isNotBlank().hasSize(82);
         server.verify();
     }
 
@@ -189,22 +187,26 @@ class ResendEmailSenderTest {
     }
 
     /**
-     * The fallback fingerprint covers the provider request body. Different
-     * rendered HTML must therefore produce a different key, avoiding
-     * Resend's 409 same-key/different-payload response.
+     * Round 5 (2026-12-01): the LEGACY null-occurrence decline — no delivery
+     * key — must send the request with NO Idempotency-Key header at all:
+     * Resend never dedupes a keyless request, so two INDEPENDENT legacy facts
+     * that render IDENTICALLY both get their email. The retired content
+     * fingerprint collapsed them into one provider idempotency record —
+     * Resend answered the first request's result without sending the second
+     * email within 24 hours (resend.com/docs/dashboard/emails/idempotency-keys).
      */
     @Test
-    void legacyFallbackKeyIncludesRenderedPayloadWhenNoDeliveryKeyIsProvided() {
+    void noDeliveryKeySendsNoIdempotencyHeaderSoIndependentLegacyFactsNeverCollapse() {
         RestClient.Builder builder = RestClient.builder().baseUrl("https://api.resend.com")
                 .defaultHeader("Authorization", "Bearer test-resend-key");
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
         TemplateEngine templateEngine = org.mockito.Mockito.mock(TemplateEngine.class);
         when(templateEngine.process(org.mockito.ArgumentMatchers.eq("email/password-reset"),
                 org.mockito.ArgumentMatchers.any(Context.class)))
-                .thenReturn("<p>29 minutes</p>", "<p>28 minutes</p>");
+                .thenReturn("<p>29 minutes</p>");
 
-        AtomicReference<String> firstKey = new AtomicReference<>();
-        AtomicReference<String> secondKey = new AtomicReference<>();
+        AtomicReference<String> firstKey = new AtomicReference<>("sentinel-not-null");
+        AtomicReference<String> secondKey = new AtomicReference<>("sentinel-not-null");
         server.expect(requestTo("https://api.resend.com/emails"))
                 .andExpect(method(HttpMethod.POST))
                 .andExpect(jsonPath("$.html").value("<p>29 minutes</p>"))
@@ -212,22 +214,26 @@ class ResendEmailSenderTest {
                 .andRespond(withSuccess("{\"id\":\"email_x\"}", MediaType.APPLICATION_JSON));
         server.expect(requestTo("https://api.resend.com/emails"))
                 .andExpect(method(HttpMethod.POST))
+                .andExpect(jsonPath("$.html").value("<p>29 minutes</p>"))
                 .andExpect(request -> secondKey.set(request.getHeaders().getFirst("Idempotency-Key")))
-                .andRespond(withSuccess("{\"id\":\"email_x\"}", MediaType.APPLICATION_JSON));
+                .andRespond(withSuccess("{\"id\":\"email_y\"}", MediaType.APPLICATION_JSON));
 
         ResendEmailSender sender = new ResendEmailSender(builder.build(), templateEngine,
                 new MailChannelProperties(null, FROM));
-        // no delivery key: the SAME variables map (the request shape), but
-        // the RENDERED html drifts between the two sends
+        // no delivery key on either send — the legacy decline — and the TWO
+        // sends render IDENTICALLY (the finding's own collapsing scenario)
         java.util.Map<String, Object> variables = new java.util.HashMap<>();
         variables.put("resetLink", "link-2");
         sender.send("member@example.com", "Reset Your Password", "email/password-reset",
-                Map.copyOf(variables));
+                Map.copyOf(variables), null);
         sender.send("member@example.com", "Reset Your Password", "email/password-reset",
-                Map.copyOf(variables));
+                Map.copyOf(variables), null);
 
-        assertThat(firstKey.get()).isNotBlank().hasSize(82);
-        assertThat(secondKey.get()).isNotBlank().hasSize(82).isNotEqualTo(firstKey.get());
+        // Both requests carried NO Idempotency-Key header — never deduped by
+        // Resend — and both were accepted (two independent emails).
+        assertThat(firstKey.get()).as("the first legacy send carries no idempotency key").isNull();
+        assertThat(secondKey.get()).as("the second independent legacy send carries no idempotency key either")
+                .isNull();
         server.verify();
     }
 }
