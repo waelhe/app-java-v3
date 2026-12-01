@@ -1402,7 +1402,7 @@ class S3MediaStorageTest {
                     });
             givenSuccessfulDeleteObjects();
 
-            storage.deleteObjects(java.util.List.of("listings/2/z.jpg", "listings/1/a.jpg"));
+            storage.deleteObjects(java.util.List.of("listings/2/z.jpg", "listings/1/a.jpg", "listings/2/z.jpg"));
 
             org.assertj.core.api.Assertions.assertThat(lockGroups)
                     .containsExactly(java.util.List.of("listings/1/a.jpg", "listings/2/z.jpg"));
