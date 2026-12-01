@@ -54,7 +54,8 @@ class MediaConfig {
     @Bean(destroyMethod = "close")
     @Conditional(MediaStorageConfiguredCondition.class)
     S3MediaStorage s3MediaStorage(MediaProperties properties, Environment environment,
-                                   CircuitBreakerRegistry circuitBreakerRegistry) {
+                                   CircuitBreakerRegistry circuitBreakerRegistry,
+                                   ObjectPurgeLock objectPurgeLock) {
         // House fail-fast-in-prod pattern (JwkSourceProdHardening,
         // OAuth2ClientSecretInitializer — CodeRabbit #242 round 2): the
         // cleartext-endpoint escape hatch exists for local emulators only and
@@ -77,7 +78,8 @@ class MediaConfig {
         return new S3MediaStorage(
                 properties.storage(),
                 properties.limits().presignTtl(),
-                mediaStorage
+                mediaStorage,
+                objectPurgeLock
         );
     }
 }
