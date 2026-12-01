@@ -3,6 +3,8 @@ package com.marketplace.shared.email;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.core.env.MutablePropertySources;
+import org.springframework.core.env.StandardEnvironment;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -29,6 +31,27 @@ class MailProviderValidationAutoConfigurationTest {
                     EmailServiceAutoConfiguration.class,
                     ResendEmailSenderAutoConfiguration.class,
                     MailProviderValidationAutoConfiguration.class));
+
+    /**
+     * Round 4 (CodeRabbit 2026-12-01T09:27:43Z): the absence tests' environment
+     * carries NO system property sources — {@link StandardEnvironment}'s default
+     * context resolves properties from the HOST's system properties and
+     * environment (a developer machine or CI runner that carries
+     * {@code MARKETPLACE_MAIL_PROVIDER} would satisfy the guard's relaxed
+     * binding and the absence assertion would fail despite a correct
+     * implementation). The empty {@code customizePropertySources} is the
+     * documented extension point: neither systemProperties nor
+     * systemEnvironment joins the context — the provider can only be
+     * genuinely absent.
+     */
+    private static final StandardEnvironment ENVIRONMENT_WITHOUT_SYSTEM_SOURCES =
+            new StandardEnvironment() {
+                @Override
+                protected void customizePropertySources(MutablePropertySources propertySources) {
+                    // Intentionally empty: the absence assertions are never
+                    // satisfied by the host environment.
+                }
+            };
 
     /**
      * The review's own reproducer: a typo'd provider ({@code resned})
@@ -69,10 +92,18 @@ class MailProviderValidationAutoConfigurationTest {
      */
     @Test
     void anAbsentProviderBootsOnTheSmtpDefault() {
-        runner.run(context -> {
-            assertThat(context).hasNotFailed();
-            assertThat(context.getBean(MailProviderProperties.class).provider()).isEqualTo("smtp");
-        });
+        // Round 4 (CodeRabbit 2026-12-01T09:27:43Z): the absence run installs an
+        // environment with NO system property sources through the documented
+        // withInitializer(context -> setEnvironment(...)) hook (Boot 4.x runner
+        // has no withEnvironment; the initializer runs before refresh) — a host
+        // carrying MARKETPLACE_MAIL_PROVIDER (a developer machine, a CI runner)
+        // would otherwise satisfy the guard's relaxed binding and this test
+        // would assert a WRONG provider.
+        runner.withInitializer(context -> context.setEnvironment(ENVIRONMENT_WITHOUT_SYSTEM_SOURCES))
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(MailProviderProperties.class).provider()).isEqualTo("smtp");
+                });
     }
 
     /**

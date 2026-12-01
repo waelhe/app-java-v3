@@ -5,6 +5,8 @@ import org.springframework.boot.context.annotation.UserConfigurations;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.MutablePropertySources;
+import org.springframework.core.env.StandardEnvironment;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -39,6 +41,31 @@ class ResendPropertiesTest {
     private final ApplicationContextRunner runner = new ApplicationContextRunner()
             .withConfiguration(UserConfigurations.of(ResendPropertiesOnly.class));
 
+    /**
+     * Round 4 (CodeRabbit 2026-12-01T09:27:43Z): the ABSENCE tests' environment
+     * carries NO system property sources — {@link StandardEnvironment}'s default
+     * context resolves {@code ${RESEND_API_KEY}} from the HOST's system properties
+     * and environment (a developer machine or CI runner that carries a real
+     * key would satisfy the placeholder, the context would boot, and the
+     * hasFailed assertion would fail despite a correct implementation). The
+     * override is the documented extension point: an empty
+     * {@code customizePropertySources} joins NEITHER systemProperties NOR
+     * systemEnvironment — the placeholder can only stay unresolved. The
+     * runner installs it through the documented
+     * {@code withInitializer(context -> setEnvironment(...))} hook (Boot 4.x
+     * runner has no withEnvironment; the initializer runs before refresh,
+     * and the runner's own property values apply to the replaced
+     * environment).
+     */
+    private static final StandardEnvironment ENVIRONMENT_WITHOUT_SYSTEM_SOURCES =
+            new StandardEnvironment() {
+                @Override
+                protected void customizePropertySources(MutablePropertySources propertySources) {
+                    // Intentionally empty: the absence assertions' placeholders
+                    // are never satisfied by the host environment.
+                }
+            };
+
     /** A provisioned key binds and reaches the record untouched. */
     @Test
     void aProvisionedKeyBinds() {
@@ -57,7 +84,8 @@ class ResendPropertiesTest {
      */
     @Test
     void theUnresolvedPlaceholderFailsStartupAsAbsent() {
-        runner.withPropertyValues("marketplace.mail.resend.api-key=${RESEND_API_KEY}")
+        runner.withInitializer(context -> context.setEnvironment(ENVIRONMENT_WITHOUT_SYSTEM_SOURCES))
+                .withPropertyValues("marketplace.mail.resend.api-key=${RESEND_API_KEY}")
                 .run(context -> {
                     assertThat(context).hasFailed();
                     assertThat(chainMessagesOf(context)).contains("marketplace.mail.resend.api-key")
