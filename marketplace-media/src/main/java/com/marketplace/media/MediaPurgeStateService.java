@@ -3,6 +3,7 @@ package com.marketplace.media;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
@@ -121,16 +122,20 @@ public class MediaPurgeStateService {
     public int markPurged(UUID userId, PurgeBatch batch) {
         int assets = markPurged("media_assets", "provider_id", userId, batch.mediaAssetIds());
         int reviewMedia = markPurged("review_media", "uploader_id", userId, batch.reviewMediaIds());
-        deleteMirrors("media_assets_aud", "provider_id", userId, batch.mediaAssetIds());
-        deleteMirrors("review_media_aud", "uploader_id", userId, batch.reviewMediaIds());
-        return assets + reviewMedia;
+        int assetAuditRows = deleteMirrors("media_assets_aud", "provider_id", userId, batch.mediaAssetIds());
+        int reviewAuditRows = deleteMirrors("review_media_aud", "uploader_id", userId, batch.reviewMediaIds());
+        // AuthoredContentPurgePort counts the affected base rows AND their
+        // Envers mirror rows; keeping that contract here makes the identity
+        // orchestrator's per-module totals truthful.
+        return assets + reviewMedia + assetAuditRows + reviewAuditRows;
     }
 
-    /** Deletes the captured ids' Envers revisions, in the same 1,000-id batches. */
-    private void deleteMirrors(String table, String ownerColumn, UUID userId, List<UUID> ids) {
+    /** Deletes captured Envers revisions and returns the actual mirror-row count. */
+    private int deleteMirrors(String table, String ownerColumn, UUID userId, List<UUID> ids) {
         if (ids.isEmpty()) {
-            return;
+            return 0;
         }
+        int deleted = 0;
         for (int start = 0; start < ids.size(); start += UPDATE_BATCH_SIZE) {
             List<UUID> chunk = ids.subList(start, Math.min(start + UPDATE_BATCH_SIZE, ids.size()));
             String placeholders = String.join(",", java.util.Collections.nCopies(chunk.size(), "?"));
@@ -140,8 +145,9 @@ public class MediaPurgeStateService {
             for (int i = 0; i < chunk.size(); i++) {
                 args[i + 1] = chunk.get(i);
             }
-            jdbcTemplate.update(sql, args);
+            deleted += jdbcTemplate.update(sql, args);
         }
+        return deleted;
     }
 
     private void markPending(String table, String ownerColumn, UUID userId, List<UUID> ids) {
