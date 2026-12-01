@@ -145,11 +145,19 @@ public class AuthoredContentPurgeService {
                 String adapter = port.getClass().getSimpleName();
                 failedAdapters.add(adapter);
                 // CWE-532 discipline: the adapter name and the failure's
-                // technical class/message only — never text content.
+                // technical class only — never text content, and never the raw
+                // exception MESSAGE either (round 11, CodeRabbit
+                // 2026-12-01T15:30:50Z — the IikA finding): a native-SQL
+                // constraint failure (a unique or CHECK violation) carries the
+                // offending ROW VALUES inside the driver's own message text —
+                // authored texts and personal data must never reach the log
+                // store through that side door (CWE-532). The class name
+                // identifies the failure for the operator; the stack trace (not
+                // logged) keeps the detail for the debugger.
                 log.error("Authored content purge adapter failed: userId={}, adapter={}, "
-                                + "failure={}: {} — the completed adapters stay committed "
+                                + "failure={} — the completed adapters stay committed "
                                 + "and the publication stays open for resubmission",
-                        userId, adapter, ex.getClass().getName(), ex.getMessage());
+                        userId, adapter, ex.getClass().getName());
             }
         }
 

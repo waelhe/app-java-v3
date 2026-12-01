@@ -85,7 +85,10 @@ class MediaServiceTest {
     void setUp() {
         service = new MediaService(repository, storageProvider, mediaProperties(),
                 listingPriceProvider, listingPublicStatePort, providerLookupPort, postLookupPort,
-                productLookupPort, currentUserProvider, eventPublisher, new MediaThumbnailMetrics(meterRegistry));
+                productLookupPort, currentUserProvider, eventPublisher, new MediaThumbnailMetrics(meterRegistry),
+                // Round 11 (IikH): the unit tests' cleanup stays synchronous
+                // (the no-transaction path runs the task inline anyway).
+                Runnable::run);
         // R5 default: the listing is on the public surface — every test that
         // does not stub the publication state explicitly reads the public
         // path (the pre-fix behavior's surface).

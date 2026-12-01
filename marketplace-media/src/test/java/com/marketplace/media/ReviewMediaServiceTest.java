@@ -60,7 +60,9 @@ class ReviewMediaServiceTest {
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(UUID.randomUUID());
         when(currentUserProvider.isAdmin(authentication)).thenReturn(false);
         service = new ReviewMediaService(reviewMediaRepository, storage, PROPERTIES,
-                reviewLookupPort, currentUserProvider);
+                reviewLookupPort, currentUserProvider,
+                // Round 11 (IikH): the unit tests' cleanup stays synchronous.
+                Runnable::run);
     }
 
     private ReviewMedia asset(UUID reviewId, UUID uploaderId, MediaAssetStatus status) {

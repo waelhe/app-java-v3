@@ -55,11 +55,27 @@ Apply an enabled one-day expiration rule to the exact prefix
   surface is fine; matching the file's format to the chosen surface is the
   operator's step.
 
-The lifecycle configuration is bucket-wide configuration. Merge these rules
-with existing rules; do not replace an existing lifecycle configuration
-blindly. Cloudflare's Wrangler `lifecycle set` and S3
-`PutBucketLifecycleConfiguration` set the bucket's rule collection. R2
-lifecycle management requires the `Workers R2 Storage Write` permission group;
+The lifecycle configuration is bucket-wide configuration, and BOTH apply
+surfaces (Cloudflare's Wrangler `lifecycle set` and S3
+`PutBucketLifecycleConfiguration`) SET the bucket's ENTIRE rule collection —
+applying the attached file AS-IS would DELETE every pre-existing rule on the
+bucket (round 11, CodeRabbit 2026-12-01T15:30:50Z — the Iij5 finding: the
+file carries the `marketplace-media-upload-staging-expire` rule alone). The
+merge is therefore an explicit three-step procedure:
+
+1. **READ the current configuration first** — the provider's own read (R2:
+`npx wrangler r2 bucket lifecycle get <bucket>`, or
+`GetBucketLifecycleConfiguration`) — and SAVE the answer (the rollback
+reference too).
+2. **ADD the staging rule to the READ collection** — append the
+`marketplace-media-upload-staging-expire` rule (from the attached file) to
+the rules just read, preserving every existing rule's id, status, filter,
+and dates VERBATIM. Construct the FULL rule set in one document.
+3. **SEND the FULL rule set** — `PutBucketLifecycleConfiguration` (or
+`wrangler r2 bucket lifecycle set`) with the merged collection, never the
+attached file alone.
+
+R2 lifecycle management requires the `Workers R2 Storage Write` permission group;
 the runtime object token is not assumed to have this permission.
 
 ## Verification
@@ -69,6 +85,11 @@ Before accepting a production environment:
 1. Read the bucket lifecycle configuration with the provider's documented
    read operation (R2: `npx wrangler r2 bucket lifecycle list <bucket>`, or
    `GetBucketLifecycleConfiguration`).
+1a. **Round 11 (the Iij5 companion step): after the merge-and-send above,
+   re-read the configuration and verify EVERY pre-existing rule still
+   answers present and byte-identical (id, status, filter, dates) — the
+   apply surfaces SET the whole collection, and the merge procedure's own
+   proof is that the other rules survived it.**
 2. Verify an enabled rule whose filter prefix is exactly
    `media-upload-staging/` and whose expiration is one day.
 3. For versioned AWS S3, verify noncurrent-version expiration and expired

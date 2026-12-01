@@ -71,7 +71,8 @@ class ProductMediaTargetTest {
                         Duration.ofMinutes(15), 640, 25_000_000L));
         service = new MediaService(repository, storageProvider, properties,
                 null, null, providerLookupPort, null, productLookupPort, currentUserProvider,
-                eventPublisher, new MediaThumbnailMetrics(new SimpleMeterRegistry()));
+                eventPublisher, new MediaThumbnailMetrics(new SimpleMeterRegistry()),
+                Runnable::run);
         lenient().when(storageProvider.getIfAvailable()).thenReturn(storage);
         lenient().when(productLookupPort.getProductInfo(productId))
                 .thenReturn(new ProductLookupPort.ProductInfo(productId, providerId));

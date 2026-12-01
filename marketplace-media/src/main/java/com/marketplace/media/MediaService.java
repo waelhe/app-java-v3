@@ -70,6 +70,7 @@ public class MediaService {
     private final CurrentUserProvider currentUserProvider;
     private final ApplicationEventPublisher eventPublisher;
     private final MediaThumbnailMetrics thumbnailMetrics;
+    private final java.util.concurrent.Executor mediaStorageCleanupExecutor;
 
     public MediaService(MediaAssetRepository mediaAssetRepository,
                         ObjectProvider<S3MediaStorage> storage,
@@ -81,7 +82,10 @@ public class MediaService {
                         ProductLookupPort productLookupPort,
                         CurrentUserProvider currentUserProvider,
                         ApplicationEventPublisher eventPublisher,
-                        MediaThumbnailMetrics thumbnailMetrics) {
+                        MediaThumbnailMetrics thumbnailMetrics,
+                        @org.springframework.beans.factory.annotation.Qualifier(
+                                "mediaStorageCleanupExecutor")
+                        java.util.concurrent.Executor mediaStorageCleanupExecutor) {
         this.mediaAssetRepository = mediaAssetRepository;
         this.storage = storage;
         this.properties = properties;
@@ -93,6 +97,7 @@ public class MediaService {
         this.currentUserProvider = currentUserProvider;
         this.eventPublisher = eventPublisher;
         this.thumbnailMetrics = thumbnailMetrics;
+        this.mediaStorageCleanupExecutor = mediaStorageCleanupExecutor;
     }
 
     /**
@@ -401,7 +406,13 @@ public class MediaService {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    cleanup.run();
+                    // Round 11 (the IikH finding): the cleanup rides the
+                    // BACKGROUND executor — the confirmation's response no
+                    // longer waits for the versioning read + enumeration +
+                    // deletes of a versioned bucket. The lifecycle rule stays
+                    // the backstop; the task itself is the same best-effort
+                    // runnable.
+                    mediaStorageCleanupExecutor.execute(cleanup);
                 }
             });
         } else {

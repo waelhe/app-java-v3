@@ -350,6 +350,48 @@ class S3MediaStorageTest {
     }
 
     @Test
+    void g3_versionIdDeleteWhoseAnswerCarriesDeleteMarkerTrueIsALegitimateSuccess() {
+        // Round 11 (CodeRabbit 2026-12-01T15:30:50Z — the IikY finding, a
+        // regression of my own round-9 guard): AWS's DeletedObject.deleteMarker
+        // reports that the DELETED VERSION WAS ITSELF a delete marker — a
+        // versionId delete whose answer carries deleteMarker=true is a
+        // legitimate, successful explicit-version removal. The pre-fix guard
+        // rejected EVERY deleteMarker=true answer regardless of the request
+        // shape: it threw AFTER S3 actually deleted the version, kept the rows
+        // retryable forever on a false failure, and surfaced a misleading
+        // message. The guard now trips ONLY when the matching request
+        // identifier carries NO versionId (the key-only delete that CREATED a
+        // marker).
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET,
+                    Duration.ofMinutes(15), neverOpens());
+            when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
+                    .thenReturn(GetBucketVersioningResponse.builder()
+                            .status(BucketVersioningStatus.ENABLED).build());
+            when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
+                    .thenReturn(software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
+                            .versions(java.util.List.of(
+                                    software.amazon.awssdk.services.s3.model.ObjectVersion.builder()
+                                            .key("listings/1/marked.jpg").versionId("the-marker-version").build()))
+                            .build());
+            when(client.deleteObjects(any(software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class)))
+                    .thenReturn(software.amazon.awssdk.services.s3.model.DeleteObjectsResponse.builder()
+                            .deleted(java.util.List.of(software.amazon.awssdk.services.s3.model.DeletedObject
+                                    .builder()
+                                    .key("listings/1/marked.jpg")
+                                    .versionId("the-marker-version")
+                                    .deleteMarker(true)
+                                    .build()))
+                            .build());
+
+            // The successful path: NO exception — S3 deleted the version, the
+            // erasure proceeds.
+            storage.deleteObjects(java.util.List.of("listings/1/marked.jpg"));
+            verify(client).deleteObjects(any(software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class));
+        }
+    }
+
+    @Test
     void g3_unversionedDeleteThatCreatesADeleteMarkerFailsClosedInsteadOfRecordingPurged() {
         // Round 9 (2026-12-01, the 7ygI finding): a KEY-ONLY delete on a bucket
         // that BECAME versioned between the capability read and the delete

@@ -633,6 +633,7 @@ resilience4j:
         # reclassifies the breaker's accounting (S3CapabilityException).
         ignore-exceptions:
           - com.marketplace.media.S3CapabilityException
+          - com.marketplace.media.S3SourcePreconditionException
   retry:
     configs:
       default:

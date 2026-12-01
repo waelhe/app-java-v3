@@ -77,6 +77,19 @@ generate_spec() {
 # the tag-era R__seed_oauth2_client checksum difference is a pending
 # repeatable, not a validation error — it re-applies as the retired no-op.
 BASELINE_BRANCH="openapi-baseline-$LATEST_TAG"
+# Round 11 (CodeRabbit 2026-12-01T15:30:50Z on 98a15ff26 — the Iijn finding,
+# Major): the baseline phase below rewrites a TRACKED file in place and
+# restores it from the index on both its success and failure paths (the
+# `git checkout -q -- .mvn/wrapper/maven-wrapper.properties` site plus the
+# EXIT trap). A locally modified, uncommitted wrapper file would be silently
+# destroyed by either restore — refuse up front (fail-closed, the house gate
+# posture, the same refusal the GraphQL compat check performs) instead of
+# destroying the developer's uncommitted work.
+if ! git diff --quiet -- .mvn/wrapper/maven-wrapper.properties \
+        || ! git diff --cached --quiet -- .mvn/wrapper/maven-wrapper.properties; then
+  echo "FAIL: .mvn/wrapper/maven-wrapper.properties carries uncommitted modifications — the baseline phase restores it from the index and would destroy them. Commit or stash the file first."
+  exit 1
+fi
 # F1 (CodeRabbit full review 2026-11-28): the wrapper repoint below rewrites a
 # TRACKED file in-place. If the baseline phase fails anywhere between the
 # repoint and the explicit restore (generate_spec exits 1 on a failed boot or

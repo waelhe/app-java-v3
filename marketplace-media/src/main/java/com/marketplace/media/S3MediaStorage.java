@@ -271,17 +271,35 @@ final class S3MediaStorage implements AutoCloseable {
             throw new BadRequestException("Staged upload changed before it could be published");
         }
         try {
-            circuitBreaker.executeRunnable(() -> client.copyObject(CopyObjectRequest.builder()
-                    .bucket(bucket)
-                    .key(destinationKey)
-                    .copySource(bucket + "/" + sourceKey)
-                    .copySourceIfMatch(sourceEtag)
-                    .metadataDirective(MetadataDirective.COPY)
-                    .build()));
+            // Round 11 (2026-12-01T15:30:50Z — the IikS finding): the 412
+            // reclassification happens INSIDE the breaker's decorated runnable
+            // (the ignore predicate classifies the exception the lambda
+            // throws): a racing-source precondition answer must not count
+            // toward the SHARED breaker the confirmations/thumbnails/purge
+            // legs ride. 5xx answers stay counted; the 409 destination-lock
+            // family keeps its operational meaning below.
+            circuitBreaker.executeRunnable(() -> {
+                try {
+                    client.copyObject(CopyObjectRequest.builder()
+                            .bucket(bucket)
+                            .key(destinationKey)
+                            .copySource(bucket + "/" + sourceKey)
+                            .copySourceIfMatch(sourceEtag)
+                            .metadataDirective(MetadataDirective.COPY)
+                            .build());
+                } catch (S3Exception ex) {
+                    if (ex.statusCode() == 412) {
+                        throw new S3SourcePreconditionException(ex);
+                    }
+                    throw ex;
+                }
+            });
+        } catch (S3SourcePreconditionException ex) {
+            // The caller-facing contract is unchanged: the pre-fix 412 branch
+            // answered this exact conflict (the source changed mid-confirmation
+            // — the "upload again" case).
+            throw new ConflictException("Staged upload changed during confirmation; please upload again");
         } catch (S3Exception ex) {
-            if (ex.statusCode() == 412) {
-                throw new ConflictException("Staged upload changed during confirmation; please upload again");
-            }
             // R-11 (CodeRabbit round 8, 2026-12-01T06:14:18Z on c332f3e60 — the
             // seventh finding): a 409 here is R2's ObjectLockedByBucketPolicy
             // (developers.cloudflare.com/r2/api/s3/conditional-operations and
@@ -625,29 +643,40 @@ final class S3MediaStorage implements AutoCloseable {
                 continue;
             }
             if (response.errors() == null || response.errors().isEmpty()) {
-                // Round 9 (2026-12-01, the 7ygI finding): a KEY-ONLY delete that
-                // answers deleteMarker=true proves the bucket was VERSIONED at
-                // delete time — the request only added a delete marker and the
-                // earlier data version remains retrievable as a noncurrent
-                // version. AWS documents that a newly enabled versioning state
-                // can take up to 15 minutes to propagate, so the capability read
-                // ("no versioning status") can be stale exactly here. A marker
-                // therefore FAILS CLOSED: the erasure stays PURGE_PENDING and
-                // the resubmission sweep retries on a status read that now
-                // answers ENABLED, enumerating and deleting every version. The
-                // check is inert on the versioned path — identifiers there
-                // carry an explicit versionId, and deleting an explicit version
-                // never creates a marker.
+                // Round 9 (2026-12-01, the 7ygI finding) + round 11 refinement
+                // (IikY): the guard trips ONLY on a KEY-ONLY delete — the
+                // matching request identifier carries NO versionId. A delete
+                // marker created by a key-only delete proves the bucket was
+                // VERSIONED at delete time (AWS: a newly enabled versioning
+                // state propagates for up to 15 minutes, so the capability
+                // read can be stale exactly here): the request only added a
+                // marker and the earlier data version remains retrievable —
+                // fail closed, the rows stay PURGE_PENDING and the sweep
+                // retries on a status read that now answers ENABLED.
+                // A VERSION-ID delete whose answer carries deleteMarker=true
+                // is a DIFFERENT fact (AWS DeletedObject: the flag reports
+                // that the DELETED version was itself a delete marker — a
+                // legitimate, successful explicit-version removal), and the
+                // loop must accept it: rejecting it would throw AFTER S3
+                // actually deleted the version, keep the rows retryable
+                // forever on a false failure, and surface a misleading
+                // message.
                 if (response.deleted() != null) {
                     for (var deletedEntry : response.deleted()) {
                         if (Boolean.TRUE.equals(deletedEntry.deleteMarker())) {
-                            throw new IllegalStateException(
-                                    "S3 key-only delete created a delete marker for key '"
-                                            + deletedEntry.key()
-                                            + "' — the bucket became versioned after the versioning-status "
-                                            + "read (AWS: a newly enabled versioning state propagates for up "
-                                            + "to 15 minutes); the erasure stays PURGE_PENDING and the retry "
-                                            + "enumerates and deletes every version");
+                            boolean keyOnlyRequest = originalBatch.stream()
+                                    .anyMatch(item -> deletedEntry.key() != null
+                                            && deletedEntry.key().equals(item.key())
+                                            && item.versionId() == null);
+                            if (keyOnlyRequest) {
+                                throw new IllegalStateException(
+                                        "S3 key-only delete created a delete marker for key '"
+                                                + deletedEntry.key()
+                                                + "' — the bucket became versioned after the versioning-status "
+                                                + "read (AWS: a newly enabled versioning state propagates for up "
+                                                + "to 15 minutes); the erasure stays PURGE_PENDING and the retry "
+                                                + "enumerates and deletes every version");
+                            }
                         }
                     }
                 }

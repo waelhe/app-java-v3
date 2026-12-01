@@ -32,9 +32,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class MediaStorageResilienceFilesTest {
 
-    /** The single exception the mediaStorage breaker must ignore. */
-    private static final List<String> CAPABILITY_DEBT_FAILURES =
-            List.of("com.marketplace.media.S3CapabilityException");
+    /** The exception family the mediaStorage breaker must ignore. */
+    private static final List<String> EXPECTED_NON_CHANNEL_FAILURES =
+            List.of("com.marketplace.media.S3CapabilityException",
+                    "com.marketplace.media.S3SourcePreconditionException");
 
     @SuppressWarnings("unchecked")
     private static List<String> mediaStorageIgnoreList() throws IOException {
@@ -57,6 +58,6 @@ class MediaStorageResilienceFilesTest {
                         + "losing it silently would count capability-permission denials as "
                         + "channel outages and open the breaker upload confirmations ride")
                 .isNotNull();
-        assertThat(ignored).containsExactlyElementsOf(CAPABILITY_DEBT_FAILURES);
+        assertThat(ignored).containsExactlyElementsOf(EXPECTED_NON_CHANNEL_FAILURES);
     }
 }

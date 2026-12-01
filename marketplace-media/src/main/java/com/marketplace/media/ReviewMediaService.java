@@ -52,17 +52,22 @@ public class ReviewMediaService {
     private final MediaProperties properties;
     private final ReviewLookupPort reviewLookupPort;
     private final CurrentUserProvider currentUserProvider;
+    private final java.util.concurrent.Executor mediaStorageCleanupExecutor;
 
     public ReviewMediaService(ReviewMediaRepository reviewMediaRepository,
                               ObjectProvider<S3MediaStorage> storage,
                               MediaProperties properties,
                               ReviewLookupPort reviewLookupPort,
-                              CurrentUserProvider currentUserProvider) {
+                              CurrentUserProvider currentUserProvider,
+                              @org.springframework.beans.factory.annotation.Qualifier(
+                                      "mediaStorageCleanupExecutor")
+                              java.util.concurrent.Executor mediaStorageCleanupExecutor) {
         this.reviewMediaRepository = reviewMediaRepository;
         this.storage = storage;
         this.properties = properties;
         this.reviewLookupPort = reviewLookupPort;
         this.currentUserProvider = currentUserProvider;
+        this.mediaStorageCleanupExecutor = mediaStorageCleanupExecutor;
     }
 
     /**
@@ -214,7 +219,10 @@ public class ReviewMediaService {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    cleanup.run();
+                    // Round 11 (the IikH finding): the twin of MediaService's
+                    // staging cleanup — the background executor, not the
+                    // confirmation's response thread.
+                    mediaStorageCleanupExecutor.execute(cleanup);
                 }
             });
         } else {

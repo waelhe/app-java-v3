@@ -9,6 +9,9 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 import org.springframework.core.env.Profiles;
 
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+
 /**
  * Registers {@link MediaProperties} and — only when every storage credential is
  * bound — the single {@link S3MediaStorage} bean. Spring owns the bean lifecycle:
@@ -18,6 +21,25 @@ import org.springframework.core.env.Profiles;
 @Configuration
 @EnableConfigurationProperties(MediaProperties.class)
 class MediaConfig {
+
+    /**
+     * Round 11 (CodeRabbit 2026-12-01T15:30:50Z — the IikH finding): the
+     * post-commit STAGING-KEY cleanup rides a BACKGROUND executor, never the
+     * request thread. On a versioned AWS bucket one cleanup means the
+     * versioning-status read + the per-key version enumeration + the batched
+     * deletes (plus retries) — the confirmation's response used to WAIT for
+     * all of it after the row was already UPLOADED. Virtual threads (the
+     * house's {@code spring.threads.virtual.enabled=true}) make a
+     * per-task-virtual-thread executor the documented JDK mechanism: no pool
+     * sizing, no queue bound, each cleanup its own short-lived carrier-free
+     * task. The staging lifecycle rule stays the authoritative backstop for
+     * a lost/failed task; the cleanup never runs on rollback (the
+     * synchronization is afterCommit-only, unchanged).
+     */
+    @Bean(name = "mediaStorageCleanupExecutor", destroyMethod = "close")
+    Executor mediaStorageCleanupExecutor() {
+        return Executors.newVirtualThreadPerTaskExecutor();
+    }
 
     @Bean(destroyMethod = "close")
     @Conditional(MediaStorageConfiguredCondition.class)
