@@ -471,7 +471,12 @@ final class S3MediaStorage implements AutoCloseable {
         // lock acquisition order deterministic, caps held database locks,
         // preserves cross-key DeleteObjects batching within each group, and
         // lets independent groups continue after a key-level storage failure.
-        java.util.List<String> orderedKeys = keys.stream().sorted().toList();
+        java.util.List<String> orderedKeys = keys.stream()
+                .filter(java.util.Objects::nonNull)
+                .filter(key -> !key.isBlank())
+                .distinct()
+                .sorted()
+                .toList();
         RuntimeException erasureFailure = null;
         for (int start = 0; start < orderedKeys.size(); start += MAX_LOCKED_PURGE_KEYS_PER_GROUP) {
             java.util.List<String> lockGroup = orderedKeys.subList(
