@@ -480,6 +480,13 @@ class S3MediaStorageTest {
             when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
                     .thenReturn(GetBucketVersioningResponse.builder()
                             .status(BucketVersioningStatus.ENABLED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class);
+                        return software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder()
+                                .deleteMarker(true).versionId("fresh-" + request.key()).build();
+                    });
             when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
                     .thenReturn(software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
                             .versions(java.util.List.of(
@@ -487,19 +494,25 @@ class S3MediaStorageTest {
                                             .key("listings/1/marked.jpg").versionId("the-marker-version").build()))
                             .build());
             when(client.deleteObjects(any(software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class)))
-                    .thenReturn(software.amazon.awssdk.services.s3.model.DeleteObjectsResponse.builder()
-                            .deleted(java.util.List.of(software.amazon.awssdk.services.s3.model.DeletedObject
-                                    .builder()
-                                    .key("listings/1/marked.jpg")
-                                    .versionId("the-marker-version")
-                                    .deleteMarker(true)
-                                    .build()))
-                            .build());
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
+                        var identifier = request.delete().objects().get(0);
+                        if ("the-marker-version".equals(identifier.versionId())) {
+                            return software.amazon.awssdk.services.s3.model.DeleteObjectsResponse.builder()
+                                    .deleted(java.util.List.of(software.amazon.awssdk.services.s3.model.DeletedObject
+                                            .builder().key(identifier.key()).versionId(identifier.versionId())
+                                            .deleteMarker(true).build()))
+                                    .build();
+                        }
+                        return software.amazon.awssdk.services.s3.model.DeleteObjectsResponse.builder().build();
+                    });
 
             // The successful path: NO exception — S3 deleted the version, the
             // erasure proceeds.
             storage.deleteObjects(java.util.List.of("listings/1/marked.jpg"));
-            verify(client).deleteObjects(any(software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class));
+            verify(client, org.mockito.Mockito.times(2))
+                    .deleteObjects(any(software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class));
         }
     }
 
@@ -730,6 +743,13 @@ class S3MediaStorageTest {
             when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
                     .thenReturn(GetBucketVersioningResponse.builder()
                             .status(BucketVersioningStatus.ENABLED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class);
+                        return software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder()
+                                .deleteMarker(true).versionId("fresh-" + request.key()).build();
+                    });
             when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
                     .thenAnswer(invocation -> {
                         var request = (software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest)
@@ -750,25 +770,26 @@ class S3MediaStorageTest {
 
             var captor = org.mockito.ArgumentCaptor.forClass(
                     software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
-            verify(client, org.mockito.Mockito.times(2)).deleteObjects(captor.capture());
+            verify(client, org.mockito.Mockito.times(8)).deleteObjects(captor.capture());
             var requests = captor.getAllValues();
-            org.assertj.core.api.Assertions.assertThat(requests)
-                    .as("1,001 identifiers across keys ride exactly two requests")
-                    .hasSize(2);
-            org.assertj.core.api.Assertions.assertThat(requests.get(0).delete().objects())
-                    .as("the first request carries the ceiling exactly")
-                    .hasSize(1_000);
-            org.assertj.core.api.Assertions.assertThat(requests.get(1).delete().objects())
-                    .as("the second request carries exactly the remainder")
-                    .hasSize(1);
-            // The review round on 32a6ddd6: the versionId law holds on EVERY
-            // request, the tail included — an identifier stripped of its
-            // versionId in the second request must fail this test.
-            requests.forEach(request -> org.assertj.core.api.Assertions
-                    .assertThat(request.delete().objects())
-                    .as("every identifier in every request is addressed by its versionId")
-                    .allSatisfy(item -> org.assertj.core.api.Assertions
-                            .assertThat(item.versionId()).isEqualTo("only")));
+            org.assertj.core.api.Assertions.assertThat(requests).hasSize(8);
+            // The lock layer bounds a group to 256 keys. Each group issues
+            // one data-version batch then removes only that group's markers.
+            org.assertj.core.api.Assertions.assertThat(requests.stream()
+                    .map(request -> request.delete().objects().size()).toList())
+                    .containsExactly(256, 256, 256, 256, 256, 256, 233, 233);
+            for (int group = 0; group < 4; group++) {
+                var dataRequest = requests.get(group * 2);
+                var markerRequest = requests.get(group * 2 + 1);
+                org.assertj.core.api.Assertions.assertThat(dataRequest.delete().objects())
+                        .as("every data identifier in group " + group + " is version-addressed")
+                        .allSatisfy(item -> org.assertj.core.api.Assertions
+                                .assertThat(item.versionId()).isEqualTo("only"));
+                org.assertj.core.api.Assertions.assertThat(markerRequest.delete().objects())
+                        .as("group " + group + " removes only its own fresh markers")
+                        .allSatisfy(item -> org.assertj.core.api.Assertions
+                                .assertThat(item.versionId()).startsWith("fresh-"));
+            }
         }
     }
 
@@ -835,6 +856,13 @@ class S3MediaStorageTest {
             when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
                     .thenReturn(GetBucketVersioningResponse.builder()
                             .status(BucketVersioningStatus.ENABLED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class);
+                        return software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder()
+                                .deleteMarker(true).versionId("fresh-" + request.key()).build();
+                    });
             when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
                     .thenReturn(software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
                             .versions(java.util.List.of(
@@ -853,12 +881,17 @@ class S3MediaStorageTest {
 
             var captor = org.mockito.ArgumentCaptor.forClass(
                     software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
-            verify(client).deleteObjects(captor.capture());
-            org.assertj.core.api.Assertions.assertThat(captor.getValue().delete().objects())
+            verify(client, org.mockito.Mockito.times(2)).deleteObjects(captor.capture());
+            org.assertj.core.api.Assertions.assertThat(captor.getAllValues().get(0).delete().objects())
                     .extracting(software.amazon.awssdk.services.s3.model.ObjectIdentifier::versionId)
                     .containsExactly("v1", "v2", "marker-1");
-            org.assertj.core.api.Assertions.assertThat(captor.getValue().delete().objects())
+            org.assertj.core.api.Assertions.assertThat(captor.getAllValues().get(0).delete().objects())
                     .allSatisfy(item -> org.assertj.core.api.Assertions.assertThat(item.key()).isEqualTo(key));
+            org.assertj.core.api.Assertions.assertThat(captor.getAllValues().get(1).delete().objects())
+                    .singleElement().satisfies(item -> {
+                        org.assertj.core.api.Assertions.assertThat(item.key()).isEqualTo(key);
+                        org.assertj.core.api.Assertions.assertThat(item.versionId()).isEqualTo("fresh-" + key);
+                    });
         }
     }
 
@@ -870,6 +903,13 @@ class S3MediaStorageTest {
             when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
                     .thenReturn(GetBucketVersioningResponse.builder()
                             .status(BucketVersioningStatus.SUSPENDED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class);
+                        return software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder()
+                                .deleteMarker(true).versionId("fresh-" + request.key()).build();
+                    });
             when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
                     .thenReturn(software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
                             .versions(java.util.List.of(
@@ -888,10 +928,15 @@ class S3MediaStorageTest {
 
             var captor = org.mockito.ArgumentCaptor.forClass(
                     software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
-            verify(client).deleteObjects(captor.capture());
-            org.assertj.core.api.Assertions.assertThat(captor.getValue().delete().objects())
+            verify(client, org.mockito.Mockito.times(2)).deleteObjects(captor.capture());
+            org.assertj.core.api.Assertions.assertThat(captor.getAllValues().get(0).delete().objects())
                     .extracting(software.amazon.awssdk.services.s3.model.ObjectIdentifier::versionId)
                     .containsExactly("null", "older-enabled-version", "marker-older");
+            org.assertj.core.api.Assertions.assertThat(captor.getAllValues().get(1).delete().objects())
+                    .singleElement().satisfies(item -> {
+                        org.assertj.core.api.Assertions.assertThat(item.key()).isEqualTo(key);
+                        org.assertj.core.api.Assertions.assertThat(item.versionId()).isEqualTo("fresh-" + key);
+                    });
         }
     }
 
@@ -903,6 +948,13 @@ class S3MediaStorageTest {
             when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
                     .thenReturn(GetBucketVersioningResponse.builder()
                             .status(BucketVersioningStatus.ENABLED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class);
+                        return software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder()
+                                .deleteMarker(true).versionId("fresh-" + request.key()).build();
+                    });
             when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
                     .thenReturn(software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
                             .isTruncated(true).nextKeyMarker(key).nextVersionIdMarker("v1")
@@ -939,10 +991,13 @@ class S3MediaStorageTest {
                     .isEqualTo("v1");
             var captor = org.mockito.ArgumentCaptor.forClass(
                     software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
-            verify(client).deleteObjects(captor.capture());
-            org.assertj.core.api.Assertions.assertThat(captor.getValue().delete().objects())
+            verify(client, org.mockito.Mockito.times(2)).deleteObjects(captor.capture());
+            org.assertj.core.api.Assertions.assertThat(captor.getAllValues().get(0).delete().objects())
                     .extracting(software.amazon.awssdk.services.s3.model.ObjectIdentifier::versionId)
                     .containsExactly("v1", "v2");
+            org.assertj.core.api.Assertions.assertThat(captor.getAllValues().get(1).delete().objects())
+                    .singleElement().satisfies(item ->
+                            org.assertj.core.api.Assertions.assertThat(item.versionId()).isEqualTo("fresh-" + key));
         }
     }
 
@@ -1053,6 +1108,13 @@ class S3MediaStorageTest {
             when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
                     .thenReturn(GetBucketVersioningResponse.builder()
                             .status(BucketVersioningStatus.ENABLED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class);
+                        return software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder()
+                                .deleteMarker(true).versionId("fresh-" + request.key()).build();
+                    });
             when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
                     .thenReturn(software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
                             .versions(java.util.List.of(
@@ -1106,6 +1168,13 @@ class S3MediaStorageTest {
             when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
                     .thenReturn(GetBucketVersioningResponse.builder()
                             .status(BucketVersioningStatus.ENABLED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class);
+                        return software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder()
+                                .deleteMarker(true).versionId("fresh-" + request.key()).build();
+                    });
             when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
                     .thenAnswer(invocation -> {
                         var request = invocation.getArgument(
@@ -1135,13 +1204,20 @@ class S3MediaStorageTest {
             // deletes before the re-raise — exactly one bounded batch.
             var captor = org.mockito.ArgumentCaptor.forClass(
                     software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
-            verify(client).deleteObjects(captor.capture());
+            verify(client, org.mockito.Mockito.times(2)).deleteObjects(captor.capture());
             var deletedKeys = captor.getAllValues().get(0).delete().objects().stream()
                     .map(software.amazon.awssdk.services.s3.model.ObjectIdentifier::key)
                     .toList();
             org.assertj.core.api.Assertions.assertThat(deletedKeys)
                     .as("the enumerable keys' identifiers ride the batched deletes despite the failing key")
                     .containsExactlyInAnyOrder(firstKey, lastKey);
+            var removedMarkers = captor.getAllValues().get(1).delete().objects();
+            org.assertj.core.api.Assertions.assertThat(removedMarkers)
+                    .extracting(software.amazon.awssdk.services.s3.model.ObjectIdentifier::key)
+                    .containsExactlyInAnyOrder(firstKey, lastKey);
+            org.assertj.core.api.Assertions.assertThat(removedMarkers)
+                    .allSatisfy(item -> org.assertj.core.api.Assertions.assertThat(item.versionId())
+                            .isEqualTo("fresh-" + item.key()));
         }
     }
 
@@ -1163,6 +1239,13 @@ class S3MediaStorageTest {
             when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
                     .thenReturn(GetBucketVersioningResponse.builder()
                             .status(BucketVersioningStatus.ENABLED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class);
+                        return software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder()
+                                .deleteMarker(true).versionId("fresh-" + request.key()).build();
+                    });
             java.util.List<software.amazon.awssdk.services.s3.model.ObjectVersion> thousandVersions =
                     new java.util.ArrayList<>(1_000);
             for (int i = 0; i < 1_000; i++) {
@@ -1208,7 +1291,7 @@ class S3MediaStorageTest {
             // single identifier of the second key.
             var attempts = org.mockito.ArgumentCaptor.forClass(
                     software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
-            verify(client, org.mockito.Mockito.times(4)).deleteObjects(attempts.capture());
+            verify(client, org.mockito.Mockito.times(5)).deleteObjects(attempts.capture());
             var lastAttempt = attempts.getAllValues().get(3);
             org.assertj.core.api.Assertions.assertThat(lastAttempt.delete().objects())
                     .as("the 1,001st version's delete attempt still happens despite the failed first batch")
@@ -1217,6 +1300,13 @@ class S3MediaStorageTest {
                     .isEqualTo(singleVersionKey);
             org.assertj.core.api.Assertions.assertThat(lastAttempt.delete().objects().get(0).versionId())
                     .isEqualTo("v-1001st");
+            var finalMarkerRemoval = attempts.getAllValues().get(4).delete().objects();
+            org.assertj.core.api.Assertions.assertThat(finalMarkerRemoval)
+                    .singleElement().satisfies(item -> {
+                        org.assertj.core.api.Assertions.assertThat(item.key()).isEqualTo(singleVersionKey);
+                        org.assertj.core.api.Assertions.assertThat(item.versionId())
+                                .isEqualTo("fresh-" + singleVersionKey);
+                    });
         }
     }
 
