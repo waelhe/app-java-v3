@@ -3,6 +3,9 @@ package com.marketplace.shared.email;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.mail.javamail.JavaMailSender;
+import org.thymeleaf.TemplateEngine;
+import org.springframework.web.client.RestClient;
 import org.springframework.core.env.MutablePropertySources;
 import org.springframework.core.env.StandardEnvironment;
 
@@ -128,6 +131,38 @@ class MailProviderValidationAutoConfigurationTest {
                         org.springframework.web.client.RestClient::builder)
                 .withBean(org.thymeleaf.TemplateEngine.class, org.thymeleaf.TemplateEngine::new)
                 .run(context -> assertThat(context).hasNotFailed());
+    }
+
+    @Test
+    void smtpProviderRegistersOnlyTheSmtpEmailSenderWhenJavaMailSenderExists() {
+        runner.withPropertyValues(
+                        "marketplace.mail.provider=smtp",
+                        "marketplace.mail.from=Marketplace <no-reply@example.com>")
+                .withBean(JavaMailSender.class,
+                        () -> org.mockito.Mockito.mock(JavaMailSender.class))
+                .withBean(TemplateEngine.class, TemplateEngine::new)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(EmailSender.class);
+                    assertThat(context.getBean(EmailSender.class)).isInstanceOf(EmailService.class);
+                    assertThat(context).doesNotHaveBean(ResendEmailSender.class);
+                });
+    }
+
+    @Test
+    void resendProviderRegistersOnlyTheHttpsEmailSender() {
+        runner.withPropertyValues(
+                        "marketplace.mail.provider=resend",
+                        "marketplace.mail.from=Marketplace <no-reply@example.com>",
+                        "marketplace.mail.resend.api-key=re_dummy_key_for_channel_selection_test")
+                .withBean(RestClient.Builder.class, RestClient::builder)
+                .withBean(TemplateEngine.class, TemplateEngine::new)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(EmailSender.class);
+                    assertThat(context.getBean(EmailSender.class)).isInstanceOf(ResendEmailSender.class);
+                    assertThat(context).doesNotHaveBean(EmailService.class);
+                });
     }
 
     /**
