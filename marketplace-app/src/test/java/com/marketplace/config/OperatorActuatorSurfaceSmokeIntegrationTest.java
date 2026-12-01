@@ -3,6 +3,7 @@ package com.marketplace.config;
 import com.marketplace.media.MediaObjectPurgeLock;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.boot.actuate.audit.AuditEvent;
 import org.springframework.boot.actuate.audit.AuditEventRepository;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -97,6 +98,9 @@ class OperatorActuatorSurfaceSmokeIntegrationTest {
     @Autowired
     private MediaObjectPurgeLock mediaObjectPurgeLock;
 
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
     @Test
     void mediaObjectPurgeLocksSerializeTheSameKeyAcrossDatabaseSessions() throws Exception {
         String objectKey = "integration-test/" + UUID.randomUUID() + ".jpg";
@@ -133,9 +137,32 @@ class OperatorActuatorSurfaceSmokeIntegrationTest {
             assertThat(secondStarted.await(5, TimeUnit.SECONDS))
                     .as("second worker started before checking lock contention")
                     .isTrue();
-            assertThat(secondHasLock.await(250, TimeUnit.MILLISECONDS))
-                    .as("a second database session cannot enter the same object purge while the first holds its session lock")
-                    .isFalse();
+
+            String lockId = "marketplace-media-object:test-media-bucket:" + objectKey;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            boolean databaseObservedAdvisoryWait = false;
+            while (System.nanoTime() < deadline && !databaseObservedAdvisoryWait) {
+                Integer waitingLocks = jdbcTemplate.queryForObject("""
+                        SELECT COUNT(*)
+                        FROM pg_locks
+                        WHERE locktype = 'advisory'
+                          AND NOT granted
+                          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                          AND classid::bigint = ((hashtextextended(?, 0) >> 32) & 4294967295)
+                          AND objid::bigint = (hashtextextended(?, 0) & 4294967295)
+                          AND objsubid = 1
+                        """, Integer.class, lockId, lockId);
+                databaseObservedAdvisoryWait = waitingLocks != null && waitingLocks > 0;
+                if (!databaseObservedAdvisoryWait) {
+                    Thread.sleep(25);
+                }
+            }
+            assertThat(databaseObservedAdvisoryWait)
+                    .as("PostgreSQL pg_locks reports the second session waiting on this exact advisory key")
+                    .isTrue();
+            assertThat(secondHasLock.getCount())
+                    .as("second purge has not entered while the first holds the database session lock")
+                    .isEqualTo(1);
 
             releaseFirst.countDown();
 
