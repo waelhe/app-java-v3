@@ -5,14 +5,16 @@ import software.amazon.awssdk.services.s3.model.S3Exception;
 /**
  * The S3 identity's documented CAPABILITY/permission set was DENIED — a
  * configuration debt, never channel health (round 10, CodeRabbit
- * 2026-12-01T13:03:40Z on 5c1f37f48).
+ * 2026-12-01T13:03:40Z on 5c1f37f48; extended to the versioned delete-marker
+ * installation permission in the 2026-12-01 G3 erasure remediation).
  *
  * <p>{@code S3MediaStorage}'s erasure/cleanup chain begins with the
  * bucket-capability reads ({@code GetBucketVersioning}, then
+ * {@code DeleteObject} to install the versioned read-barrier marker, then
  * {@code ListObjectVersions} for the versioned path). A 401/403 answer there
  * means the storage identity is missing a permission the class's own
  * contract documents as REQUIRED ({@code s3:GetBucketVersioning},
- * {@code s3:ListBucketVersions}) — a misconfiguration that must FAIL the
+ * {@code s3:DeleteObject}, {@code s3:ListBucketVersions}) — a misconfiguration that must FAIL the
  * erasure loudly (fail-closed: the tombstone stays {@code PURGE_PENDING})
  * but must NOT count against the SHARED {@code mediaStorage} circuit
  * breaker the upload-confirmation path rides: the {@code
