@@ -1410,6 +1410,38 @@ class S3MediaStorageTest {
     }
 
     @Test
+    void g3_markerPermissionDenialFailsClosedWithoutCountingAsStorageOutage() {
+        try (S3Presigner presigner = realPresigner()) {
+            CircuitBreaker breaker = CircuitBreakerRegistry.of(
+                    io.github.resilience4j.circuitbreaker.CircuitBreakerConfig.custom()
+                            .failureRateThreshold(50f)
+                            .slidingWindowSize(4)
+                            .minimumNumberOfCalls(4)
+                            .ignoreExceptions(S3CapabilityException.class)
+                            .build()).circuitBreaker("mediaStorage-marker-capability");
+            S3MediaStorage storage = new S3MediaStorage(
+                    presigner, client, BUCKET, Duration.ofMinutes(15), breaker);
+            when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
+                    .thenReturn(GetBucketVersioningResponse.builder()
+                            .status(BucketVersioningStatus.ENABLED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenThrow(software.amazon.awssdk.services.s3.model.S3Exception.builder()
+                            .statusCode(403).message("missing s3:DeleteObject").build());
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                            () -> storage.deleteObjects(java.util.List.of("listings/1/permission-denied.jpg")))
+                    .isInstanceOf(S3CapabilityException.class);
+            org.assertj.core.api.Assertions.assertThat(breaker.getMetrics().getNumberOfFailedCalls())
+                    .as("missing IAM permission is a static capability error, not channel health")
+                    .isZero();
+            verify(client, org.mockito.Mockito.never())
+                    .listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class));
+            verify(client, org.mockito.Mockito.never())
+                    .deleteObjects(any(software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class));
+        }
+    }
+
+    @Test
     void close_shutsDownPresignerAndClient() {
         S3Presigner presigner = org.mockito.Mockito.mock(S3Presigner.class);
         S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET, Duration.ofMinutes(15), neverOpens());
