@@ -1311,6 +1311,105 @@ class S3MediaStorageTest {
     }
 
     @Test
+    void g3_uncertainMarkerInstallNeverDeletesTheUnconfirmedKeysVersions() {
+        try (S3Presigner presigner = realPresigner()) {
+            String failingKey = "listings/1/a-marker-uncertain.jpg";
+            String healthyKey = "listings/2/z-marker-confirmed.jpg";
+            S3MediaStorage storage = new S3MediaStorage(
+                    presigner, client, BUCKET, Duration.ofMinutes(15), neverOpens());
+
+            when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
+                    .thenReturn(GetBucketVersioningResponse.builder()
+                            .status(BucketVersioningStatus.ENABLED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class);
+                        if (failingKey.equals(request.key())) {
+                            // A 2xx response without a marker/version id is
+                            // not sufficient proof that the read barrier exists.
+                            return software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder().build();
+                        }
+                        return software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder()
+                                .deleteMarker(true).versionId("fresh-" + healthyKey).build();
+                    });
+
+            var listedKeys = new java.util.ArrayList<String>();
+            when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class);
+                        listedKeys.add(request.prefix());
+                        return software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
+                                .versions(java.util.List.of(
+                                        software.amazon.awssdk.services.s3.model.ObjectVersion.builder()
+                                                .key(request.prefix()).versionId("data-v1").build()))
+                                .build();
+                    });
+            givenSuccessfulDeleteObjects();
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                            storage.deleteObjects(java.util.List.of(healthyKey, failingKey)))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("refusing to delete any versions");
+
+            org.assertj.core.api.Assertions.assertThat(listedKeys)
+                    .as("only a key with a positively confirmed marker may be enumerated")
+                    .containsExactly(healthyKey);
+            var requests = org.mockito.ArgumentCaptor.forClass(
+                    software.amazon.awssdk.services.s3.model.DeleteObjectsRequest.class);
+            verify(client, org.mockito.Mockito.times(2)).deleteObjects(requests.capture());
+            org.assertj.core.api.Assertions.assertThat(requests.getAllValues())
+                    .allSatisfy(request -> org.assertj.core.api.Assertions
+                            .assertThat(request.delete().objects())
+                            .allSatisfy(identifier ->
+                                    org.assertj.core.api.Assertions.assertThat(identifier.key())
+                                            .isEqualTo(healthyKey)));
+        }
+    }
+
+    @Test
+    void g3_versionedPurgeHoldsTheDistributedLockForSortedKeys() {
+        try (S3Presigner presigner = realPresigner()) {
+            var lockGroups = new java.util.ArrayList<java.util.List<String>>();
+            ObjectPurgeLock lock = (lockedBucket, lockedKeys, action) -> {
+                org.assertj.core.api.Assertions.assertThat(lockedBucket).isEqualTo(BUCKET);
+                lockGroups.add(java.util.List.copyOf(lockedKeys));
+                action.run();
+            };
+            S3MediaStorage storage = new S3MediaStorage(
+                    presigner, client, BUCKET, Duration.ofMinutes(15), neverOpens(), false, lock);
+
+            when(client.getBucketVersioning(any(GetBucketVersioningRequest.class)))
+                    .thenReturn(GetBucketVersioningResponse.builder()
+                            .status(BucketVersioningStatus.ENABLED).build());
+            when(client.deleteObject(any(software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.DeleteObjectRequest.class);
+                        return software.amazon.awssdk.services.s3.model.DeleteObjectResponse.builder()
+                                .deleteMarker(true).versionId("fresh-" + request.key()).build();
+                    });
+            when(client.listObjectVersions(any(software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class)))
+                    .thenAnswer(invocation -> {
+                        var request = invocation.getArgument(
+                                0, software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest.class);
+                        return software.amazon.awssdk.services.s3.model.ListObjectVersionsResponse.builder()
+                                .versions(java.util.List.of(
+                                        software.amazon.awssdk.services.s3.model.ObjectVersion.builder()
+                                                .key(request.prefix()).versionId("data-v1").build()))
+                                .build();
+                    });
+            givenSuccessfulDeleteObjects();
+
+            storage.deleteObjects(java.util.List.of("listings/2/z.jpg", "listings/1/a.jpg"));
+
+            org.assertj.core.api.Assertions.assertThat(lockGroups)
+                    .containsExactly(java.util.List.of("listings/1/a.jpg", "listings/2/z.jpg"));
+        }
+    }
+
+    @Test
     void close_shutsDownPresignerAndClient() {
         S3Presigner presigner = org.mockito.Mockito.mock(S3Presigner.class);
         S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET, Duration.ofMinutes(15), neverOpens());
