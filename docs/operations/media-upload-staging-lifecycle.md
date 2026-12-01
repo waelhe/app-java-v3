@@ -6,6 +6,14 @@ HEAD verification, the application copies the object to its permanent
 known versions of the staging key. The published key is never a presigned PUT
 destination.
 
+The post-confirm staging-key deletion is a best-effort post-commit attempt,
+not a guarantee: a `deleteObjects` failure there logs a warning while the
+confirmation still succeeds (the app never fails a committed upload on
+cleanup). The enabled one-day expiration rule on the staging prefix is the
+authoritative recovery path for any staging copy that survives a failed
+cleanup — the rule is required below precisely because the explicit delete
+may not have happened.
+
 This separation is necessary because a presigned URL is a bearer capability:
 Amazon S3 checks expiry when the HTTP request starts, and an upload already in
 progress can finish after the URL expiry. Therefore a late PUT must be confined
@@ -29,6 +37,14 @@ Apply an enabled one-day expiration rule to the exact prefix
   hours of their `x-amz-expiration` time. R2's S3 compatibility matrix lists
   `CopyObject` and bucket lifecycle configuration as implemented, but bucket
   versioning operations as unimplemented.
+  The attached file carries the **S3 `PutBucketLifecycleConfiguration` body**
+  (`Rules`/`Expiration`) for the S3-compatible API endpoint: apply it with
+  that API. `npx wrangler r2 bucket lifecycle set --file` expects the
+  Cloudflare REST rule body (lowercase `rules` with fields such as
+  `deleteObjectsTransition`) and does not convert an S3-formatted file —
+  feeding it this file misconfigures the rule set. Applying through either
+  surface is fine; matching the file's format to the chosen surface is the
+  operator's step.
 
 The lifecycle configuration is bucket-wide configuration. Merge these rules
 with existing rules; do not replace an existing lifecycle configuration
@@ -49,6 +65,14 @@ Before accepting a production environment:
 3. For versioned AWS S3, verify noncurrent-version expiration and expired
    delete-marker cleanup too.
 4. Verify staging keys are not subject to Object Lock or legal-hold retention.
+   On R2 this must ALSO check bucket locks, which the S3 Object Lock surface
+does not reveal: run `npx wrangler r2 bucket lock list <bucket>` and verify
+no lock rule covers the staging prefix — a rule matching
+`media-upload-staging/` OR a prefixless bucket-wide rule blocks both explicit
+deletes and removal by lifecycle rules for the whole retention period
+(developers.cloudflare.com/r2/buckets/bucket-locks: lock rules take
+precedence over lifecycle rules and also block completing uploads that
+started earlier).
 5. Exercise an upload, confirm it, and verify that the staging key disappears
    while the permanent key remains. Then repeat with an account-erasure race:
    the account must remain unreadable, the final key must be deleted, and any

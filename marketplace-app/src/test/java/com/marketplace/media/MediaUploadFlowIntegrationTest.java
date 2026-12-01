@@ -256,10 +256,30 @@ class MediaUploadFlowIntegrationTest {
 
         // 2) confirm: verified by storage, transitions to UPLOADED — the
         // response's thumbUrl is null by contract (the listener runs AFTER_COMMIT)
+        // Nitpick-1 (CodeRabbit round 8, 2026-12-01T06:14:18Z): the presign
+        // mock answers the same URL for every key, so the state assertions
+        // alone could not prove the confirm invoked the promotion at all.
+        // This verification binds the request's result to the copy call: the
+        // staging key the view returned IS the copy source, the row's final
+        // key IS the copy destination — and the read link is signed for the
+        // FINAL key (never the staging one).
         var confirmed = mediaService.confirmUpload(view.mediaId(), null);
         assertThat(confirmed.status()).isEqualTo("UPLOADED");
         assertThat(confirmed.downloadUrl()).isEqualTo("https://storage.example/signed-get");
         assertThat(confirmed.thumbUrl()).isNull();
+        org.mockito.Mockito.verify(storage).copyVerifiedObject(
+                org.mockito.ArgumentMatchers.eq(view.objectKey()),
+                org.mockito.ArgumentMatchers.eq(persisted.getObjectKey()),
+                org.mockito.ArgumentMatchers.eq("image/jpeg"),
+                org.mockito.ArgumentMatchers.eq(2048L));
+        org.mockito.ArgumentCaptor<String> downloadKey =
+                org.mockito.ArgumentCaptor.forClass(String.class);
+        org.mockito.Mockito.verify(storage, org.mockito.Mockito.atLeastOnce())
+                .presignDownload(downloadKey.capture());
+        assertThat(downloadKey.getAllValues())
+                .as("the read link is signed for the row's final key, not the staging key")
+                .contains(persisted.getObjectKey())
+                .doesNotContain(view.objectKey());
         var uploadedAsset = mediaAssetRepository.findById(view.mediaId()).orElseThrow();
         assertThat(uploadedAsset.getStatus()).isEqualTo(MediaAssetStatus.UPLOADED);
         assertThat(uploadedAsset.getUploadObjectKey()).isEqualTo(view.objectKey());

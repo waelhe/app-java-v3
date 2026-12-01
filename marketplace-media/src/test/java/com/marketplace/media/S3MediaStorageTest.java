@@ -232,6 +232,36 @@ class S3MediaStorageTest {
     }
 
     @Test
+    void copyVerifiedObjectMapsDestinationLockToOperationalFailureNotClientConflict() {
+        // R-11 (CodeRabbit round 8, 2026-12-01T06:14:18Z — the seventh finding):
+        // R2 answers a bucket-lock-protected DESTINATION key with 409
+        // ObjectLockedByBucketPolicy instead of 412 PreconditionFailed
+        // (developers.cloudflare.com/r2/api/s3/conditional-operations). A
+        // destination retention cannot be cured by re-uploading the source,
+        // so the 409 must propagate as an operational failure — NEVER the
+        // "upload again" ConflictException (which the 412 branch keeps).
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET,
+                    Duration.ofMinutes(15), neverOpens());
+            when(client.headObject(any(software.amazon.awssdk.services.s3.model.HeadObjectRequest.class)))
+                    .thenReturn(HeadObjectResponse.builder()
+                            .contentLength(2048L)
+                            .contentType("image/jpeg")
+                            .eTag("verified-etag")
+                            .build());
+            when(client.copyObject(any(software.amazon.awssdk.services.s3.model.CopyObjectRequest.class)))
+                    .thenThrow(software.amazon.awssdk.services.s3.model.S3Exception.builder()
+                            .statusCode(409).message("ObjectLockedByBucketPolicy").build());
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    storage.copyVerifiedObject("media-upload-staging/random", "listings/abc/photo.jpg",
+                            "image/jpeg", 2048L))
+                    .isInstanceOf(software.amazon.awssdk.services.s3.model.S3Exception.class)
+                    .isNotInstanceOf(com.marketplace.shared.api.ConflictException.class);
+        }
+    }
+
+    @Test
     void copyVerifiedObjectRejectsAChangedSourceBeforeCopy() {
         try (S3Presigner presigner = realPresigner()) {
             S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET,

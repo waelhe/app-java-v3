@@ -315,6 +315,46 @@ class AuditHistoryPurgeIntegrationTest {
         assertThat(jdbcTemplate.queryForMap(
                 "SELECT created_by, updated_by FROM bookings WHERE id = ?", counterpartyBookingId)
                 .get("created_by")).as("the re-run never touches the counterparty").isEqualTo(COUNTERPARTY_AUDITOR);
+
+        // Nitpick-2 (CodeRabbit round 8, 2026-12-01T06:14:18Z): the zero-expectation
+        // above proves the replay is a no-op, but never that /purge-audit-history
+        // EXECUTES a purge when matching work remains — an implementation
+        // answering zeros without invoking the service would pass every
+        // assertion so far. The positive case, deterministically: re-open the
+        // subject's closure (a fresh mirror row carrying the raw subject
+        // again) + re-arm the scrubbed booking cell with that subject, then
+        // the admin call must scrub/delete both and preserve the counterparty.
+        int positiveRev = 9_400_000 + (int) (System.currentTimeMillis() % 100_000);
+        jdbcTemplate.update("INSERT INTO revinfo (rev, revtstmp) VALUES (?, ?)",
+                positiveRev, System.currentTimeMillis());
+        jdbcTemplate.update(
+                "INSERT INTO users_aud (id, rev, revtype, subject, email, display_name, role, created_by, updated_by) "
+                        + "VALUES (?, ?, 0, ?, ?, ?, 'CONSUMER', ?, ?)",
+                subjectId, positiveRev, target, target, "It Audit Purge Subject", target, target);
+        jdbcTemplate.update("UPDATE bookings SET created_by = ?, updated_by = ? WHERE id = ?",
+                target, target, targetBookingId);
+
+        HttpResponse<String> positive = postJsonWithBearer(
+                "/api/v1/admin/users/" + subjectId + "/purge-audit-history", admin.accessToken(),
+                "{\"reason\":\"positive path: remaining work must actually be purged\"}");
+        assertThat(positive.statusCode()).as("positive purge: %s", body(positive)).isEqualTo(200);
+        JsonNode positiveBody = objectMapper.readTree(positive.body());
+        assertThat(positiveBody.path("scrubbedRows").asInt())
+                .as("the re-armed cells ARE scrubbed — the endpoint executes real work")
+                .isGreaterThanOrEqualTo(1);
+        assertThat(positiveBody.path("usersAudRowsDeleted").asInt())
+                .as("the re-opened mirror row IS deleted wholesale")
+                .isEqualTo(1);
+        assertThat(jdbcTemplate.queryForMap(
+                "SELECT created_by, updated_by FROM bookings WHERE id = ?", targetBookingId))
+                .as("the re-armed cell died in the positive purge")
+                .containsEntry("created_by", null)
+                .containsEntry("updated_by", null);
+        assertThat(jdbcTemplate.queryForMap(
+                "SELECT created_by, updated_by FROM bookings WHERE id = ?", counterpartyBookingId))
+                .as("the positive purge preserves the counterparty untouched")
+                .containsEntry("created_by", COUNTERPARTY_AUDITOR)
+                .containsEntry("updated_by", COUNTERPARTY_AUDITOR);
     }
 
     /**

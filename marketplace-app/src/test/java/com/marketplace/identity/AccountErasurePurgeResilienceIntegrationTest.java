@@ -207,11 +207,18 @@ class AccountErasurePurgeResilienceIntegrationTest {
         // Durable — the registry keeps the purger's publication open for the
         // EventPublicationResubmission sweep (the pre-fix listener never
         // registered a publication at all).
+        // R-10 (CodeRabbit round 8, 2026-12-01T06:14:18Z — the fourth finding):
+        // the wait must observe an UNFINISHED publication (completion_date IS
+        // NULL), not any row for the listener — a row seen mid-attempt while
+        // still PROCESSING must not satisfy the "open for resubmission"
+        // assertion (the count alone cannot distinguish an in-flight attempt
+        // from the durable failed one this test is about).
         Integer openPublications = 0;
         deadline = System.nanoTime() + 10_000_000_000L;
         while (System.nanoTime() < deadline) {
             openPublications = jdbcTemplate.queryForObject(
-                    "SELECT count(*) FROM event_publication WHERE listener_id LIKE ?",
+                    "SELECT count(*) FROM event_publication WHERE listener_id LIKE ? "
+                            + "AND completion_date IS NULL",
                     Integer.class, "%AccountIdentityContentPurger%");
             if (openPublications != null && openPublications > 0) {
                 break;

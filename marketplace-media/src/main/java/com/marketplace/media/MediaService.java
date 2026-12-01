@@ -174,7 +174,14 @@ public class MediaService {
         // queued behind account erasure cannot reuse a pre-erasure JWT check.
         mediaAssetRepository.lockAccountMediaMutation(post.authorId().toString());
         verifyPostAuthorship(post.authorId(), authentication);
-        verifyPostWriteRight(post);
+        // R-9 (CodeRabbit round 8, 2026-12-01T06:14:18Z on c332f3e60 — the
+        // fifth finding): the write right is membership-derived state, so a
+        // snapshot read BEFORE the fence can go stale while this request
+        // waits for the lock — a membership revoked in that window must not
+        // receive a usable upload link on the pre-lock snapshot (the confirm
+        // path already re-reads it under the lock; the request path now does
+        // too: same gate, one door earlier).
+        verifyPostWriteRight(postLookupPort.getPostInfo(postId));
 
         // Display-position allocation must be atomic per post (CodeRabbit
         // #241, the listing flow's exact discipline): the advisory
@@ -331,6 +338,14 @@ public class MediaService {
         // the row write lock serializes promotion with the erasure tombstone:
         // either this copy commits first and the purge deletes the final key,
         // or the purge commits first and this confirmation is rejected.
+        // RESIDUAL (owner gate #859, round-8 5dqK): if a LOCAL failure rolls
+        // this transaction back AFTER the CopyObject request was sent, the
+        // row lock releases while the storage copy may still complete late:
+        // an erasure that deletes the final key inside that gap leaves the
+        // late-completed object under the final key of a PURGED row (no read
+        // link is ever issued for PURGED rows — bounded orphan bytes; a
+        // post-purge janitor or an accepted-risk record is the owner's
+        // decision, registered as gate #859).
         String uploadObjectKey = asset.getUploadObjectKey() == null
                 ? asset.getObjectKey() : asset.getUploadObjectKey();
         boolean promotedFromStaging = !uploadObjectKey.equals(asset.getObjectKey());

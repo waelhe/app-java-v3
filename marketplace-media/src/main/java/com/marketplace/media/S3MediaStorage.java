@@ -279,9 +279,21 @@ final class S3MediaStorage implements AutoCloseable {
                     .metadataDirective(MetadataDirective.COPY)
                     .build()));
         } catch (S3Exception ex) {
-            if (ex.statusCode() == 412 || ex.statusCode() == 409) {
+            if (ex.statusCode() == 412) {
                 throw new ConflictException("Staged upload changed during confirmation; please upload again");
             }
+            // R-11 (CodeRabbit round 8, 2026-12-01T06:14:18Z on c332f3e60 — the
+            // seventh finding): a 409 here is R2's ObjectLockedByBucketPolicy
+            // (developers.cloudflare.com/r2/api/s3/conditional-operations and
+            // /r2/api/error-codes: "If a bucket lock rule protects the existing
+            // object at the key, R2 returns 409 ObjectLockedByBucketPolicy instead
+            // of 412 PreconditionFailed") — the DESTINATION key is held by a
+            // bucket-lock rule. Re-uploading the source cannot remove a
+            // destination retention, so this stays an operational failure
+            // (propagates like storage outages and access failures), never a
+            // client-retry 409; only the source-condition failure (412) is the
+            // "upload again" case. AWS S3 answers CopyObject precondition
+            // failures with 412, so the 412 branch keeps its exact meaning.
             throw ex;
         }
     }

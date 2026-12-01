@@ -216,6 +216,33 @@ class MediaServiceTest {
     }
 
     /**
+     * R-9 (CodeRabbit round 8, 2026-12-01T06:14:18Z — the fifth finding):
+     * the write right is membership-derived state — the request re-reads it
+     * AFTER the owner fence, so a membership revoked while this request
+     * waited for the lock answers the 403 on the FRESH read (the pre-fix
+     * code verified only the pre-lock snapshot and issued a usable upload
+     * link to an already-rejected member).
+     */
+    @Test
+    void requestPostUpload_staleWriteRightSnapshot_reReadUnderFence_rejects() {
+        when(storageProvider.getIfAvailable()).thenReturn(storage);
+        // First read (pre-lock): still writable. Second read (post-lock,
+        // this request's own re-read): the membership was revoked while the
+        // request waited for the fence.
+        when(postLookupPort.getPostInfo(postId))
+                .thenReturn(new PostLookupPort.PostInfo(postId, userId, true))
+                .thenReturn(new PostLookupPort.PostInfo(postId, userId, false));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(userId);
+
+        assertThrows(AccessDeniedException.class,
+                () -> service.requestPostUpload(postId, "image/jpeg", 1024L, authentication));
+        verify(repository, never()).save(any());
+        verify(storage, never()).presignUpload(any(), any());
+        // The re-read is real: the port was consulted twice (snapshot + fence).
+        verify(postLookupPort, org.mockito.Mockito.times(2)).getPostInfo(postId);
+    }
+
+    /**
      * L48: the confirm gate became target-aware — a POST asset's author
      * (a plain member, no provider profile) confirms via the DIRECT
      * user-id compare; the provider-profile resolution would 403 a
