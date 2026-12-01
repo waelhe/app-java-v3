@@ -86,6 +86,48 @@ attached file alone.
 R2 lifecycle management requires the `Workers R2 Storage Write` permission group;
 the runtime object token is not assumed to have this permission.
 
+## Runtime object-erasure permissions
+
+The application identity that performs account erasure is separate from the
+operator identity that configures bucket lifecycle. Do not give the runtime
+application lifecycle-configuration write access, R2 bucket-management access,
+or Object Lock bypass permissions.
+
+For an AWS S3 bucket whose versioning status is `Enabled` or `Suspended`,
+the runtime identity needs these actions:
+
+| IAM action | Resource | Why it is required |
+|---|---|---|
+| `s3:GetBucketVersioning` | Bucket ARN | Select the safe versioned or unversioned deletion path |
+| `s3:ListBucketVersions` | Bucket ARN | Enumerate every exact-key version and delete marker |
+| `s3:DeleteObject` | Managed object ARNs | Install the fresh delete marker that makes the key unreadable before enumeration |
+| `s3:DeleteObjectVersion` | Managed object ARNs | Permanently remove each data version and old delete marker by its version ID |
+
+The `s3:DeleteObject` permission is required even on a versioned bucket:
+it authorizes the key-only DELETE that creates the protective marker. It is
+not interchangeable with `s3:DeleteObjectVersion`. If marker creation,
+version listing, or version deletion is denied, account erasure fails closed
+and the database row remains `PURGE_PENDING`; do not respond by switching to
+a key-only fallback or by granting `s3:BypassGovernanceRetention`.
+
+For an unversioned AWS bucket, the deletion path needs `s3:DeleteObject`
+for the managed object keys. The Cloudflare R2 adapter deliberately uses
+that unversioned path because R2 does not implement S3 bucket-versioning
+operations. Runtime object permissions must not be confused with the
+operator-only R2 `Workers R2 Storage Write` permission used to change
+lifecycle rules.
+
+Scope object-level grants to the actual media-key namespaces used by the
+application, and bucket-level grants to the single configured bucket. Confirm
+the complete key inventory before generating a concrete IAM policy; do not
+guess a prefix list from this runbook.
+
+Official API references:
+- [S3 GetBucketVersioning](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketVersioning.html)
+- [S3 ListObjectVersions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
+- [S3 DeleteObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html)
+- [S3 DeleteObjects](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html)
+
 ## Verification
 
 Before accepting a production environment:
