@@ -136,7 +136,7 @@ class OrderJourneyIntegrationTest {
         setStock(sellerGate.accessToken(), product2, 10);
 
         String username = "it-order-buyer-" + UUID.randomUUID().toString().substring(0, 8);
-        registerUser(username);
+        registerUser(username, "CONSUMER");
         GateResult gate = loginGate(username, PASSWORD);
         assertThat(gate.accessToken()).isNotBlank();
 
@@ -199,6 +199,7 @@ class OrderJourneyIntegrationTest {
                 "/api/v1/orders/" + orderId + "/payment-intent", gate.accessToken(), "");
         assertThat(intentResponse.statusCode()).as("intent: %s", body(intentResponse)).isEqualTo(201);
         assertThat(objectMapper.readTree(intentResponse.body()).path("origin").asString()).isEqualTo("ORDER");
+        UUID intentId = UUID.fromString(objectMapper.readTree(intentResponse.body()).path("id").asString());
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT payment_intent_id FROM orders WHERE id = ?", String.class, orderId))
                 .as("the order's intent link").isNotNull();
@@ -215,6 +216,39 @@ class OrderJourneyIntegrationTest {
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT status FROM orders WHERE id = ?", String.class, orderId))
                 .isEqualTo("CONFIRMED");
+
+        // (3a) F-001: merchant acceptance is not payment. The fulfillment
+        // lever must refuse while the intent is still unprocessed — the
+        // old path shipped the goods with no captured money.
+        HttpResponse<String> prematureFulfill = postJson(
+                "/api/v1/orders/seller/" + orderId + "/fulfill", sellerGate.accessToken(), "");
+        assertThat(prematureFulfill.statusCode())
+                .as("fulfill before capture: %s", body(prematureFulfill)).isEqualTo(409);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM orders WHERE id = ?", String.class, orderId))
+                .as("the refused fulfillment leaves the order CONFIRMED").isEqualTo("CONFIRMED");
+
+        // (3b) The money loop closes before fulfillment: the buyer processes
+        // the intent, an administrator captures it, and the captured fact
+        // is the payments module's own truth — not a seller's word.
+        String adminName = "it-order-admin-" + UUID.randomUUID().toString().substring(0, 8);
+        registerUser(adminName, "ADMIN");
+        GateResult adminGate = loginGate(adminName, PASSWORD);
+        assertThat(getWithBearer("/api/v1/users/me", adminGate.accessToken()).statusCode())
+                .as("the admin's /me provisioning sync").isEqualTo(200);
+        HttpResponse<String> processIntent = postJson(
+                "/api/v1/payments/intents/" + intentId + "/process", gate.accessToken(), "");
+        assertThat(processIntent.statusCode())
+                .as("process intent: %s", body(processIntent)).isEqualTo(200);
+        HttpResponse<String> captureIntent = postJson(
+                "/api/v1/payments/intents/" + intentId + "/confirm", adminGate.accessToken(),
+                "{\"externalId\":\"it-order-capture-" + intentId + "\"}");
+        assertThat(captureIntent.statusCode())
+                .as("admin capture: %s", body(captureIntent)).isEqualTo(200);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM payment_intents WHERE id = ?", String.class, intentId))
+                .as("the captured payment fact").isEqualTo("SUCCEEDED");
+
         HttpResponse<String> sellerFulfill = postJson(
                 "/api/v1/orders/seller/" + orderId + "/fulfill", sellerGate.accessToken(), "");
         assertThat(sellerFulfill.statusCode()).as("seller fulfill: %s", body(sellerFulfill)).isEqualTo(200);

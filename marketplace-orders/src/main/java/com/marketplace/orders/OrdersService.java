@@ -10,6 +10,7 @@ import com.marketplace.shared.api.OrderPaymentPort;
 import com.marketplace.shared.api.OrderDeliveryPort;
 import com.marketplace.shared.api.OrderDeliveryDetails;
 import com.marketplace.shared.api.PaymentIntentDetails;
+import com.marketplace.shared.api.PaymentIntentLookupPort;
 import com.marketplace.shared.api.ProductPricingPort;
 import com.marketplace.shared.api.ProductStockPort;
 import com.marketplace.shared.api.ResourceNotFoundException;
@@ -90,6 +91,7 @@ public class OrdersService implements OrderDeliveryPort {
     private final CommercialPricingPort commercialPricingPort;
     private final OrderPriceComponentRepository orderPriceComponentRepository;
     private final com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort;
+    private final PaymentIntentLookupPort paymentIntentLookupPort;
 
     public OrdersService(CartRepository cartRepository,
                          CartItemRepository cartItemRepository,
@@ -102,7 +104,8 @@ public class OrdersService implements OrderDeliveryPort {
                          OrderPaymentPort orderPaymentPort,
                          CommercialPricingPort commercialPricingPort,
                          OrderPriceComponentRepository orderPriceComponentRepository,
-                         com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort) {
+                         com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort,
+                         PaymentIntentLookupPort paymentIntentLookupPort) {
         this.cartRepository = cartRepository;
         this.cartItemRepository = cartItemRepository;
         this.orderRepository = orderRepository;
@@ -115,6 +118,7 @@ public class OrdersService implements OrderDeliveryPort {
         this.commercialPricingPort = commercialPricingPort;
         this.orderPriceComponentRepository = orderPriceComponentRepository;
         this.checkoutDeliveryPort = checkoutDeliveryPort;
+        this.paymentIntentLookupPort = paymentIntentLookupPort;
     }
 
     // ------------------------------------------------------------------
@@ -723,6 +727,19 @@ public class OrdersService implements OrderDeliveryPort {
         }
         requireStatus(order, OrderStatus.CONFIRMED, "fulfill");
         requireDirectFulfillableAggregate(order);
+        // F-001 (adversarial review 2026-12-01): the seller's completion
+        // lever must be gated on the payments module's own captured-money
+        // fact — a bare CONFIRMED never proves the money moved. The same
+        // PaymentIntentLookupPort proof the checkout delivery leg already
+        // uses (row 41) is the single choke point; an unpaid or unprocessed
+        // intent answers the house 409 BEFORE the stock commit and the
+        // terminal FULFILLED transition. This closes the seller-first
+        // sequence that could ship goods with no payment and leave the
+        // order terminal when the payment later failed.
+        if (!paymentIntentLookupPort.isOrderPaymentCaptured(order.getId())) {
+            throw new ConflictException("Order " + orderId
+                    + " cannot be fulfilled before its payment is captured");
+        }
         order.fulfill(Instant.now());
         if (order.isStockReserved()) {
             productStockPort.commit(productStockMapOf(order.getId()));
@@ -847,12 +864,24 @@ public class OrdersService implements OrderDeliveryPort {
      * V184 partial-unique index as the second line of defense) and links
      * it to the machine. The total is the frozen lines' sum — the intent
      * carries exactly what the buyer agreed to at placement.
+     *
+     * <p><b>F-001 (adversarial review 2026-12-01):</b> the intent is legal
+     * while the order is PLACED <em>or</em> CONFIRMED-but-unpaid. The old
+     * PLACED-only guard let a seller-first confirmation close the payment
+     * door forever (the buyer could never create the intent after the
+     * merchant accepted); the payments engine's deterministic key still
+     * makes the call idempotent, and a terminal order (FULFILLED or
+     * CANCELLED) still refuses it. The captured-payment gate lives on the
+     * fulfillment edge, not here — merchant acceptance is not payment.</p>
      */
     @Transactional
     @Observed(name = "order.payment-intent")
     public PaymentIntentDetails requestPaymentIntent(UUID orderId, Authentication authentication) {
         Order order = getOrderForUser(orderId, authentication);
-        requireStatus(order, OrderStatus.PLACED, "payment-intent creation");
+        if (order.getStatus() != OrderStatus.PLACED && order.getStatus() != OrderStatus.CONFIRMED) {
+            throw new ConflictException("Order " + orderId + " is " + order.getStatus()
+                    + " — a payment intent is legal while PLACED or CONFIRMED and unpaid");
+        }
         PaymentIntentDetails details = orderPaymentPort.createForOrder(
                 order.getId(), order.getConsumerId(), order.getTotalAmountMinor(), order.getCurrency());
         if (!details.paymentIntentId().equals(order.getPaymentIntentId())) {

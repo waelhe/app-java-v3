@@ -5,6 +5,7 @@ import com.marketplace.shared.api.OrderCancelledEvent;
 import com.marketplace.shared.api.OrderDeliveryDetails;
 import com.marketplace.shared.api.OrderFulfilledEvent;
 import com.marketplace.shared.api.OrderPaymentPort;
+import com.marketplace.shared.api.PaymentIntentLookupPort;
 import com.marketplace.shared.api.ProductPricingPort;
 import com.marketplace.shared.api.ProductStockPort;
 import com.marketplace.shared.api.ResourceNotFoundException;
@@ -45,6 +46,7 @@ class OrdersDeliveryPortTest {
     @Mock private com.marketplace.shared.api.CommercialPricingPort commercialPricingPort;
     @Mock private OrderPriceComponentRepository orderPriceComponentRepository;
     @Mock private com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort;
+    @Mock private PaymentIntentLookupPort paymentIntentLookupPort;
     @Mock private Authentication authentication;
 
     private final UUID buyerId = UUID.randomUUID();
@@ -52,9 +54,13 @@ class OrdersDeliveryPortTest {
     private final UUID deliveryRequestId = UUID.randomUUID();
 
     private OrdersService service() {
+        org.mockito.Mockito.lenient()
+                .when(paymentIntentLookupPort.isOrderPaymentCaptured(any(UUID.class)))
+                .thenReturn(true);
         return new OrdersService(cartRepository, cartItemRepository, orderRepository, orderItemRepository,
                 currentUserProvider, eventPublisher, productPricingPort, productStockPort, orderPaymentPort,
-                commercialPricingPort, orderPriceComponentRepository, checkoutDeliveryPort);
+                commercialPricingPort, orderPriceComponentRepository, checkoutDeliveryPort,
+                paymentIntentLookupPort);
     }
 
     private Order confirmedOrder() {

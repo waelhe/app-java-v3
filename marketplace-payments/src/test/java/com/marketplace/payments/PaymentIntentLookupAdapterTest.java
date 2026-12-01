@@ -124,4 +124,47 @@ class PaymentIntentLookupAdapterTest {
         when(repository.findByOrderId(orderId)).thenReturn(Optional.empty());
         assertFalse(adapter.isOrderPayableSettled(orderId));
     }
+
+    // F-001: the merchant fulfillment edge's proof is stricter than the
+    // delivery leg's settled family — a refunded payment proves money
+    // landed once, not that the buyer's money is captured NOW.
+    @Test
+    void isOrderPaymentCaptured_answersTrueOnlyForTheCurrentSucceededState() {
+        UUID orderId = UUID.randomUUID();
+        PaymentIntent succeeded = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        succeeded.markProcessing();
+        succeeded.markSucceeded();
+        when(repository.findByOrderId(orderId)).thenReturn(Optional.of(succeeded));
+        assertTrue(adapter.isOrderPaymentCaptured(orderId));
+
+        PaymentIntent partiallyRefunded = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        partiallyRefunded.markProcessing();
+        partiallyRefunded.markSucceeded();
+        partiallyRefunded.markPartiallyRefunded(1000L);
+        when(repository.findByOrderId(orderId)).thenReturn(Optional.of(partiallyRefunded));
+        assertFalse(adapter.isOrderPaymentCaptured(orderId));
+
+        PaymentIntent refunded = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        refunded.markProcessing();
+        refunded.markSucceeded();
+        refunded.markRefunded();
+        when(repository.findByOrderId(orderId)).thenReturn(Optional.of(refunded));
+        assertFalse(adapter.isOrderPaymentCaptured(orderId));
+    }
+
+    @Test
+    void isOrderPaymentCaptured_answersFalseForUnsettledStatesAndTheAbsentIntent() {
+        UUID orderId = UUID.randomUUID();
+        PaymentIntent created = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        when(repository.findByOrderId(orderId)).thenReturn(Optional.of(created));
+        assertFalse(adapter.isOrderPaymentCaptured(orderId));
+
+        PaymentIntent processing = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        processing.markProcessing();
+        when(repository.findByOrderId(orderId)).thenReturn(Optional.of(processing));
+        assertFalse(adapter.isOrderPaymentCaptured(orderId));
+
+        when(repository.findByOrderId(orderId)).thenReturn(Optional.empty());
+        assertFalse(adapter.isOrderPaymentCaptured(orderId));
+    }
 }

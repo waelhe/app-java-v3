@@ -97,7 +97,7 @@
 - **قيدان مستقلان**: AD_DEBIT وقت الفوترة + PAYMENT_CREDIT وقت التحصيل — كل بنيوي idempotence مختلف؛ نجح الاثنان معًا في AdBillingDeterminismIntegrationTest (نافذة واحدة = مرة واحدة).
 
 ### 3.3 ORDER
-- `POST /api/v1/orders/{id}/payment-intent` (يجب PLACED) → نية `order-{id}` → `linkPaymentIntent`.
+- `POST /api/v1/orders/{id}/payment-intent` (PLACED أو CONFIRMED غير المدفوع) → نية `order-{id}` → `linkPaymentIntent`. تنفيذ الطلب (`fulfill`) يشترط حقيقة دفع مُقبوضة من منفذ المدفوعات (`isOrderPaymentCaptured`)، لا مجرد تأكيد التاجر.
 - COMPLETED → CONFIRMED (idempotent). الاسترداد الجزئي المنتجي: RMA (V230) `OrderReturnsService.complete` → `OrderRefundAdapter` بمفتاح PSP محدد بالإرجاع.
 
 ### 3.4 LOAN

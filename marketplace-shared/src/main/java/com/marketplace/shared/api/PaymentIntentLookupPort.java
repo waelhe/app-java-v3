@@ -31,4 +31,16 @@ public interface PaymentIntentLookupPort {
      * never an exception (the FeatureGatePort's absent-row law).
      */
     boolean isOrderPayableSettled(UUID orderId);
+
+    /**
+     * F-001 (adversarial review 2026-12-01): the merchant fulfillment
+     * edge's PAYMENT PROOF — distinct from {@link #isOrderPayableSettled}.
+     * The delivery leg's settled family deliberately includes the refunded
+     * states (the money landed at least once), but a seller's completion
+     * lever must not ship goods after a full refund: only the CURRENT
+     * SUCCEEDED state proves the buyer's money is captured right now.
+     * Absent intent or any other state answers false — the honest "not
+     * yet captured", never an exception (the absent-row law).
+     */
+    boolean isOrderPaymentCaptured(UUID orderId);
 }
