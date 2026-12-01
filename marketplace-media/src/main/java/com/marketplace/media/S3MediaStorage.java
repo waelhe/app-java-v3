@@ -112,6 +112,12 @@ final class S3MediaStorage implements AutoCloseable {
      * @param circuitBreaker the {@code mediaStorage} instance from the
      *                       auto-configured registry (D.4 — see class javadoc)
      */
+    /** Legacy constructor retained for isolated constructor tests and local tooling. */
+    S3MediaStorage(MediaProperties.Storage storage, Duration presignTtl, CircuitBreaker circuitBreaker) {
+        this(storage, presignTtl, circuitBreaker,
+                (lockedBucket, lockedKeys, action) -> action.run());
+    }
+
     S3MediaStorage(MediaProperties.Storage storage, Duration presignTtl, CircuitBreaker circuitBreaker,
                    ObjectPurgeLock objectPurgeLock) {
         this.httpClient = UrlConnectionHttpClient.builder().build();
