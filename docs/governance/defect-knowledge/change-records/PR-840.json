@@ -45,11 +45,11 @@
     "E-16"
   ],
   "invariants": [
-    "External email effects carry a stable idempotency key across redelivery attempts: the CALLER-PROVIDED occurrence key (notification type + recipient + the event's occurrence ids) when the caller carries one; otherwise — and only then — the fallback SHA-256 fingerprint of the exact provider request body (from, to, subject, rendered HTML). Both the key AND the payload must each stay stable across redelivery attempts (the same key is never reused for a different payload — the provider rejects that pair with 409), and the bounded 24-hour provider retention is documented rather than claimed as exactly-once.",
+    "External email effects use the caller-provided occurrence identity (notification type + recipient + event occurrence ids) when one exists. If a legacy event lacks an occurrence ID, deliveryKey returns null and the Resend transport omits Idempotency-Key entirely. This prevents two independent legacy facts with identical rendered bodies from collapsing into one provider record; the accepted trade-off is that an ambiguous retry of a keyless legacy event can send a duplicate. Modern retryable events must carry a stable occurrence key and stable payload. The provider's bounded idempotency retention is documented; exactly-once delivery is not claimed.",
     "The transport choice is profile-driven configuration (spring.autoconfigure exclude + ConditionalOnProperty), not code paths: production selects Resend explicitly, development and tests keep SMTP/GreenMail.",
     "RESEND_API_KEY lives only in the deployment secret store (Railway preserve()); the properties record fails fast at boot when the key is absent while the provider is resend.",
     "Retry, circuit-breaker, concurrency-limit, and observation annotations ride the Resend send path exactly as the SMTP path carried them.",
-    "Resend fallback idempotency fingerprints the exact provider request body (from, to, subject, rendered HTML); a different body cannot reuse a key because Resend rejects same-key/different-payload requests with HTTP 409.",
+    "Resend never derives an idempotency key from rendered content. A nonblank caller occurrence key is sent unchanged in the Idempotency-Key header; a null/blank key sends no such header, preserving independent legacy occurrences that happen to render identically.",
     "Retryable password-reset events render the immutable expiry instant carried by PasswordResetRequestedEvent as UTC; the delivery key contains a SHA-256 digest of the reset link, never the raw bearer credential.",
     "Email-verification delivery keys likewise use a SHA-256 digest of the verification link; bearer links remain only in the message body.",
     "MESSAGE_RECEIVED email delivery identity includes the individual messageId together with recipient and conversation identity, so separate messages in one conversation do not collapse into one Resend idempotency record.",
@@ -80,14 +80,14 @@
         "marketplace-platform-infra/src/main/java/com/marketplace/shared/email/ResendEmailSender.java",
         "marketplace-payments/src/main/java"
       ],
-      "result": "The payments family uses operation-identity idempotency keys (StableRefundScope precedent, E-08); the Resend key follows the same shape (fingerprint of the frozen request), and the bounded-retention limitation is registered in the PR body rather than hidden."
+      "result": "The payments family uses operation-identity idempotency keys (StableRefundScope precedent, E-08). Resend uses the caller-supplied event occurrence identity when present; keyless legacy events omit provider idempotency instead of manufacturing a content-based identity."
     }
   ],
   "tests": [
     {
       "name": "ResendEmailSenderTest",
       "command": "./mvnw verify -pl marketplace-platform-infra (failsafe/surefire executes ResendEmailSenderTest)",
-      "verification": "Pins stable same-key/same-payload replay, explicit 409 rejection for same-key/different-body, and unique fallback keys when the exact rendered provider body differs."
+      "verification": "Pins caller-provided stable same-key/same-payload replay, same-key/different-payload provider rejection, and absence of the Idempotency-Key header for keyless legacy facts so distinct legacy occurrences do not collapse."
     },
     {
       "name": "EmailNotificationServiceTest / NotificationServiceTest",
