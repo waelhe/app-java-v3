@@ -1,6 +1,6 @@
 package com.marketplace.config;
 
-import com.marketplace.media.MediaObjectPurgeLock;
+import com.marketplace.media.ObjectPurgeLock;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -96,7 +96,7 @@ class OperatorActuatorSurfaceSmokeIntegrationTest {
     private AuditEventRepository auditEventRepository;
 
     @Autowired
-    private MediaObjectPurgeLock mediaObjectPurgeLock;
+    private ObjectPurgeLock mediaObjectPurgeLock;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
