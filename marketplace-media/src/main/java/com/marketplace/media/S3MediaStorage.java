@@ -500,6 +500,26 @@ final class S3MediaStorage implements AutoCloseable {
      * version listing completed. Any uncertain marker response fails closed:
      * no versions for that key are deleted in that attempt.
      */
+    /**
+     * Installs the key-only read barrier on a versioned bucket. A 401/403 is
+     * an IAM capability/configuration error, not evidence that the S3 channel
+     * is unhealthy; classify it inside the decorated supplier so the shared
+     * mediaStorage circuit breaker ignores it while the purge still fails
+     * closed and keeps the row PURGE_PENDING.
+     */
+    private DeleteObjectResponse installVersionedDeleteMarker(String key) {
+        return circuitBreaker.executeSupplier(() -> {
+            try {
+                return client.deleteObject(DeleteObjectRequest.builder().bucket(bucket).key(key).build());
+            } catch (S3Exception ex) {
+                if (S3CapabilityException.isPermissionDenial(ex)) {
+                    throw new S3CapabilityException("DeleteObject", ex);
+                }
+                throw ex;
+            }
+        });
+    }
+
     private void deleteVersionedKeyGroup(java.util.List<String> keys) {
         java.util.Map<String, String> freshMarkers = new java.util.LinkedHashMap<>();
         java.util.Map<String, RuntimeException> keyFailures = new java.util.LinkedHashMap<>();
@@ -510,8 +530,7 @@ final class S3MediaStorage implements AutoCloseable {
         // retaining all versions and retrying is safer than deleting blindly.
         for (String key : keys) {
             try {
-                DeleteObjectResponse markerInstall = circuitBreaker.executeSupplier(() ->
-                        client.deleteObject(DeleteObjectRequest.builder().bucket(bucket).key(key).build()));
+                DeleteObjectResponse markerInstall = installVersionedDeleteMarker(key);
                 if (markerInstall == null
                         || !Boolean.TRUE.equals(markerInstall.deleteMarker())
                         || markerInstall.versionId() == null
