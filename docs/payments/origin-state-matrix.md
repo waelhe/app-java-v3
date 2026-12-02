@@ -97,7 +97,7 @@
 - **قيدان مستقلان**: AD_DEBIT وقت الفوترة + PAYMENT_CREDIT وقت التحصيل — كل بنيوي idempotence مختلف؛ نجح الاثنان معًا في AdBillingDeterminismIntegrationTest (نافذة واحدة = مرة واحدة).
 
 ### 3.3 ORDER
-- `POST /api/v1/orders/{id}/payment-intent` (PLACED أو CONFIRMED غير المدفوع) → نية `order-{id}` → `linkPaymentIntent`. تنفيذ الطلب (`fulfill`) يشترط حقيقة دفع مُقبوضة من منفذ المدفوعات (`isOrderPaymentCapturedForUpdate` — قراءة مقفلة بـPESSIMISTIC_WRITE على صف النية تتسلسل مع الاسترداد المتزامن)، لا مجرد تأكيد التاجر.
+- `POST /api/v1/orders/{id}/payment-intent` (PLACED أو CONFIRMED غير المدفوع) → نية `order-{id}` → `linkPaymentIntent`. تنفيذ الطلب (`fulfill`) يشترط حقيقة دفع مُقبوضة من منفذ المدفوعات (`isOrderPaymentCapturedForUpdate` — قراءة مقفلة بـPESSIMISTIC_WRITE على صف النية تتسلسل مع الاسترداد المتزامن)، لا مجرد تأكيد التاجر. الإعفاء الوحيد: الطلب بإجمالي صفري (بديل الاستبدال `EXCHANGE` من `OrderReturnsService.complete`، أو السلة المخفضة بالكامل) لا يدين بمال ولا يمكن أن تنشأ له نية (`PaymentsService.createOrderIntent` يرفض المبلغ غير الموجب) — يُنفَّذ بلا قراءة قبض، والبوابة المقفلة تبقى لكل طلب ذي إجمالي موجب.
 - COMPLETED → CONFIRMED (idempotent). الاسترداد الجزئي المنتجي: RMA (V230) `OrderReturnsService.complete` → `OrderRefundAdapter` بمفتاح PSP محدد بالإرجاع.
 
 ### 3.4 LOAN

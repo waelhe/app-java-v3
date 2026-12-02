@@ -21,6 +21,7 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.security.core.Authentication;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -595,6 +596,36 @@ class OrdersServiceTest {
         assertThat(fulfilled.getStatus()).isEqualTo(OrderStatus.FULFILLED);
         assertThat(fulfilled.getFulfilledAt()).isNotNull();
         verify(eventPublisher).publishEvent(new OrderFulfilledEvent(order.getId(), consumer));
+    }
+
+    @Test
+    void fulfillLetsAZeroTotalReplacementThroughWithoutAPaymentIntent() {
+        // F-001 follow-up (CodeRabbit review, Major): the EXCHANGE replacement
+        // (OrderReturnsService.complete) and a fully discounted basket freeze
+        // an honest ZERO total and reserve stock with NO payment intent — the
+        // payments module rejects a zero-amount intent, so no capture can
+        // ever exist. The F-001 gate must not pin that reserved stock behind
+        // a permanent 409; the seller ships the replacement and the stock is
+        // committed like any other fulfillment.
+        Order replacement = Order.placedWithBreakdown(consumer, "SAR", seller, 0, 0, 0, true);
+        assertThat(replacement.getTotalAmountMinor()).isZero();
+        replacement.confirm(java.time.Instant.now());
+        replacement.markStockReserved(); // the replacement's own reservation (the complete() edge sets it)
+        UUID product = UUID.randomUUID();
+        OrderItem line = OrderItem.snapshotOf(replacement.getId(),
+                CartItem.of(Cart.activeFor(consumer).getId(), product, null, 1, 0L, "SAR"));
+        when(orderRepository.findByIdForUpdate(replacement.getId())).thenReturn(Optional.of(replacement));
+        when(orderItemRepository.findByOrderId(replacement.getId())).thenReturn(List.of(line));
+        when(orderRepository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        Order fulfilled = service.fulfill(replacement.getId());
+
+        assertThat(fulfilled.getStatus()).isEqualTo(OrderStatus.FULFILLED);
+        assertThat(fulfilled.isStockReserved()).as("the reservation is committed, never leaked").isFalse();
+        verify(productStockPort).commit(Map.of(product, 1));
+        verify(eventPublisher).publishEvent(new OrderFulfilledEvent(replacement.getId(), consumer));
+        // The locked capture read is never taken — there is no money row to lock.
+        verify(paymentIntentLookupPort, never()).isOrderPaymentCapturedForUpdate(any(UUID.class));
     }
 
     @Test

@@ -142,7 +142,9 @@ public class OrdersController {
             + "(idempotent by the order key). A PLACED order, or a CONFIRMED order that is "
             + "still unpaid, can open or return its intent; a captured payment or a terminal "
             + "order refuses it. The settlement's COMPLETED event auto-confirms the order; the "
-            + "merchant's FULFILLED edge is separately gated on the captured payment.")
+            + "merchant's FULFILLED edge is separately gated on the captured payment; a zero-total "
+            + "order (the exchange replacement, a fully discounted basket) owes nothing and "
+            + "fulfills without a capture.")
     public ResponseEntity<com.marketplace.shared.api.PaymentIntentDetails> requestPaymentIntent(
             @PathVariable UUID id, Authentication authentication) {
         return ResponseEntity.status(org.springframework.http.HttpStatus.CREATED)

@@ -637,6 +637,122 @@ class RmaRefundJourneyIntegrationTest {
                 .as("no second credit — the refund executed exactly once").isEqualTo(1);
     }
 
+    @Test
+    void theExchangeReplacementShipsWithoutAPaymentIntent() throws Exception {
+        // F-001 follow-up (CodeRabbit review, Major): the EXCHANGE replacement is a
+        // legitimate ZERO-total order with reserved stock and NO payment intent —
+        // PaymentsService.createOrderIntent rejects a zero amount, so no capture
+        // can ever exist for it. The F-001 fulfillment gate must let the seller
+        // ship the replacement; the pre-fix behaviour answered a permanent 409 and
+        // pinned the reserved stock behind a capture that could never land.
+        String sellerName = "it-exchange-seller-" + UUID.randomUUID().toString().substring(0, 8);
+        registerUser(sellerName, "USER", "PROVIDER");
+        GateResult sellerGate = loginGate(sellerName, PASSWORD);
+        UUID product = registerProduct(sellerGate.accessToken(), 1500L);
+        setStock(sellerGate.accessToken(), product, 10);
+
+        // The buyer places ONE unit (total 1500) and closes the money loop on the
+        // original order — the sibling RMA journey's own shape.
+        String username = "it-exchange-buyer-" + UUID.randomUUID().toString().substring(0, 8);
+        registerUser(username, "CONSUMER");
+        GateResult gate = loginGate(username, PASSWORD);
+        postJson("/api/v1/me/cart/items", gate.accessToken(),
+                "{\"productId\":\"" + product + "\",\"quantity\":1}");
+        HttpResponse<String> placement = postJson("/api/v1/orders", gate.accessToken(), "");
+        assertThat(placement.statusCode()).as("placement: %s", body(placement)).isEqualTo(201);
+        JsonNode order = objectMapper.readTree(placement.body());
+        UUID orderId = UUID.fromString(order.path("id").asString());
+        UUID orderItemId = UUID.fromString(order.path("items").path(0).path("id").asString());
+
+        // (1) The money loop: intent → process → the administrative confirm; the
+        // settlement's listener auto-confirms the original order.
+        HttpResponse<String> intentResponse = postJson(
+                "/api/v1/orders/" + orderId + "/payment-intent", gate.accessToken(), "");
+        assertThat(intentResponse.statusCode()).as("intent: %s", body(intentResponse)).isEqualTo(201);
+        UUID intentId = UUID.fromString(
+                objectMapper.readTree(intentResponse.body()).path("paymentIntentId").asString());
+        HttpResponse<String> process = postJson(
+                "/api/v1/payments/intents/" + intentId + "/process", gate.accessToken(), "");
+        assertThat(process.statusCode()).as("process: %s", body(process)).isEqualTo(200);
+        String adminName = "it-exchange-admin-" + UUID.randomUUID().toString().substring(0, 8);
+        registerUser(adminName, "USER", "ADMIN");
+        GateResult adminGate = loginGate(adminName, PASSWORD);
+        HttpResponse<String> confirm = postJson(
+                "/api/v1/payments/intents/" + intentId + "/confirm", adminGate.accessToken(),
+                "{\"externalId\":\"it-exchange-ext-" + UUID.randomUUID() + "\"}");
+        assertThat(confirm.statusCode()).as("admin confirm: %s", body(confirm)).isEqualTo(200);
+        awaitOrderStatus(orderId, "CONFIRMED");
+
+        // (2) The seller fulfills the original: the shelf deducts (10 - 1 = 9).
+        HttpResponse<String> sellerFulfill = postJson(
+                "/api/v1/orders/seller/" + orderId + "/fulfill", sellerGate.accessToken(), "");
+        assertThat(sellerFulfill.statusCode()).as("seller fulfill: %s", body(sellerFulfill)).isEqualTo(200);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT stock_quantity FROM products WHERE id = ?", Integer.class, product)).isEqualTo(9);
+
+        // (3) The buyer's EXCHANGE request: one unit comes back, a replacement ships.
+        HttpResponse<String> returnRequest = postJson("/api/v1/orders/returns", gate.accessToken(), """
+                {"orderId":"%s","type":"EXCHANGE","reason":"wrong size","lines":[{"orderItemId":"%s","quantity":1}]}"""
+                .formatted(orderId, orderItemId));
+        assertThat(returnRequest.statusCode()).as("exchange request: %s", body(returnRequest)).isEqualTo(201);
+        UUID returnId = UUID.fromString(objectMapper.readTree(returnRequest.body()).path("id").asString());
+
+        // (4) Approve → receive (the shelf restocks: 9 + 1 = 10) → complete: the
+        // exchange edge creates and links the replacement.
+        HttpResponse<String> approve = postJson(
+                "/api/v1/orders/returns/admin/" + returnId + "/approve", adminGate.accessToken(),
+                "{\"note\":\"exchange approved\"}");
+        assertThat(approve.statusCode()).as("approve: %s", body(approve)).isEqualTo(200);
+        HttpResponse<String> receive = postJson(
+                "/api/v1/orders/returns/admin/" + returnId + "/receive", adminGate.accessToken(), "");
+        assertThat(receive.statusCode()).as("receive: %s", body(receive)).isEqualTo(200);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT stock_quantity FROM products WHERE id = ?", Integer.class, product)).isEqualTo(10);
+        HttpResponse<String> complete = postJson(
+                "/api/v1/orders/returns/admin/" + returnId + "/complete", adminGate.accessToken(), "");
+        assertThat(complete.statusCode()).as("complete: %s", body(complete)).isEqualTo(200);
+        JsonNode completed = objectMapper.readTree(complete.body());
+        assertThat(completed.path("status").asString()).isEqualTo("COMPLETED");
+        JsonNode replacementNode = completed.path("replacementOrderId");
+        assertThat(replacementNode.isMissingNode() || replacementNode.isNull())
+                .as("the exchange links its replacement order").isFalse();
+        UUID replacementId = UUID.fromString(replacementNode.asString());
+
+        // (5) The replacement's honest state: a ZERO total with stock reserved and
+        // NO payment intent; the original intent stays SUCCEEDED (an exchange
+        // refunds nothing — the buyer already paid, the goods simply swap).
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT total_amount_minor FROM orders WHERE id = ?", Long.class, replacementId)).isZero();
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM orders WHERE id = ?", String.class, replacementId)).isEqualTo("PLACED");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT stock_reserved FROM orders WHERE id = ?", Boolean.class, replacementId)).isTrue();
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM payment_intents WHERE order_id = ?", Integer.class, replacementId)).isZero();
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM payment_intents WHERE id = ?", String.class, intentId)).isEqualTo("SUCCEEDED");
+
+        // (6) The seller accepts and ships the replacement: the F-001 gate lets the
+        // zero-total order through (there is no capture to demand), and the
+        // reservation commits into the real deduction (10 - 1 = 9).
+        HttpResponse<String> replacementConfirm = postJson(
+                "/api/v1/orders/seller/" + replacementId + "/confirm", sellerGate.accessToken(), "");
+        assertThat(replacementConfirm.statusCode())
+                .as("replacement confirm: %s", body(replacementConfirm)).isEqualTo(200);
+        HttpResponse<String> replacementFulfill = postJson(
+                "/api/v1/orders/seller/" + replacementId + "/fulfill", sellerGate.accessToken(), "");
+        assertThat(replacementFulfill.statusCode())
+                .as("replacement fulfill — the zero-total order ships without a capture: %s", body(replacementFulfill))
+                .isEqualTo(200);
+        assertThat(objectMapper.readTree(replacementFulfill.body()).path("status").asString())
+                .isEqualTo("FULFILLED");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT stock_quantity FROM products WHERE id = ?", Integer.class, product)).isEqualTo(9);
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT stock_reserved FROM orders WHERE id = ?", Boolean.class, replacementId))
+                .as("the reservation is committed, never leaked").isFalse();
+    }
+
     /** The bounded poll for the order's own status (the AFTER_COMMIT listener hop). */
     private void awaitOrderStatus(UUID orderId, String expected) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 10_000;

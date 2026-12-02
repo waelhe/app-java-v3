@@ -747,7 +747,20 @@ public class OrdersService implements OrderDeliveryPort {
         // landed first — and this read answers the refunded truth — or
         // waits and lands on the FULFILLED order, the legitimate
         // fulfill-then-RMA flow).
-        if (!paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(order.getId())) {
+        // F-001 follow-up (CodeRabbit review, Major): a ZERO-total order owes
+        // no money — the payments module rejects a zero-amount intent by
+        // design (PaymentsService.createOrderIntent: "An order intent
+        // requires a positive amount"), so no capture can ever exist for it.
+        // Two legitimate orders freeze an honest zero: the EXCHANGE
+        // replacement (OrderReturnsService.complete — same seller, same
+        // lines, ZERO payment, the buyer already paid the original) and a
+        // fully discounted basket. Gating those on a capture that cannot
+        // exist would pin their reserved stock behind a permanent 409 (the
+        // seller could never ship the replacement). The gate — and its
+        // locked read — applies exactly where there is money to capture.
+        Long totalMinor = order.getTotalAmountMinor();
+        boolean moneyToCapture = totalMinor != null && totalMinor > 0;
+        if (moneyToCapture && !paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(order.getId())) {
             throw new ConflictException("Order " + orderId
                     + " cannot be fulfilled before its payment is captured");
         }
