@@ -92,7 +92,10 @@ public class BookingController {
 
     @PostMapping("/{id}/complete")
     @Operation(summary = "Complete a booking (provider)", description = "Marks a confirmed stay "
-            + "completed — the state from which the consumer may review. PROVIDER or ADMIN role "
+            + "completed — the state from which the consumer may review. Completion is gated on the "
+            + "booking's payment having landed at least once (the settled family: captured, or "
+            + "partially/fully refunded after capture) — a confirmed-but-unpaid booking answers "
+            + "409, because the provider's bare word is not payment. PROVIDER or ADMIN role "
             + "required; a provider who does not own the booking gets 403 (the same ownership gate "
             + "as confirm).")
     public ResponseEntity<BookingResponse> complete(@PathVariable UUID id, Authentication authentication) {
