@@ -871,8 +871,12 @@ public class OrdersService implements OrderDeliveryPort {
      * door forever (the buyer could never create the intent after the
      * merchant accepted); the payments engine's deterministic key still
      * makes the call idempotent, and a terminal order (FULFILLED or
-     * CANCELLED) still refuses it. The captured-payment gate lives on the
-     * fulfillment edge, not here — merchant acceptance is not payment.</p>
+     * CANCELLED) still refuses it. A captured payment closes the door on
+     * this edge too (the "unpaid" the four documented places state — the
+     * CodeRabbit F-001 follow-up): the money landed, there is nothing for
+     * the buyer to open; the deeper captured-payment gate stays on the
+     * fulfillment edge — merchant acceptance is not payment, so a
+     * CONFIRMED order that is still unpaid keeps the door open.</p>
      */
     @Transactional
     @Observed(name = "order.payment-intent")
@@ -881,6 +885,10 @@ public class OrdersService implements OrderDeliveryPort {
         if (order.getStatus() != OrderStatus.PLACED && order.getStatus() != OrderStatus.CONFIRMED) {
             throw new ConflictException("Order " + orderId + " is " + order.getStatus()
                     + " — a payment intent is legal while PLACED or CONFIRMED and unpaid");
+        }
+        if (paymentIntentLookupPort.isOrderPaymentCaptured(order.getId())) {
+            throw new ConflictException("Order " + orderId + "'s payment is already captured"
+                    + " — a payment intent is legal while the order is still unpaid");
         }
         PaymentIntentDetails details = orderPaymentPort.createForOrder(
                 order.getId(), order.getConsumerId(), order.getTotalAmountMinor(), order.getCurrency());

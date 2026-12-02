@@ -140,9 +140,9 @@ public class OrdersController {
     @Operation(summary = "Create (or return) the order's payment intent", description = "Links "
             + "the order to exactly one payment intent from the existing payments engine "
             + "(idempotent by the order key). A PLACED order, or a CONFIRMED order that is "
-            + "still unpaid, can open or return its intent; a terminal order refuses it. The "
-            + "settlement's COMPLETED event auto-confirms the order; the merchant's FULFILLED "
-            + "edge is separately gated on the captured payment.")
+            + "still unpaid, can open or return its intent; a captured payment or a terminal "
+            + "order refuses it. The settlement's COMPLETED event auto-confirms the order; the "
+            + "merchant's FULFILLED edge is separately gated on the captured payment.")
     public ResponseEntity<com.marketplace.shared.api.PaymentIntentDetails> requestPaymentIntent(
             @PathVariable UUID id, Authentication authentication) {
         return ResponseEntity.status(org.springframework.http.HttpStatus.CREATED)

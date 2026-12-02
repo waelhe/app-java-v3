@@ -849,6 +849,9 @@ class OrdersServiceTest {
         order.confirm(java.time.Instant.now());
         when(orderRepository.findById(order.getId())).thenReturn(Optional.of(order));
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(consumer);
+        // The unpaid fact — the lenient default (captured=true) is the paid
+        // door; this order's money never landed, so the door stays open.
+        when(paymentIntentLookupPort.isOrderPaymentCaptured(order.getId())).thenReturn(false);
         var details = new com.marketplace.shared.api.PaymentIntentDetails(
                 UUID.randomUUID(), null, consumer, null, "CREATED",
                 com.marketplace.shared.api.PaymentIntentDetails.ORIGIN_ORDER,
@@ -860,6 +863,28 @@ class OrdersServiceTest {
 
         assertThat(result).isEqualTo(details);
         assertThat(order.getPaymentIntentId()).isEqualTo(details.paymentIntentId());
+    }
+
+    @Test
+    void paymentIntentIsRefusedOnceThePaymentIsCaptured() {
+        // CodeRabbit on F-001: the documented "unpaid" rule is enforced, not
+        // just stated — the captured payment closes this edge too (the
+        // settlement auto-confirmed the order; a re-request gets the honest
+        // 409, never the paid intent handed back).
+        Order order = soldOrder();
+        order.confirm(java.time.Instant.now());
+        when(orderRepository.findById(order.getId())).thenReturn(Optional.of(order));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(consumer);
+        when(paymentIntentLookupPort.isOrderPaymentCaptured(order.getId())).thenReturn(true);
+
+        assertThatThrownBy(() -> service.requestPaymentIntent(order.getId(), authentication))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("payment is already captured");
+
+        // The refusal is total: no engine call, no link write, no state move.
+        verify(orderPaymentPort, never()).createForOrder(any(), any(), anyLong(), any());
+        verify(orderRepository, never()).save(any(Order.class));
+        assertThat(order.getPaymentIntentId()).isNull();
     }
 
     @Test

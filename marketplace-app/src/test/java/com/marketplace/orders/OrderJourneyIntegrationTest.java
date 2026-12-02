@@ -199,7 +199,8 @@ class OrderJourneyIntegrationTest {
                 "/api/v1/orders/" + orderId + "/payment-intent", gate.accessToken(), "");
         assertThat(intentResponse.statusCode()).as("intent: %s", body(intentResponse)).isEqualTo(201);
         assertThat(objectMapper.readTree(intentResponse.body()).path("origin").asString()).isEqualTo("ORDER");
-        UUID intentId = UUID.fromString(objectMapper.readTree(intentResponse.body()).path("id").asString());
+        UUID intentId = UUID.fromString(
+                objectMapper.readTree(intentResponse.body()).path("paymentIntentId").asString());
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT payment_intent_id FROM orders WHERE id = ?", String.class, orderId))
                 .as("the order's intent link").isNotNull();
@@ -248,6 +249,14 @@ class OrderJourneyIntegrationTest {
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT status FROM payment_intents WHERE id = ?", String.class, intentId))
                 .as("the captured payment fact").isEqualTo("SUCCEEDED");
+
+        // (3c) The paid door closes (CodeRabbit on F-001): the captured
+        // payment enforces the documented "unpaid" rule on this edge too —
+        // a re-request now gets the honest 409, never a stale intent.
+        HttpResponse<String> paidIntentReRequest = postJson(
+                "/api/v1/orders/" + orderId + "/payment-intent", gate.accessToken(), "");
+        assertThat(paidIntentReRequest.statusCode())
+                .as("intent re-request after capture: %s", body(paidIntentReRequest)).isEqualTo(409);
 
         HttpResponse<String> sellerFulfill = postJson(
                 "/api/v1/orders/seller/" + orderId + "/fulfill", sellerGate.accessToken(), "");
