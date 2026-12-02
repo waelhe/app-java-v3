@@ -124,4 +124,68 @@ class PaymentIntentLookupAdapterTest {
         when(repository.findByOrderId(orderId)).thenReturn(Optional.empty());
         assertFalse(adapter.isOrderPayableSettled(orderId));
     }
+
+    // ------------------------------------------------------------------
+    // F-003 (adversarial review 2026-12-01) — the booking's payment proof:
+    // the same settled family (the payments module's COLLECTED vocabulary),
+    // read through the R4-correct deterministic latest-attempt search —
+    // never an arbitrary row across a booking's retry history.
+    // ------------------------------------------------------------------
+
+    @Test
+    void isBookingPayableSettled_answersTrueForTheSettledFamily() {
+        UUID bookingId = UUID.randomUUID();
+        PaymentIntent succeeded = new PaymentIntent(UUID.randomUUID(), bookingId, UUID.randomUUID(), 5000L, null);
+        succeeded.markProcessing();
+        succeeded.markSucceeded();
+        when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
+                bookingId, PaymentIntentStatus.COLLECTED))
+                .thenReturn(Optional.of(succeeded));
+        assertTrue(adapter.isBookingPayableSettled(bookingId));
+
+        // The refunded family implies the money landed at least once — a
+        // disputed partial refund does not unpay the stay.
+        PaymentIntent partiallyRefunded = new PaymentIntent(
+                UUID.randomUUID(), bookingId, UUID.randomUUID(), 5000L, null);
+        partiallyRefunded.markProcessing();
+        partiallyRefunded.markSucceeded();
+        partiallyRefunded.markPartiallyRefunded(1000L);
+        when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
+                bookingId, PaymentIntentStatus.COLLECTED))
+                .thenReturn(Optional.of(partiallyRefunded));
+        assertTrue(adapter.isBookingPayableSettled(bookingId));
+    }
+
+    @Test
+    void isBookingPayableSettled_answersFalseForUnsettledStatesAndTheAbsentIntent() {
+        UUID bookingId = UUID.randomUUID();
+        // CREATED/PROCESSING have not collected; CANCELLATION_PENDING is
+        // the documented race; FAILED/CANCELLED never will; absent — the
+        // honest "not yet paid", never an exception.
+        PaymentIntent created = new PaymentIntent(UUID.randomUUID(), bookingId, UUID.randomUUID(), 5000L, null);
+        when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
+                bookingId, PaymentIntentStatus.COLLECTED))
+                .thenReturn(Optional.of(created));
+        assertFalse(adapter.isBookingPayableSettled(bookingId));
+
+        PaymentIntent processing = new PaymentIntent(UUID.randomUUID(), bookingId, UUID.randomUUID(), 5000L, null);
+        processing.markProcessing();
+        when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
+                bookingId, PaymentIntentStatus.COLLECTED))
+                .thenReturn(Optional.of(processing));
+        assertFalse(adapter.isBookingPayableSettled(bookingId));
+
+        PaymentIntent pendingRace = new PaymentIntent(UUID.randomUUID(), bookingId, UUID.randomUUID(), 5000L, null);
+        pendingRace.markProcessing();
+        pendingRace.markCancellationPending();
+        when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
+                bookingId, PaymentIntentStatus.COLLECTED))
+                .thenReturn(Optional.of(pendingRace));
+        assertFalse(adapter.isBookingPayableSettled(bookingId));
+
+        when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
+                bookingId, PaymentIntentStatus.COLLECTED))
+                .thenReturn(Optional.empty());
+        assertFalse(adapter.isBookingPayableSettled(bookingId));
+    }
 }

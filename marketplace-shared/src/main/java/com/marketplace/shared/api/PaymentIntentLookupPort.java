@@ -31,4 +31,19 @@ public interface PaymentIntentLookupPort {
      * never an exception (the FeatureGatePort's absent-row law).
      */
     boolean isOrderPayableSettled(UUID orderId);
+
+    /**
+     * F-003 (adversarial review 2026-12-01): the booking's payment
+     * proof — the {@code isOrderPayableSettled} twin for the booking
+     * origin. The settled family is the payments module's own
+     * "money landed at least once" vocabulary (SUCCEEDED, or the
+     * refunded family that implies the money moved): a provider's bare
+     * confirmation never proves the consumer paid. The R4 booking
+     * retry model (several intents may exist for one booking) makes
+     * the answer the LATEST settled attempt — the deterministic
+     * {@code (createdAt, id)} order, never an arbitrary row. Absent
+     * intent or any unsettled state answers false: the honest
+     * "not yet paid", never an exception.
+     */
+    boolean isBookingPayableSettled(UUID bookingId);
 }
