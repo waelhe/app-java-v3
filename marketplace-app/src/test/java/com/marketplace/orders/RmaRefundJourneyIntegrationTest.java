@@ -648,6 +648,11 @@ class RmaRefundJourneyIntegrationTest {
         String sellerName = "it-exchange-seller-" + UUID.randomUUID().toString().substring(0, 8);
         registerUser(sellerName, "USER", "PROVIDER");
         GateResult sellerGate = loginGate(sellerName, PASSWORD);
+        // The seller's /me provisioning sync (the sibling journeys' law): the
+        // store's subject→user provisioning settles on this read before the
+        // product rows are registered against it — without it the product
+        // register answers the honest 400 "User not found for subject".
+        assertThat(getWithBearer("/api/v1/users/me", sellerGate.accessToken()).statusCode()).isEqualTo(200);
         UUID product = registerProduct(sellerGate.accessToken(), 1500L);
         setStock(sellerGate.accessToken(), product, 10);
 
@@ -656,6 +661,8 @@ class RmaRefundJourneyIntegrationTest {
         String username = "it-exchange-buyer-" + UUID.randomUUID().toString().substring(0, 8);
         registerUser(username, "CONSUMER");
         GateResult gate = loginGate(username, PASSWORD);
+        // The buyer's own /me provisioning sync (the sibling journeys' law).
+        assertThat(getWithBearer("/api/v1/users/me", gate.accessToken()).statusCode()).isEqualTo(200);
         postJson("/api/v1/me/cart/items", gate.accessToken(),
                 "{\"productId\":\"" + product + "\",\"quantity\":1}");
         HttpResponse<String> placement = postJson("/api/v1/orders", gate.accessToken(), "");
