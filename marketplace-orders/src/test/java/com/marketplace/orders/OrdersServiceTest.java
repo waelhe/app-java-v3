@@ -882,7 +882,8 @@ class OrdersServiceTest {
                 .hasMessageContaining("payment is already captured");
 
         // The refusal is total: no engine call, no link write, no state move.
-        verify(orderPaymentPort, never()).createForOrder(any(), any(), anyLong(), any());
+        verify(orderPaymentPort, never()).createForOrder(any(), any(),
+                org.mockito.ArgumentMatchers.anyLong(), any());
         verify(orderRepository, never()).save(any(Order.class));
         assertThat(order.getPaymentIntentId()).isNull();
     }
