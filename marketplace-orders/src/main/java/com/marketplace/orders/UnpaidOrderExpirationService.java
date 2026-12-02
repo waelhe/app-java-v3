@@ -71,7 +71,16 @@ public class UnpaidOrderExpirationService {
     /**
      * The sweep: cancel every open order older than the TTL whose payment
      * never landed. Each cancellation runs in its own transaction through
-     * the machine's own edge — one failure never rolls back the sweep.
+     * the machine's own sweep edge — one failure never rolls back the
+     * sweep. The money fact is settled TWICE by design: the unlocked
+     * pre-read below is the cheap filter, and the sweep's own cancel edge
+     * ({@link OrdersService#cancelUnpaidForSweep}) re-reads it under the
+     * intent row's PESSIMISTIC_WRITE lock INSIDE the cancellation
+     * transaction — a payment settlement landing between the two reads
+     * serializes on that lock, so a paid order is NEVER swept (the
+     * CodeRabbit TOCTOU Major). Each candidate is isolated: an unexpected
+     * failure on one candidate is logged and skipped — the next candidate
+     * still cancels in THIS sweep (the CodeRabbit Minor).
      */
     @Scheduled(fixedDelayString = "${marketplace.orders.unpaid-expiry-scan-interval-ms:300000}",
             initialDelayString = "${marketplace.orders.unpaid-expiry-scan-initial-delay-ms:120000}")
@@ -80,24 +89,36 @@ public class UnpaidOrderExpirationService {
         List<Order> candidates = orderRepository.findByStatusInAndPlacedAtBefore(OPEN_STATES, cutoff);
         int cancelled = 0;
         for (Order candidate : candidates) {
-            if (paymentIntentLookupPort.isOrderPayableSettled(candidate.getId())) {
-                // Money landed at least once — the order is in a money flow
-                // (paid, refunding, refunded); the sweep never touches it.
-                continue;
-            }
             try {
-                ordersService.cancel(candidate.getId(), EXPIRY_REASON);
+                if (paymentIntentLookupPort.isOrderPayableSettled(candidate.getId())) {
+                    // Money landed at least once — the order is in a money flow
+                    // (paid, refunding, refunded); the sweep never touches it.
+                    // An unlocked optimization: the locked re-read inside the
+                    // cancel edge below is the decision of record.
+                    continue;
+                }
+                ordersService.cancelUnpaidForSweep(candidate.getId(), EXPIRY_REASON);
                 cancelled++;
             } catch (ConflictException ex) {
-                // A delivery-linked order refuses the direct edge by design —
-                // the delivery lifecycle owns its cancellation. Skip honestly.
-                log.info("Unpaid-order expiry skipped order {} — the delivery lifecycle owns it: {}",
-                        candidate.getId(), ex.getMessage());
+                // Either the machine's own guards refused (a delivery-linked
+                // order — the delivery lifecycle owns its cancellation) or
+                // the locked money re-read answered the settled truth (the
+                // payment landed between the reads — the sweep leaves the
+                // order alone). Skip honestly, never a trap for the sweep.
+                log.info("Unpaid-order expiry skipped order {} — {}: {}",
+                        candidate.getId(), ex.getClass().getSimpleName(), ex.getMessage());
             } catch (ResourceNotFoundException ex) {
                 // The order moved on between the read and the cancellation —
                 // a fresh sweep reads the committed truth. Skip honestly.
                 log.info("Unpaid-order expiry skipped order {} — it moved on: {}",
                         candidate.getId(), ex.getMessage());
+            } catch (RuntimeException ex) {
+                // One candidate's unexpected failure (an infrastructure
+                // blip, a serialization error) must never kill the sweep —
+                // the remaining candidates still release their stock in
+                // THIS cycle; the next sweep retries this one.
+                log.warn("Unpaid-order expiry failed on order {} — skipping to the next candidate",
+                        candidate.getId(), ex);
             }
         }
         if (!candidates.isEmpty() || cancelled > 0) {

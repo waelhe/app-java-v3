@@ -2,6 +2,7 @@ package com.marketplace.identity;
 
 import com.marketplace.shared.api.AccountCredentialsRotated;
 import com.marketplace.shared.api.PasswordResetRequestedEvent;
+import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import io.micrometer.observation.annotation.Observed;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -167,7 +168,19 @@ public class PasswordResetService {
      * greeting (displayName); its absence with a live login row is the
      * register flow's single-transaction impossibility — treated as a
      * drift no-op and logged, never a 500 probe surface.</p>
+     *
+     * <p><b>F-005 (the CodeRabbit review's per-key isolation Major): the
+     * GLOBAL aggregate tier.</b> The per-SOURCE budget lives at the HTTP
+     * edge ({@code passwordresetrequestpersource} on the controller — one
+     * source address's flood can never consume another's permissions);
+     * this aggregate backstop ({@code passwordresetrequest}, 100/min per
+     * instance — the same level as the house default) bounds a
+     * DISTRIBUTED (multi-source) flood before it reaches the MAIL volume
+     * the mail-send circuit already guards. Fail-fast 429 RL-001, never
+     * queueing; the per-account 60s re-issue throttle stays beneath both
+     * tiers.</p>
      */
+    @RateLimiter(name = "passwordresetrequest")
     @Observed(name = "password.reset.request")
     public void requestReset(String email) {
         String subject = email.trim();

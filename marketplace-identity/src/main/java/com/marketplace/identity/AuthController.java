@@ -89,14 +89,17 @@ public class AuthController {
      * honestly say beyond "accepted".
      */
     @PostMapping("/password-reset/request")
-    @RateLimiter(name = "passwordResetRequest")
+    @RateLimiter(name = "#root.className + '-' + #root.methodName + '-' + #httpServletRequest.remoteAddr",
+            configuration = "passwordresetrequestpersource")
     @Operation(summary = "Request a password reset (public)", description = "Accepts the request "
             + "with 202 for every address — the enumeration-safe contract: whether the address owns "
             + "an account or not, the response never differs. For an address that owns a native "
             + "login account a single-use, time-limited token (30 minutes by default) is issued and "
             + "a reset email carrying the deep link is sent. A re-request inside the per-account "
-            + "60-second throttle window re-issues nothing and sends nothing.")
-    public ResponseEntity<Void> requestPasswordReset(@Valid @RequestBody ResetRequestRequest request) {
+            + "60-second throttle window re-issues nothing and sends nothing. Rate-bounded per "
+            + "source address (429 beyond the per-source window).")
+    public ResponseEntity<Void> requestPasswordReset(@Valid @RequestBody ResetRequestRequest request,
+            jakarta.servlet.http.HttpServletRequest httpServletRequest) {
         passwordResetService.requestReset(request.email().trim());
         return ResponseEntity.accepted().build();
     }

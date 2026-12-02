@@ -73,6 +73,8 @@ class OrdersServiceTest {
     @Mock
     private com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort;
     @Mock
+    private PaymentIntentLookupPort paymentIntentLookupPort;
+    @Mock
     private Authentication authentication;
 
     private OrdersService service;
@@ -126,7 +128,8 @@ class OrdersServiceTest {
         service = new OrdersService(cartRepository, cartItemRepository,
                 orderRepository, orderItemRepository, currentUserProvider, eventPublisher,
                 productPricingPort, productStockPort, orderPaymentPort,
-                commercialPricingPort, orderPriceComponentRepository, checkoutDeliveryPort);
+                commercialPricingPort, orderPriceComponentRepository, checkoutDeliveryPort,
+                paymentIntentLookupPort);
         org.mockito.Mockito.lenient()
                 .when(commercialPricingPort.computeBreakdown(org.mockito.ArgumentMatchers.any(),
                         org.mockito.ArgumentMatchers.anyLong(),
@@ -613,6 +616,50 @@ class OrdersServiceTest {
 
         assertThat(service.cancel(order.getId(), "late cancel").getStatus())
                 .isEqualTo(OrderStatus.CANCELLED);
+    }
+
+    @Test
+    void cancelUnpaidForSweepRefusesWhenTheLockedSettledReadAnswersSettled() {
+        // The CodeRabbit TOCTOU Major, the edge's own half: the sweep's unlocked
+        // pre-read answered "unpaid", but the locked re-read INSIDE this edge's
+        // transaction answers "settled" — the money landed between the reads.
+        // The refusal is total: no state move, no stock release, no event.
+        Order order = placedOrder();
+        order.markStockReserved();
+        when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
+        when(paymentIntentLookupPort.isOrderPayableSettledForUpdate(order.getId())).thenReturn(true);
+
+        assertThatThrownBy(() -> service.cancelUnpaidForSweep(order.getId(),
+                UnpaidOrderExpirationService.EXPIRY_REASON))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("cannot be swept by the unpaid-order expiry");
+
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.PLACED);
+        assertThat(order.isStockReserved()).as("the reservation is never released by the refusal").isTrue();
+        verify(productStockPort, never()).release(any());
+        verify(eventPublisher, never()).publishEvent(any(OrderCancelledEvent.class));
+    }
+
+    @Test
+    void cancelUnpaidForSweepCancelsWhenTheLockedReadAnswersUnpaid() {
+        // The sweep edge completes the machine's own cancellation when the
+        // locked money read confirms the unpaid truth — the shared cancel
+        // core (state move, exactly-once stock release, the event the
+        // payments listener settles the money through).
+        Order order = placedOrder();
+        order.markStockReserved();
+        when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
+        when(orderRepository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(paymentIntentLookupPort.isOrderPayableSettledForUpdate(order.getId())).thenReturn(false);
+
+        Order cancelled = service.cancelUnpaidForSweep(order.getId(),
+                UnpaidOrderExpirationService.EXPIRY_REASON);
+
+        assertThat(cancelled.getStatus()).isEqualTo(OrderStatus.CANCELLED);
+        assertThat(order.isStockReserved()).as("the reservation releases exactly once").isFalse();
+        verify(productStockPort).release(any());
+        verify(eventPublisher).publishEvent(
+                new OrderCancelledEvent(order.getId(), consumer, UnpaidOrderExpirationService.EXPIRY_REASON));
     }
 
     // ------------------------------------------------------------------

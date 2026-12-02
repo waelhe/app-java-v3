@@ -671,6 +671,28 @@ resilience4j:
         limit-for-period: 100
         limit-refresh-period: 1m
         timeout-duration: 5s
+      # F-002/F-005/F-006 (CodeRabbit review, the per-key isolation Major):
+      # the per-CALLER tier of the three resource-exhaustion surfaces —
+      # configs entries (not instances) so the @RateLimiter configuration
+      # attribute can resolve them; each caller's permissions get their own
+      # budget (the annotation's name is a SpEL per-key expression, so each
+      # resolved key creates its own limiter state from the entry below):
+      # one buyer's placement loop, one source address's reset flood, and
+      # one (source, listing) click burst can never consume ANOTHER
+      # caller's permissions — the shared-budget starvation the review
+      # flagged. fail-fast 429 RL-001, never queueing.
+      orderplaceperbuyer:
+        base-config: default
+        limit-for-period: 10
+        timeout-duration: 0
+      passwordresetrequestpersource:
+        base-config: default
+        limit-for-period: 10
+        timeout-duration: 0
+      adclickpersource:
+        base-config: default
+        limit-for-period: 60
+        timeout-duration: 0
     instances:
       catalog:
         base-config: default
@@ -735,35 +757,48 @@ resilience4j:
         base-config: default
         limit-for-period: 10
         timeout-duration: 0
-      # F-002/F-005/F-006 (adversarial review 2026-12-01): three
-      # resource-exhaustion surfaces gain the same named-instance model.
-      # orderPlace: placement reserves stock atomically — an authenticated
-      # loop of add-to-cart/place pinned the whole shelf's reserved set with
-      # unpaid PLACED orders and starved legitimate buyers (the stock-reservation
-      # DoS); the fail-fast 429 bounds the loop while the unpaid-order TTL
-      # (marketplace.orders.unpaid-expiry-ttl-minutes, default 60m, the
-      # UnpaidOrderExpirationService sweep) releases what slips through.
-      # passwordResetRequest: the public reset-request endpoint's only guard
-      # was the per-account 60s re-issue throttle — a cross-account flood sent
-      # one mail per address at unbounded rate (mail cost, deliverability,
-      # provider quota). The named instance bounds the surface rate; the
-      # per-account throttle stays.
-      # adClick: the public click endpoint was unbounded per-instance — the
-      # Redis dedup is per (IP, campaign) window, so distributed sources
-      # drained advertiser budgets at machine speed. The named instance
-      # bounds the drain rate (the per-IP dedup stays beneath it).
-      # All values env-tunable (RESILIENCE4J_RATELIMITER_INSTANCES_<NAME>_
-      # LIMIT_FOR_PERIOD etc. — G8); per-instance state in-memory (N replicas
-      # multiply the limit, documented multi-replica behavior).
-      orderPlace:
+      # F-002/F-005/F-006 (adversarial review 2026-12-01 + the CodeRabbit
+      # review's per-key isolation Major): the GLOBAL tier of the three
+      # resource-exhaustion surfaces — named instances consumed by the
+      # service edge's own @RateLimiter (the aggregate service-resource
+      # backstop above the per-caller tier in configs above).
+      # orderplace (on OrdersService.place): placement reserves stock
+      # atomically — an authenticated loop of add-to-cart/place pinned the
+      # whole shelf's reserved set with unpaid PLACED orders and starved
+      # legitimate buyers (the stock-reservation DoS). The per-buyer tier
+      # bounds each account's loop; this aggregate backstop bounds a
+      # distributed (multi-account) attack at the write path's own ceiling;
+      # the unpaid-order TTL (marketplace.orders.unpaid-expiry-ttl-minutes,
+      # default 60m, the UnpaidOrderExpirationService sweep) releases what
+      # slips through.
+      # passwordresetrequest (on PasswordResetService.requestReset): the
+      # public reset-request endpoint's only guard was the per-account 60s
+      # re-issue throttle — a cross-account flood sent one mail per address
+      # at unbounded rate (mail cost, deliverability, provider quota). The
+      # per-source tier bounds each address; this aggregate backstop
+      # protects the MAIL SERVICE itself; the per-account throttle stays.
+      # adclick (on AdClickCounter.recordClick): the public click endpoint
+      # was unbounded per-instance — the Redis dedup is per (IP, campaign)
+      # window, so distributed sources drained advertiser budgets at machine
+      # speed. The per-(source, listing) tier isolates each burst; this
+      # aggregate backstop bounds the recording loop's total drain rate.
+      # ALL names lowercase (orderplace, not orderPlace) so the documented
+      # env overrides actually bind — Spring Boot lowercases env-var map
+      # keys, so RESILIENCE4J_RATELIMITER_INSTANCES_ORDERPLACE_LIMIT_FOR_
+      # PERIOD resolves the orderplace instance; a camelCase instance name
+      # never receives it. Values env-tunable via that pattern (G8); state
+      # in-memory per instance (N replicas multiply the budget — documented
+      # multi-replica behavior; the per-key tier's limiters multiply the
+      # same way per key per replica).
+      orderplace:
         base-config: default
-        limit-for-period: 10
+        limit-for-period: 100
         timeout-duration: 0
-      passwordResetRequest:
+      passwordresetrequest:
         base-config: default
-        limit-for-period: 10
+        limit-for-period: 100
         timeout-duration: 0
-      adClick:
+      adclick:
         base-config: default
         limit-for-period: 60
         timeout-duration: 0

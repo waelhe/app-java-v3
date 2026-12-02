@@ -35,7 +35,19 @@ public class AdClickController {
     }
 
     @PostMapping("/ads/listings/{listingId}/clicks")
-    @RateLimiter(name = "adClick")
+    // F-006 (the CodeRabbit review's per-key isolation Major): the
+    // per-(source, listing) tier. The annotation's name is a SpEL per-key
+    // expression (resilience4j resolves it with the method's arguments in
+    // scope — each (remoteAddr, listingId) pair gets its own limiter state
+    // from the adclickpersource config), so one source's click burst on
+    // ONE listing can never consume the budget of ANOTHER source's valid
+    // campaign clicks — the shared sixty-per-minute instance budget let a
+    // single client exhaust it on campaign-less listings before the
+    // campaign lookup even ran. The aggregate backstop rides the counter
+    // itself ({@code adclick} on {@link AdClickCounter#recordClick})
+    // above this tier.
+    @RateLimiter(name = "#root.className + '-' + #root.methodName + '-' + #request.remoteAddr + '-' + #listingId",
+            configuration = "adclickpersource")
     @Operation(summary = "Record a promoted-result click (public)",
             description = "Attributes one visitor click to the listing's live campaign — the click the "
                     + "billing window later freezes into the immutable charge. One visitor counts once "

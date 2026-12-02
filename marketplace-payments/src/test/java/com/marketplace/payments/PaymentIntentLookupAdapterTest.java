@@ -124,4 +124,40 @@ class PaymentIntentLookupAdapterTest {
         when(repository.findByOrderId(orderId)).thenReturn(Optional.empty());
         assertFalse(adapter.isOrderPayableSettled(orderId));
     }
+
+    @Test
+    void isOrderPayableSettledForUpdate_answersTheSettledFamilyThroughTheLockingRead() {
+        // F-002 + the CodeRabbit TOCTOU Major: the locked twin of the settled
+        // read — the SAME settled family (SUCCEEDED and the refunded states
+        // that imply the money landed at least once), read through the
+        // PESSIMISTIC_WRITE row lock so the unpaid-order sweep's cancel edge
+        // serializes with a concurrently landing settlement on the same row.
+        // The absent intent answers the honest false, never an exception.
+        UUID orderId = UUID.randomUUID();
+
+        PaymentIntent succeeded = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        succeeded.markProcessing();
+        succeeded.markSucceeded();
+        when(repository.findByOrderIdForUpdate(orderId)).thenReturn(Optional.of(succeeded));
+        assertTrue(adapter.isOrderPayableSettledForUpdate(orderId));
+
+        PaymentIntent partiallyRefunded = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        partiallyRefunded.markProcessing();
+        partiallyRefunded.markSucceeded();
+        partiallyRefunded.markPartiallyRefunded(1000L);
+        when(repository.findByOrderIdForUpdate(orderId)).thenReturn(Optional.of(partiallyRefunded));
+        assertTrue(adapter.isOrderPayableSettledForUpdate(orderId));
+
+        PaymentIntent processing = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        processing.markProcessing();
+        when(repository.findByOrderIdForUpdate(orderId)).thenReturn(Optional.of(processing));
+        assertFalse(adapter.isOrderPayableSettledForUpdate(orderId));
+
+        when(repository.findByOrderIdForUpdate(orderId)).thenReturn(Optional.empty());
+        assertFalse(adapter.isOrderPayableSettledForUpdate(orderId));
+
+        // The delegation contract: the locked twin rides the LOCKING read
+        // (findByOrderIdForUpdate), never the plain one — the lock IS the fix.
+        verify(repository, org.mockito.Mockito.never()).findByOrderId(orderId);
+    }
 }

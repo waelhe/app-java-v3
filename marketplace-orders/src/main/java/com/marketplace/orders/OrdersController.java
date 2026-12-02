@@ -52,16 +52,30 @@ public class OrdersController {
      * rule). ADR-0010: the body is the first group's order; a mixed-seller
      * placement's sibling orders ride the ADDITIVE {@code additionalOrders}
      * list (additive-only — no client breaks, no gate entry).
+     *
+     * <p><b>F-002 (the CodeRabbit review's per-key isolation Major): the
+     * per-BUYER tier.</b> The annotation's {@code name} is a SpEL per-key
+     * expression (resilience4j resolves it with the method's arguments in
+     * scope — each buyer's calls get their own limiter state from the
+     * {@code orderplaceperbuyer} config), so one account's placement loop
+     * can never consume ANOTHER buyer's permissions — the shared
+     * ten-per-minute instance budget starved every legitimate buyer the
+     * moment one account looped (even with an empty cart, the requests
+     * consumed permissions before the service's own 409). The aggregate
+     * service-resource backstop rides the service edge itself
+     * ({@code orderplace} on {@link OrdersService#place}) above this tier.</p>
      */
     @PostMapping
-    @RateLimiter(name = "orderPlace")
+    @RateLimiter(name = "#root.className + '-' + #root.methodName + '-' + #authentication?.name",
+            configuration = "orderplaceperbuyer")
     @Operation(summary = "Place an order from the cart", description = "Freezes the caller's "
             + "active cart lines into order(s) (PLACED) — one order per seller (ADR-0010: a "
             + "mixed-seller cart splits; the response body is the first order and its siblings "
             + "ride additionalOrders) — with the Phase-3 commercial breakdown (price-list "
             + "overrides, the best single applicable promotion, at most one voucher on the "
             + "primary order, the jurisdiction's explicit tax) frozen on each order — and "
-            + "tombstones the cart, one atomic transaction. An empty or absent cart answers 409.")
+            + "tombstones the cart, one atomic transaction. An empty or absent cart answers 409. "
+            + "Rate-bounded per buyer (429 beyond the per-buyer window).")
     public ResponseEntity<OrderResponses.OrderResponse> place(
             @org.springframework.lang.Nullable @Valid @RequestBody(required = false) PlaceOrderRequest request,
             Authentication authentication) {
