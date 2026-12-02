@@ -67,7 +67,7 @@ class S3MediaStorageTest {
     void presignUpload_signsKeyContentTypeAndExpiry() {
         try (S3Presigner presigner = realPresigner()) {
             S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET, Duration.ofMinutes(15), neverOpens());
-            String url = storage.presignUpload("listings/abc/photo.jpg", "image/jpeg");
+            String url = storage.presignUpload("listings/abc/photo.jpg", "image/jpeg", 2048L);
 
             assertTrue(url.startsWith(ENDPOINT + "/" + BUCKET + "/listings/abc/photo.jpg"),
                     "URL must address the exact object: " + url);
@@ -75,6 +75,25 @@ class S3MediaStorageTest {
             assertTrue(url.contains("X-Amz-SignedHeaders="), "signed headers must be present");
             assertTrue(url.contains("X-Amz-Expires=900"), "15 minutes = 900 seconds");
             assertTrue(url.contains("X-Amz-Signature="), "URL carries the signature");
+        }
+    }
+
+    /**
+     * F-004: the declared size must ride the SIGNATURE — the storage-side
+     * size gate. Measured on the project's own SDK line (2.57.3): the
+     * contentLength set on the PutObjectRequest enters X-Amz-SignedHeaders,
+     * so a PUT whose Content-Length differs from the declared size breaks
+     * the signature and the storage rejects the bytes themselves — the
+     * bucket never pays for the oversized body the request edge never saw.
+     */
+    @Test
+    void presignUpload_bindsTheDeclaredSizeIntoTheSignature() {
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET, Duration.ofMinutes(15), neverOpens());
+            String url = storage.presignUpload("listings/abc/photo.jpg", "image/jpeg", 2048L);
+
+            assertTrue(url.contains("X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost"),
+                    "the signed headers must carry content-length alongside content-type and host: " + url);
         }
     }
 
