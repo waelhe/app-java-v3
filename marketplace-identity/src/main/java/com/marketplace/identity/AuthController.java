@@ -1,6 +1,7 @@
 package com.marketplace.identity;
 
 import com.marketplace.shared.api.ApiConstants;
+import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import io.swagger.v3.oas.annotations.Operation;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Email;
@@ -88,6 +89,7 @@ public class AuthController {
      * honestly say beyond "accepted".
      */
     @PostMapping("/password-reset/request")
+    @RateLimiter(name = "passwordResetRequest")
     @Operation(summary = "Request a password reset (public)", description = "Accepts the request "
             + "with 202 for every address — the enumeration-safe contract: whether the address owns "
             + "an account or not, the response never differs. For an address that owns a native "

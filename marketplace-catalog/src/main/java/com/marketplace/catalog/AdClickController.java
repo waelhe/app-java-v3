@@ -1,6 +1,7 @@
 package com.marketplace.catalog;
 
 import com.marketplace.shared.api.ApiConstants;
+import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.http.ResponseEntity;
@@ -34,6 +35,7 @@ public class AdClickController {
     }
 
     @PostMapping("/ads/listings/{listingId}/clicks")
+    @RateLimiter(name = "adClick")
     @Operation(summary = "Record a promoted-result click (public)",
             description = "Attributes one visitor click to the listing's live campaign — the click the "
                     + "billing window later freezes into the immutable charge. One visitor counts once "

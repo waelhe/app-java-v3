@@ -3,6 +3,7 @@ package com.marketplace.orders;
 import com.marketplace.shared.api.ApiConstants;
 import com.marketplace.shared.api.PagedResponse;
 import com.marketplace.shared.security.CurrentUserProvider;
+import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import io.swagger.v3.oas.annotations.Operation;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -53,6 +54,7 @@ public class OrdersController {
      * list (additive-only — no client breaks, no gate entry).
      */
     @PostMapping
+    @RateLimiter(name = "orderPlace")
     @Operation(summary = "Place an order from the cart", description = "Freezes the caller's "
             + "active cart lines into order(s) (PLACED) — one order per seller (ADR-0010: a "
             + "mixed-seller cart splits; the response body is the first order and its siblings "
