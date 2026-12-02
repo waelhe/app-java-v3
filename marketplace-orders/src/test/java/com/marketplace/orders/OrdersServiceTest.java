@@ -2,6 +2,7 @@ package com.marketplace.orders;
 
 import com.marketplace.shared.api.ConflictException;
 import com.marketplace.shared.api.OrderPaymentPort;
+import com.marketplace.shared.api.PaymentIntentLookupPort;
 import com.marketplace.shared.api.ProductPricingPort;
 import com.marketplace.shared.api.ProductStockPort;
 import com.marketplace.shared.api.OrderCancelledEvent;
