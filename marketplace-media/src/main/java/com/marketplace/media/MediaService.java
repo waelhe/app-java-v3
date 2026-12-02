@@ -128,7 +128,10 @@ public class MediaService {
                 // r10, adopted from the root; same root fix as the review channel).
                 sizeBytes, mediaAssetRepository.findMaxPositionByListingId(listingId) + 1));
 
-        String uploadUrl = s3.presignUpload(objectKey, normalizedType);
+        // F-004: the declared size rides the signature — the storage itself
+        // refuses a PUT of any other length (the maxUploadBytes gate, enforced
+        // at the bucket, not merely at the request edge).
+        String uploadUrl = s3.presignUpload(objectKey, normalizedType, sizeBytes);
         return new MediaUploadView(asset.getId(), objectKey, uploadUrl, properties.limits().presignTtl());
     }
 
@@ -179,7 +182,8 @@ public class MediaService {
                 // of the listing fix above.
                 sizeBytes, mediaAssetRepository.findMaxPositionByPostId(postId) + 1));
 
-        String uploadUrl = s3.presignUpload(objectKey, normalizedType);
+        // F-004: the post flow's twin — the declared size rides the signature.
+        String uploadUrl = s3.presignUpload(objectKey, normalizedType, sizeBytes);
         return new MediaUploadView(asset.getId(), objectKey, uploadUrl, properties.limits().presignTtl());
     }
 
@@ -215,7 +219,8 @@ public class MediaService {
                 productId, product.providerId(), objectKey, normalizedType,
                 sizeBytes, mediaAssetRepository.findMaxPositionByProductId(productId) + 1));
 
-        String uploadUrl = s3.presignUpload(objectKey, normalizedType);
+        // F-004: the product flow's twin — the declared size rides the signature.
+        String uploadUrl = s3.presignUpload(objectKey, normalizedType, sizeBytes);
         return new MediaUploadView(asset.getId(), objectKey, uploadUrl, properties.limits().presignTtl());
     }
 
