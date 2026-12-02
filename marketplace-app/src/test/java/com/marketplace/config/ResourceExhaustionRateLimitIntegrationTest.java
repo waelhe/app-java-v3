@@ -53,8 +53,19 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * ({@code HttpServletRequest.getRemoteAddr()} — the ad-click counter's own
  * established source identity), and the ad-click tier on the
  * (source, listing) pair.
+ *
+ * <p><b>Flyway is enabled explicitly (the house pattern —
+ * EventPublicationActuatorSmoke's own pair):</b> the {@code test} profile
+ * disables Flyway and lets Hibernate {@code ddl-auto: create-drop} build
+ * the schema from the JPA entities alone — but the password-reset surface
+ * reads the LOGIN STORE ({@code auth_users}, V13 — Spring Security's
+ * {@code JdbcUserDetailsManager.userExists}, never a JPA entity), so
+ * without the real migrations the store's relation does not exist and the
+ * endpoint answers 500 instead of the enumeration-safe 202.
  */
 @SpringBootTest(properties = {
+        "spring.flyway.enabled=true",
+        "spring.jpa.hibernate.ddl-auto=none",
         "resilience4j.ratelimiter.configs.orderplaceperbuyer.limit-for-period=1",
         "resilience4j.ratelimiter.configs.orderplaceperbuyer.limit-refresh-period=60s",
         "resilience4j.ratelimiter.configs.orderplaceperbuyer.timeout-duration=0",
