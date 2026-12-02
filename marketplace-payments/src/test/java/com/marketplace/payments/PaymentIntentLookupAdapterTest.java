@@ -157,35 +157,25 @@ class PaymentIntentLookupAdapterTest {
     }
 
     @Test
-    void isBookingPayableSettled_answersFalseForUnsettledStatesAndTheAbsentIntent() {
+    void isBookingPayableSettled_answersFalseForTheAbsentIntentAndDelegatesTheSettledFamily() {
+        // The unsettled states (CREATED/PROCESSING/CANCELLATION_PENDING/
+        // FAILED/CANCELLED) never reach this adapter as query hits — the
+        // repository query's own StatusIn(COLLECTED) scope IS the settled
+        // family's filter, exactly the R4 model the order twin rides. The
+        // unit gate here is the delegation contract: the adapter calls the
+        // deterministic latest-attempt search with the COLLECTED family and
+        // answers the absent hit with the honest false, never an exception.
         UUID bookingId = UUID.randomUUID();
-        // CREATED/PROCESSING have not collected; CANCELLATION_PENDING is
-        // the documented race; FAILED/CANCELLED never will; absent — the
-        // honest "not yet paid", never an exception.
-        PaymentIntent created = new PaymentIntent(UUID.randomUUID(), bookingId, UUID.randomUUID(), 5000L, null);
-        when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
-                bookingId, PaymentIntentStatus.COLLECTED))
-                .thenReturn(Optional.of(created));
-        assertFalse(adapter.isBookingPayableSettled(bookingId));
-
-        PaymentIntent processing = new PaymentIntent(UUID.randomUUID(), bookingId, UUID.randomUUID(), 5000L, null);
-        processing.markProcessing();
-        when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
-                bookingId, PaymentIntentStatus.COLLECTED))
-                .thenReturn(Optional.of(processing));
-        assertFalse(adapter.isBookingPayableSettled(bookingId));
-
-        PaymentIntent pendingRace = new PaymentIntent(UUID.randomUUID(), bookingId, UUID.randomUUID(), 5000L, null);
-        pendingRace.markProcessing();
-        pendingRace.markCancellationPending();
-        when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
-                bookingId, PaymentIntentStatus.COLLECTED))
-                .thenReturn(Optional.of(pendingRace));
-        assertFalse(adapter.isBookingPayableSettled(bookingId));
-
         when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
                 bookingId, PaymentIntentStatus.COLLECTED))
                 .thenReturn(Optional.empty());
+
         assertFalse(adapter.isBookingPayableSettled(bookingId));
+
+        // The delegation carries the payments module's own settled-family
+        // vocabulary — the R4-correct deterministic search, never a
+        // reimplementation inside the adapter.
+        verify(repository).findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
+                bookingId, PaymentIntentStatus.COLLECTED);
     }
 }
