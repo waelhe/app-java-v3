@@ -275,10 +275,13 @@ class CartVariantJourneyIntegrationTest {
                 .isEqualTo(1249600L);
 
         // (6b) F-001: merchant acceptance is not payment — the money loop
-        // closes BEFORE the shelves commit. The buyer processes the intent,
-        // an administrator captures it, and only then does the fulfill
-        // edge pass the captured-payment gate (the old journey fulfilled
-        // with no capture at all).
+        // closes BEFORE the shelves commit. The confirm comes FIRST (the
+        // machine's own edge), then the buyer processes the intent and an
+        // administrator captures it — the settlement's COMPLETED event
+        // finds the order already CONFIRMED (the listener's honest no-op) —
+        // and only then does the fulfill edge pass the captured-payment
+        // gate (the old journey fulfilled with no capture at all).
+        ordersService.confirm(orderId);
         UUID intentId = UUID.fromString(
                 objectMapper.readTree(intent.body()).path("paymentIntentId").asString());
         assertThat(postJson("/api/v1/payments/intents/" + intentId + "/process",
@@ -294,9 +297,9 @@ class CartVariantJourneyIntegrationTest {
                 "{\"externalId\":\"it-cartv-capture-" + intentId + "\"}").statusCode())
                 .as("admin capture").isEqualTo(200);
 
-        // (7) The merchant transitions commit BOTH shelves: the variant
-        // reservations become real deductions, the product-level one too.
-        ordersService.confirm(orderId);
+        // (7) The merchant's terminal transition commits BOTH shelves: the
+        // variant reservations become real deductions, the product-level
+        // one too.
         ordersService.fulfill(orderId);
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT stock_quantity FROM product_variants WHERE id = ?", Integer.class, tallId))

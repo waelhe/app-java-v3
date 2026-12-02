@@ -136,7 +136,9 @@ class RmaRefundJourneyIntegrationTest {
         setStock(sellerGate.accessToken(), product2, 10);
 
         String username = "it-order-buyer-" + UUID.randomUUID().toString().substring(0, 8);
-        registerUser(username);
+        // F-001: CONSUMER — the buyer drives the intent's PROCESS step in
+        // the money loop the fulfill edge now requires.
+        registerUser(username, "CONSUMER");
         GateResult gate = loginGate(username, PASSWORD);
         assertThat(gate.accessToken()).isNotBlank();
 
@@ -215,6 +217,26 @@ class RmaRefundJourneyIntegrationTest {
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT status FROM orders WHERE id = ?", String.class, orderId))
                 .isEqualTo("CONFIRMED");
+
+        // (2b) F-001: merchant acceptance is not payment — the money loop
+        // closes BEFORE the fulfill edge (the captured-payment gate): the
+        // buyer processes the intent, an administrator captures it, and the
+        // settlement's COMPLETED event finds the order already CONFIRMED
+        // (the listener's honest no-op). The same shapes the sibling
+        // journey below rides.
+        UUID intentId = UUID.fromString(
+                objectMapper.readTree(intentResponse.body()).path("paymentIntentId").asString());
+        HttpResponse<String> process = postJson(
+                "/api/v1/payments/intents/" + intentId + "/process", gate.accessToken(), "");
+        assertThat(process.statusCode()).as("process: %s", body(process)).isEqualTo(200);
+        String adminName = "it-rma1-admin-" + UUID.randomUUID().toString().substring(0, 8);
+        registerUser(adminName, "USER", "ADMIN");
+        GateResult adminGate = loginGate(adminName, PASSWORD);
+        HttpResponse<String> capture = postJson(
+                "/api/v1/payments/intents/" + intentId + "/confirm", adminGate.accessToken(),
+                "{\"externalId\":\"it-rma1-ext-" + UUID.randomUUID() + "\"}");
+        assertThat(capture.statusCode()).as("admin capture: %s", body(capture)).isEqualTo(200);
+
         HttpResponse<String> sellerFulfill = postJson(
                 "/api/v1/orders/seller/" + orderId + "/fulfill", sellerGate.accessToken(), "");
         assertThat(sellerFulfill.statusCode()).as("seller fulfill: %s", body(sellerFulfill)).isEqualTo(200);
