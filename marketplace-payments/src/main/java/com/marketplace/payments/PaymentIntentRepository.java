@@ -5,6 +5,10 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.data.repository.history.RevisionRepository;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import jakarta.persistence.LockModeType;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 import java.util.Collection;
 import java.util.Optional;
@@ -53,6 +57,23 @@ public interface PaymentIntentRepository extends JpaRepository<PaymentIntent, UU
      * arbitrary-row hazard like the R4 booking lesson).
      */
     Optional<PaymentIntent> findByOrderId(UUID orderId);
+
+    /**
+     * F-001 follow-up (CodeRabbit full review on the fulfill gate, Major):
+     * the order's intent under the row's PESSIMISTIC_WRITE lock — the
+     * serialized captured-read the fulfillment edge rides. A concurrent
+     * refund ({@code OrderReturnsService.complete} → the refund port → the
+     * intent's UPDATE takes this same row lock) serializes against this
+     * read: the in-flight refund commits first → this read observes the
+     * refunded state and fulfillment refuses; the in-flight fulfillment
+     * commits first → the refund's UPDATE waits and lands on the FULFILLED
+     * order (the legitimate fulfill-then-RMA flow). The pre-fix plain read
+     * could sail past a refund that committed between the check and the
+     * order's save — goods shipped on refunded money.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select i from PaymentIntent i where i.orderId = :orderId")
+    Optional<PaymentIntent> findByOrderIdForUpdate(@Param("orderId") UUID orderId);
 
     /**
      * Stage 8 (ADR-0004): the loan's intent — the V200

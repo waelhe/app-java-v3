@@ -55,7 +55,7 @@ class OrdersDeliveryPortTest {
 
     private OrdersService service() {
         org.mockito.Mockito.lenient()
-                .when(paymentIntentLookupPort.isOrderPaymentCaptured(any(UUID.class)))
+                .when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(any(UUID.class)))
                 .thenReturn(true);
         return new OrdersService(cartRepository, cartItemRepository, orderRepository, orderItemRepository,
                 currentUserProvider, eventPublisher, productPricingPort, productStockPort, orderPaymentPort,

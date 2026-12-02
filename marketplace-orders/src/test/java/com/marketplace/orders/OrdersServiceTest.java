@@ -132,7 +132,7 @@ class OrdersServiceTest {
                 commercialPricingPort, orderPriceComponentRepository, checkoutDeliveryPort,
                 paymentIntentLookupPort);
         org.mockito.Mockito.lenient()
-                .when(paymentIntentLookupPort.isOrderPaymentCaptured(any(UUID.class)))
+                .when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(any(UUID.class)))
                 .thenReturn(true);
         org.mockito.Mockito.lenient()
                 .when(commercialPricingPort.computeBreakdown(org.mockito.ArgumentMatchers.any(),
@@ -832,7 +832,7 @@ class OrdersServiceTest {
         when(orderRepository.findById(order.getId())).thenReturn(Optional.of(order));
         when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(seller);
-        when(paymentIntentLookupPort.isOrderPaymentCaptured(order.getId())).thenReturn(false);
+        when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(order.getId())).thenReturn(false);
 
         assertThatThrownBy(() -> service.fulfillForSeller(order.getId(), authentication))
                 .isInstanceOf(ConflictException.class)

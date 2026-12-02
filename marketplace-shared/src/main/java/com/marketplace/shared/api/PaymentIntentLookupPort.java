@@ -43,4 +43,19 @@ public interface PaymentIntentLookupPort {
      * yet captured", never an exception (the absent-row law).
      */
     boolean isOrderPaymentCaptured(UUID orderId);
+
+    /**
+     * F-001 follow-up (CodeRabbit full review, Major): the captured fact read
+     * under the intent row's PESSIMISTIC_WRITE lock — the fulfillment edge's
+     * serialized read. A concurrent refund (the RMA completion path's intent
+     * UPDATE takes the same row lock) serializes against this read: the
+     * refund commits first → this read answers the refunded (not-captured)
+     * truth and fulfillment refuses; the fulfillment commits first → the
+     * refund waits and lands on the FULFILLED order (the legitimate
+     * fulfill-then-RMA flow). The plain {@link #isOrderPaymentCaptured} stays
+     * for the business gates that are not money-critical races (the
+     * intent-request door — the engine's own creation guard and the V184
+     * unique index back that edge).
+     */
+    boolean isOrderPaymentCapturedForUpdate(UUID orderId);
 }

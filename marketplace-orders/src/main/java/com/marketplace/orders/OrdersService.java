@@ -736,7 +736,18 @@ public class OrdersService implements OrderDeliveryPort {
         // terminal FULFILLED transition. This closes the seller-first
         // sequence that could ship goods with no payment and leave the
         // order terminal when the payment later failed.
-        if (!paymentIntentLookupPort.isOrderPaymentCaptured(order.getId())) {
+        //
+        // F-001 follow-up (CodeRabbit full review, Major): the captured
+        // read rides the intent row's PESSIMISTIC_WRITE lock — a
+        // concurrent RMA refund's intent UPDATE serializes against this
+        // check on the same row, so the refunded-mid-fulfillment race
+        // cannot ship goods on returned money (the plain read could sail
+        // past a refund committing between the check and the save; the
+        // lock holds until THIS transaction commits, so the refund either
+        // landed first — and this read answers the refunded truth — or
+        // waits and lands on the FULFILLED order, the legitimate
+        // fulfill-then-RMA flow).
+        if (!paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(order.getId())) {
             throw new ConflictException("Order " + orderId
                     + " cannot be fulfilled before its payment is captured");
         }
