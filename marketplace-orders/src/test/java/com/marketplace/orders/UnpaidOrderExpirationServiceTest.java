@@ -2,10 +2,10 @@ package com.marketplace.orders;
 
 import com.marketplace.shared.api.ConflictException;
 import com.marketplace.shared.api.PaymentIntentLookupPort;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -42,8 +42,17 @@ class UnpaidOrderExpirationServiceTest {
     @Mock
     private PaymentIntentLookupPort paymentIntentLookupPort;
 
-    @InjectMocks
     private UnpaidOrderExpirationService service;
+
+    @BeforeEach
+    void setUp() {
+        // Manual construction — the house pattern (OrdersServiceTest): the TTL is a
+        // primitive constructor argument that @InjectMocks cannot resolve (it
+        // passes null for an unmatched parameter, and unboxing null into a long
+        // fails inside the constructor). The collaborators are the three mocks.
+        service = new UnpaidOrderExpirationService(
+                orderRepository, ordersService, paymentIntentLookupPort, 60);
+    }
 
     @Test
     void cancelsOnlyTheUnpaidCandidatesThroughTheMachineEdge() {
