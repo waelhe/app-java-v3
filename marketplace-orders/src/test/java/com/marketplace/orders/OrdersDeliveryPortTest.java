@@ -201,6 +201,53 @@ class OrdersDeliveryPortTest {
     }
 
     @Test
+    void deliveryCompletionHoldsTheOrderWhenThePaymentIsNotCaptured() {
+        // F-001 (this review's second Major): the delivery-completion lever is
+        // the SAME completion edge — terminal FULFILLED plus the stock commit —
+        // so an uncaptured (or refunded-mid-flight) payment holds the order:
+        // the logged no-op follows the event contract (an exception would only
+        // loop the Modulith resubmission against a money fact no retry
+        // changes), the order stays CONFIRMED, the reservation stays held, and
+        // the seller's direct edge (supported for delivered aggregates)
+        // completes it when the capture lands.
+        Order order = confirmedOrder();
+        order.attachDeliveryRequest(deliveryRequestId);
+        order.markStockReserved();
+        when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
+        // The service() helper's lenient default answers captured=true — this
+        // leg's money never landed, so the edge holds.
+        when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(order.getId()))
+                .thenReturn(false);
+
+        service().fulfillFromDelivery(order.getId(), deliveryRequestId);
+
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.CONFIRMED);
+        assertThat(order.isStockReserved()).as("the reservation stays held — no free commit").isTrue();
+        verify(orderRepository, never()).save(any(Order.class));
+        verifyNoInteractions(productStockPort, eventPublisher);
+    }
+
+    @Test
+    void deliveryCompletionLetsAZeroTotalOrderThroughWithoutACapture() {
+        // The zero-total exemption's delivery twin: a fully discounted basket
+        // (or an exchange replacement) selects a delivery and owes no money —
+        // no capture can ever exist for it (the payments module rejects a
+        // zero-amount intent), so the delivery's own DELIVERED proof is the
+        // whole truth and the completion is unconditional.
+        Order order = Order.placedWithBreakdown(buyerId, "SAR", sellerId, 0, 0, 0, true);
+        order.confirm(Instant.now());
+        order.attachDeliveryRequest(deliveryRequestId);
+        order.markStockReserved();
+        when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
+
+        service().fulfillFromDelivery(order.getId(), deliveryRequestId);
+
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.FULFILLED);
+        assertThat(order.isStockReserved()).isFalse();
+        verify(paymentIntentLookupPort, never()).isOrderPaymentCapturedForUpdate(any(UUID.class));
+    }
+
+    @Test
     void completionRejectsAnUnlinkedOrNonConfirmedOrder() {
         Order order = confirmedOrder();
         order.attachDeliveryRequest(UUID.randomUUID());
