@@ -210,16 +210,25 @@ class OrdersDeliveryPortTest {
         // changes), the order stays CONFIRMED, the reservation stays held, and
         // the seller's direct edge (supported for delivered aggregates)
         // completes it when the capture lands.
+        // Construct the service FIRST (the codeRabbit review's Major): the
+        // helper registers its lenient captured=true default INSIDE the
+        // construction call, and Mockito answers a matching invocation with
+        // the LATEST registered stub — a specific not-captured stub
+        // registered before the construction would be shadowed by the
+        // helper's broader default, and the test would assert its own hold
+        // against a captured=true answer.
+        OrdersService held = service();
         Order order = confirmedOrder();
         order.attachDeliveryRequest(deliveryRequestId);
         order.markStockReserved();
         when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
-        // The service() helper's lenient default answers captured=true — this
-        // leg's money never landed, so the edge holds.
+        // The specific answer registers AFTER the helper's lenient default,
+        // so the not-captured truth wins the matching invocation — this
+        // leg's money never landed, and the edge holds.
         when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(order.getId()))
                 .thenReturn(false);
 
-        service().fulfillFromDelivery(order.getId(), deliveryRequestId);
+        held.fulfillFromDelivery(order.getId(), deliveryRequestId);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.CONFIRMED);
         assertThat(order.isStockReserved()).as("the reservation stays held — no free commit").isTrue();
