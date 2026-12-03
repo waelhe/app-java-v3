@@ -58,6 +58,33 @@ public class PaymentIntentLookupAdapter implements PaymentIntentLookupPort {
                 .orElse(false);
     }
 
+    @Override
+    public boolean isOrderPaymentCaptured(UUID orderId) {
+        // F-001: the merchant fulfillment edge accepts only the CURRENT
+        // SUCCEEDED state — a refunded payment proves money landed once,
+        // not that the buyer's money is captured now.
+        return paymentIntentRepository.findByOrderId(orderId)
+                .map(intent -> intent.getStatus() == com.marketplace.payments.PaymentIntentStatus.SUCCEEDED)
+                .orElse(false);
+    }
+
+    /**
+     * F-001 follow-up (CodeRabbit full review, Major): the serialized
+     * captured-read — the same SUCCEEDED-only truth as
+     * {@link #isOrderPaymentCaptured}, read under the intent row's
+     * PESSIMISTIC_WRITE lock, so a concurrent refund's intent UPDATE
+     * serializes against the fulfillment edge's money check (the lock
+     * lives until the surrounding fulfillment transaction commits: an
+     * in-flight refund either committed first — and this read answers
+     * the refunded truth — or waits and lands on the FULFILLED order).
+     */
+    @Override
+    public boolean isOrderPaymentCapturedForUpdate(UUID orderId) {
+        return paymentIntentRepository.findByOrderIdForUpdate(orderId)
+                .map(intent -> intent.getStatus() == com.marketplace.payments.PaymentIntentStatus.SUCCEEDED)
+                .orElse(false);
+    }
+
     private static PaymentIntentDetails toDetails(PaymentIntent i) {
         return new PaymentIntentDetails(i.getId(), i.getBookingId(), i.getConsumerId(), i.getAdCampaignId(),
                 i.getStatus().name(), i.getOrigin(), i.getAmountCents(), i.getCurrency(), i.getOrderId(),
