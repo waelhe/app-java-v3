@@ -1,5 +1,6 @@
 package com.marketplace.catalog;
 
+import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
@@ -79,7 +80,16 @@ public class AdClickCounter {
      *
      * @return the campaign the click was attributed to — empty when the
      *         listing has no live campaign (the controller's honest 404)
+     *
+     * <p><b>F-006 (the CodeRabbit review's per-key isolation Major): the
+     * GLOBAL aggregate tier.</b> The per-(source, listing) budget lives
+     * at the HTTP edge ({@code adclickpersource} on the controller);
+     * this aggregate backstop ({@code adclick}, 60/min per instance)
+     * bounds a DISTRIBUTED (multi-source, multi-listing) burst before it
+     * reaches the campaign lookup, the Redis dedup, and the advertiser
+     * budget write. Fail-fast 429 RL-001, never queueing.</p>
      */
+    @RateLimiter(name = "adclick")
     public Optional<UUID> recordClick(UUID listingId, String clientIp) {
         Optional<AdCampaign> campaign =
                 campaignRepository.findFirstByListingIdAndStatusOrderByIdAsc(listingId, AdCampaignStatus.ACTIVE);
