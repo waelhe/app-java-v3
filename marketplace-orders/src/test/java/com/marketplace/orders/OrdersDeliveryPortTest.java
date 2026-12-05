@@ -201,15 +201,19 @@ class OrdersDeliveryPortTest {
     }
 
     @Test
-    void deliveryCompletionHoldsTheOrderWhenThePaymentIsNotCaptured() {
-        // F-001 (this review's second Major): the delivery-completion lever is
-        // the SAME completion edge — terminal FULFILLED plus the stock commit —
-        // so an uncaptured (or refunded-mid-flight) payment holds the order:
-        // the logged no-op follows the event contract (an exception would only
-        // loop the Modulith resubmission against a money fact no retry
-        // changes), the order stays CONFIRMED, the reservation stays held, and
-        // the seller's direct edge (supported for delivered aggregates)
-        // completes it when the capture lands.
+    void deliveryCompletionRefusesTheUncapturedOrderAndTheRetryCompletesItWhenTheCaptureLands() {
+        // F-001 (this review's second Major + its follow-up): the
+        // delivery-completion lever is the SAME completion edge — terminal
+        // FULFILLED plus the stock commit — so an uncaptured (or
+        // refunded-mid-flight) payment refuses it with the honest 409, exactly
+        // like the direct edge. THE COMPLETION PATH IS THE RETRIED EVENT
+        // ITSELF (the Modulith at-least-once contract): the refusal keeps the
+        // DeliveryCompletedEvent publication incomplete, the registry's
+        // resubmission retries this edge, and once the capture lands the
+        // retry's locked read answers captured and the order completes through
+        // THIS delivery-lifecycle edge — the ownership the link's constraint
+        // demands. The never-resolving case surfaces as the stale incomplete
+        // publication the observability layer (#841) monitors.
         // Construct the service FIRST (the codeRabbit review's Major): the
         // helper registers its lenient captured=true default INSIDE the
         // construction call, and Mockito answers a matching invocation with
@@ -224,16 +228,34 @@ class OrdersDeliveryPortTest {
         when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
         // The specific answer registers AFTER the helper's lenient default,
         // so the not-captured truth wins the matching invocation — this
-        // leg's money never landed, and the edge holds.
+        // leg's money never landed yet.
         when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(order.getId()))
                 .thenReturn(false);
 
-        held.fulfillFromDelivery(order.getId(), deliveryRequestId);
-
+        // (1) The uncaptured refusal: the honest 409 BEFORE any write — the
+        // order stays CONFIRMED, the reservation stays held, no commit, no
+        // event. The listener's failure is the DESIGN: it keeps the event
+        // publication pending for the retry below.
+        assertThatThrownBy(() -> held.fulfillFromDelivery(order.getId(), deliveryRequestId))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("before its payment is captured");
         assertThat(order.getStatus()).isEqualTo(OrderStatus.CONFIRMED);
         assertThat(order.isStockReserved()).as("the reservation stays held — no free commit").isTrue();
         verify(orderRepository, never()).save(any(Order.class));
         verifyNoInteractions(productStockPort, eventPublisher);
+
+        // (2) The completion path — the retried event itself: the capture
+        // lands (the intent door stayed open for the seller-confirmed unpaid
+        // order), the retry re-invokes THIS edge, the locked read now answers
+        // captured, and the order completes through the delivery lifecycle's
+        // own edge — the link's ownership respected end to end.
+        when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(order.getId()))
+                .thenReturn(true);
+        held.fulfillFromDelivery(order.getId(), deliveryRequestId);
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.FULFILLED);
+        assertThat(order.isStockReserved()).as("the reservation commits exactly once").isFalse();
+        verify(productStockPort).commit(any());
+        verify(eventPublisher).publishEvent(new OrderFulfilledEvent(order.getId(), buyerId));
     }
 
     @Test

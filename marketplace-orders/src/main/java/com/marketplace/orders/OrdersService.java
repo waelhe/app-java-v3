@@ -506,27 +506,34 @@ public class OrdersService implements OrderDeliveryPort {
         } else if (!deliveryRequestId.equals(order.getDeliveryRequestId())) {
             throw new ConflictException("Delivery completion does not match the confirmed linked order");
         }
-        // F-001 (this review's second Major): the delivery-completion lever is
-        // the SAME completion edge as the seller's direct one — it writes the
-        // terminal FULFILLED and commits the reserved stock — so the capture
-        // gate applies here too: the same locked read (the intent row's
-        // PESSIMISTIC_WRITE, serialized against a concurrent refund's intent
-        // UPDATE) and the same zero-total exemption. The failure behavior
-        // follows the event contract (the sibling no-op pattern — "a completing
-        // non-final leg is a logged no-op"): the leg already reached DELIVERED,
-        // so an exception would only loop the Modulith resubmission against a
-        // money fact that no retry changes. The honest answer is the logged
-        // hold: the order stays CONFIRMED and the reservation stays held, the
-        // money flows own the order, and the seller's direct fulfill edge —
-        // SUPPORTED for a delivered aggregate by the aggregate gate — completes
-        // it when the capture lands.
+        // F-001 (this review's second Major + its follow-up): the
+        // delivery-completion lever is the SAME completion edge as the seller's
+        // direct one — it writes the terminal FULFILLED and commits the
+        // reserved stock — so the capture gate applies here too: the same
+        // locked read (the intent row's PESSIMISTIC_WRITE, serialized against
+        // a concurrent refund's intent UPDATE) and the same zero-total
+        // exemption.
+        //
+        // The failure behavior rides the Modulith at-least-once contract —
+        // THE COMPLETION PATH IS THE RETRIED EVENT ITSELF: the refusal throws
+        // (the honest 409, exactly like the direct edge's), the
+        // DeliveryCompletedEvent publication stays incomplete, and the
+        // event-publication registry's resubmission (on restart / the
+        // republish) retries this edge — when the capture lands (the intent
+        // door stays open for a seller-confirmed unpaid order), the next
+        // retry's locked read answers captured and the order completes
+        // through THIS delivery-lifecycle edge, respecting the link's
+        // ownership. The never-resolving cases (an abandoned unpaid order, a
+        // refunded-mid-flight payment) surface as the stale incomplete
+        // publication the observability layer (#841) already monitors — the
+        // honest operator signal — instead of the silent no-op that leaked
+        // the reserved stock invisibly with no completion path at all.
         Long totalMinor = order.getTotalAmountMinor();
         boolean moneyToCapture = totalMinor != null && totalMinor > 0;
         if (moneyToCapture && !paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(orderId)) {
-            log.info("Delivery completion holds order {} — its payment is not captured: "
-                            + "the order stays CONFIRMED, the reservation stays held (leg {})",
-                    orderId, deliveryRequestId);
-            return;
+            throw new ConflictException("Order " + orderId
+                    + " is not fulfilled from its delivery before its payment is captured"
+                    + " — the completion event stays pending and retries when the capture lands");
         }
         Instant at = Instant.now();
         order.fulfill(at);
