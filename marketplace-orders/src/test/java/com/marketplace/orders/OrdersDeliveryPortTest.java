@@ -264,17 +264,40 @@ class OrdersDeliveryPortTest {
         // (or an exchange replacement) selects a delivery and owes no money —
         // no capture can ever exist for it (the payments module rejects a
         // zero-amount intent), so the delivery's own DELIVERED proof is the
-        // whole truth and the completion is unconditional.
+        // whole truth and the completion is unconditional. The settlement is
+        // the full one (the review's Minor): the reservation SETTLES — the
+        // product and variant commits with their exact quantities — and the
+        // OrderFulfilledEvent publishes exactly once, so the exemption can
+        // never degrade into a flag-only release that leaks the reservation.
         Order order = Order.placedWithBreakdown(buyerId, "SAR", sellerId, 0, 0, 0, true);
         order.confirm(Instant.now());
         order.attachDeliveryRequest(deliveryRequestId);
         order.markStockReserved();
+        UUID productId = UUID.randomUUID();
+        UUID variantId = UUID.randomUUID();
+        UUID cartId = UUID.randomUUID();
+        // The frozen line pair the reservation settled: a product line and a
+        // variant line, each with its own quantity — the same shapes the
+        // placement freezes (the product map and the variant map consume
+        // exactly these).
+        OrderItem productLine = OrderItem.snapshotOf(order.getId(),
+                CartItem.of(cartId, productId, null, 2, 0L, "SAR"));
+        OrderItem variantLine = OrderItem.snapshotOf(order.getId(),
+                CartItem.of(cartId, productId, variantId, 3, 0L, "SAR"));
         when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
+        when(orderItemRepository.findByOrderId(order.getId()))
+                .thenReturn(List.of(productLine, variantLine));
 
         service().fulfillFromDelivery(order.getId(), deliveryRequestId);
 
         assertThat(order.getStatus()).isEqualTo(OrderStatus.FULFILLED);
         assertThat(order.isStockReserved()).isFalse();
+        // The settlement carries the frozen quantities — the product shelf and
+        // the variant shelf each commit exactly what was reserved, and the
+        // completion publishes its event exactly once.
+        verify(productStockPort).commit(java.util.Map.of(productId, 2));
+        verify(productStockPort).commitVariants(java.util.Map.of(variantId, 3));
+        verify(eventPublisher).publishEvent(new OrderFulfilledEvent(order.getId(), buyerId));
         verify(paymentIntentLookupPort, never()).isOrderPaymentCapturedForUpdate(any(UUID.class));
     }
 
