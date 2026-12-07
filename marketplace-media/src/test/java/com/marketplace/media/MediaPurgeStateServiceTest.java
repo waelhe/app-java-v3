@@ -162,8 +162,15 @@ class MediaPurgeStateServiceTest {
                 .mapToObj(ignored -> UUID.randomUUID()).toList();
         var batch = new MediaPurgeStateService.PurgeBatch(List.of(), assetIds, List.of());
         when(jdbcTemplate.update(anyString(), any(Object[].class))).thenAnswer(invocation -> {
-            Object[] args = invocation.getArgument(1);
-            return args.length - 1;
+            // Mockito delivers a varargs invocation EXPANDED —
+            // getArguments() = [sql, owner, id...] — so getArgument(1) is the
+            // OWNER UUID, not the varargs array (the measured ClassCast on CI:
+            // "UUID cannot be cast to [Ljava.lang.Object;"). The bound-id
+            // count — the stubbed UPDATE/DELETE row count — is the tail past
+            // the sql + owner parameters: [owner, ids...] is exactly the
+            // shape the aryEq verifications below pin.
+            Object[] raw = invocation.getArguments();
+            return raw.length - 2;
         });
 
         int result = new MediaPurgeStateService(jdbcTemplate).markPurged(userId, batch);

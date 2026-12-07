@@ -524,7 +524,11 @@ class MediaUploadFlowIntegrationTest {
                 // finalization; a successful deletion is the only path to PURGED.
                 mediaService.destroyObjectsForErasure(batch.objectKeys());
                 org.mockito.Mockito.verify(storage).deleteObjects(batch.objectKeys());
-                assertThat(mediaPurgeStateService.markPurged(userId, batch)).isEqualTo(1);
+                // The FAMILY contract: base rows AND their Envers mirror rows.
+                // This asset carries three revisions — the upload INSERT, the
+                // confirmUpload UPDATE, and the thumbnail worker's committed
+                // pointer save — so the finalize reports base 1 + mirrors 3 = 4.
+                assertThat(mediaPurgeStateService.markPurged(userId, batch)).isEqualTo(4);
                 assertThat(mediaAssetRepository.findById(upload.mediaId()).orElseThrow().getStatus())
                         .isEqualTo(MediaAssetStatus.PURGED);
             } finally {
@@ -588,7 +592,12 @@ class MediaUploadFlowIntegrationTest {
         assertThat(batch.objectKeys()).contains(originalKey, thumbnailKey, stagingKey);
         mediaService.destroyObjectsForErasure(batch.objectKeys());
         org.mockito.Mockito.verify(storage).deleteObjects(batch.objectKeys());
-        assertThat(mediaPurgeStateService.markPurged(userId, batch)).isEqualTo(1);
+        // The FAMILY contract: base rows AND their Envers mirror rows. This
+        // asset carries two committed revisions — the upload INSERT and the
+        // confirmUpload UPDATE — the pointer save's revision is GONE with
+        // the injected rollback (the test's own premise), so the finalize
+        // reports base 1 + mirrors 2 = 3.
+        assertThat(mediaPurgeStateService.markPurged(userId, batch)).isEqualTo(3);
         assertThat(mediaAssetRepository.findById(upload.mediaId()).orElseThrow().getStatus())
                 .isEqualTo(MediaAssetStatus.PURGED);
     }
@@ -618,8 +627,10 @@ class MediaUploadFlowIntegrationTest {
         assertThat(secondBatch.mediaAssetIds()).containsExactlyInAnyOrder(first.getId(), second.getId());
 
         // A's successful deletion may finalize only A's captured row. B remains
-        // PURGE_PENDING until B's own storage deletion is confirmed.
-        assertThat(mediaPurgeStateService.markPurged(ownerId, firstBatch)).isEqualTo(1);
+        // PURGE_PENDING until B's own storage deletion is confirmed. The FAMILY
+        // contract counts the base row plus its single Envers revision (the
+        // seeding save), so A's finalize reports base 1 + mirror 1 = 2.
+        assertThat(mediaPurgeStateService.markPurged(ownerId, firstBatch)).isEqualTo(2);
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT status FROM media_assets WHERE id = ?", String.class, first.getId()))
                 .isEqualTo("PURGED");
@@ -627,7 +638,11 @@ class MediaUploadFlowIntegrationTest {
                 "SELECT status FROM media_assets WHERE id = ?", String.class, second.getId()))
                 .isEqualTo("PURGE_PENDING");
 
-        assertThat(mediaPurgeStateService.markPurged(ownerId, secondBatch)).isEqualTo(1);
+        // B's own finalize: the first row is already terminal PURGED (the base
+        // UPDATE's status = 'PURGE_PENDING' predicate skips it) and its audit
+        // row already left with A's finalize, so B reports the second row's
+        // base 1 + its single remaining revision 1 = 2.
+        assertThat(mediaPurgeStateService.markPurged(ownerId, secondBatch)).isEqualTo(2);
     }
 
 }

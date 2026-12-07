@@ -169,10 +169,15 @@ class MediaPurgeEnversMirrorsIntegrationTest {
 
         int purgedRows = mediaPurgeAdapter.purgeAuthoredTexts(ownerId);
 
-        // The terminal state + the purge count.
+        // The terminal state + the purge count — the FAMILY contract
+        // (CommunityContentPurgeAdapter's own law): the adapter reports the
+        // affected base rows AND their Envers mirror rows. Both seeded rows
+        // carry exactly one revision each (the seeding save — the pre-purge
+        // witnesses above assert one mirror row per row), so the combined
+        // total is base 2 + mirrors 2 = 4.
         assertThat(purgedRows)
-                .as("the purge reports both captured rows")
-                .isEqualTo(2);
+                .as("the purge reports both captured rows plus their Envers mirrors")
+                .isEqualTo(4);
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT status FROM media_assets WHERE id = ?", String.class, asset.getId()))
                 .as("the asset reached the terminal PURGED state")
