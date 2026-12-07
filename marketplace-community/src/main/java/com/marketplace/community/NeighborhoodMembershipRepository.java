@@ -27,6 +27,25 @@ public interface NeighborhoodMembershipRepository
     Optional<NeighborhoodMembership> findByUserId(UUID userId);
 
     /**
+     * Round 9 (2026-12-01, the media post-fence re-read): the author's
+     * CURRENT verification state in one neighborhood as a SCALAR
+     * projection — JPQL selects never return the managed entity, so the
+     * result is computed from the database at call time and cannot be
+     * served from the first-level cache of a transaction that loaded the
+     * entity earlier (the exact staleness the media fence's re-read
+     * closes: a membership rejected while a request waited on the
+     * account-media fence must answer REJECTED on the re-read). Hibernate's
+     * {@code @SoftDelete} filter applies to JPQL exactly as it does to
+     * derived queries — only the ACTIVE row is visible.
+     */
+    @org.springframework.data.jpa.repository.Query("""
+            select m.verificationState from NeighborhoodMembership m
+             where m.userId = :userId and m.locationId = :locationId
+            """)
+    Optional<MembershipVerificationState> findVerificationStateByUserIdAndLocationId(
+            UUID userId, UUID locationId);
+
+    /**
      * The ACTIVE memberships of a set of users (L50 — the market
      * board's grouped seller-badge read). Hibernate's
      * {@code @SoftDelete} filter hides left memberships from this

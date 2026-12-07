@@ -27,6 +27,8 @@
         <dependency><groupId>com.marketplace</groupId><artifactId>marketplace-platform-infra</artifactId></dependency>
         <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-webmvc</artifactId></dependency>
         <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-validation</artifactId></dependency>
+        <!-- The versioned-media erasure lock uses JdbcTemplate for PostgreSQL session advisory locks. -->
+        <dependency><groupId>org.springframework</groupId><artifactId>spring-jdbc</artifactId></dependency>
         <dependency><groupId>org.springframework.modulith</groupId><artifactId>spring-modulith-api</artifactId></dependency>
         <dependency><groupId>org.springframework.data</groupId><artifactId>spring-data-envers</artifactId></dependency>
         <!-- S3-compatible object storage channel (G-PROD-1, roadmap B1). The AWS SDK v2

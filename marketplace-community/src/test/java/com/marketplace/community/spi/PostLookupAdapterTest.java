@@ -1,7 +1,6 @@
 package com.marketplace.community.spi;
 
 import com.marketplace.community.MembershipVerificationState;
-import com.marketplace.community.NeighborhoodMembership;
 import com.marketplace.community.NeighborhoodMembershipRepository;
 import com.marketplace.community.NeighborhoodPost;
 import com.marketplace.community.NeighborhoodPostRepository;
@@ -65,43 +64,32 @@ class PostLookupAdapterTest {
                 Clock.fixed(FIXED, ZoneOffset.UTC));
     }
 
-    private NeighborhoodMembership membershipInState(MembershipVerificationState state) {
-        // state is produced through the entity's own lifecycle below — the
-        // factory + transitions are the ONLY honest paths to each state.
-        NeighborhoodMembership membership =
-                NeighborhoodMembership.join(authorId, locationId, Clock.fixed(FIXED, ZoneOffset.UTC));
-        if (state != MembershipVerificationState.UNVERIFIED) {
-            membership.requestVerification();
-        }
-        if (state == MembershipVerificationState.REJECTED) {
-            membership.rejectVerification();
-        }
-        if (state == MembershipVerificationState.VERIFIED) {
-            membership.approveVerification();
-        }
-        return membership;
-    }
-
     @Test
     void visiblePost_resolvesIdAuthorAndTheWriteRight() {
         NeighborhoodPost post = post();
         when(postRepository.findById(post.getId())).thenReturn(Optional.of(post));
-        when(membershipRepository.findByUserId(authorId))
-                .thenReturn(Optional.of(membershipInState(MembershipVerificationState.UNVERIFIED)));
+        // Round 9 (2026-12-01): the seam consults the SCALAR projection
+        // (author + the POST'S OWN location) — never the managed entity.
+        when(membershipRepository.findVerificationStateByUserIdAndLocationId(
+                authorId, post.getLocationId()))
+                .thenReturn(Optional.of(MembershipVerificationState.UNVERIFIED));
 
         PostLookupPort.PostInfo info = adapter.getPostInfo(post.getId());
 
         assertThat(info.postId()).isEqualTo(post.getId());
         assertThat(info.authorId()).isEqualTo(authorId);
         assertThat(info.authorMayWriteCommunity()).isTrue();
+        org.mockito.Mockito.verify(membershipRepository)
+                .findVerificationStateByUserIdAndLocationId(authorId, post.getLocationId());
     }
 
     @Test
     void visiblePost_byRejectedAuthor_carriesTheRefusedWriteRight() {
         NeighborhoodPost post = post();
         when(postRepository.findById(post.getId())).thenReturn(Optional.of(post));
-        when(membershipRepository.findByUserId(authorId))
-                .thenReturn(Optional.of(membershipInState(MembershipVerificationState.REJECTED)));
+        when(membershipRepository.findVerificationStateByUserIdAndLocationId(
+                authorId, post.getLocationId()))
+                .thenReturn(Optional.of(MembershipVerificationState.REJECTED));
 
         PostLookupPort.PostInfo info = adapter.getPostInfo(post.getId());
 
@@ -113,10 +101,13 @@ class PostLookupAdapterTest {
         // The author left (or the row never existed) — there is no
         // community-write right to attach photos with; the media line's
         // gate sees the same refusal the post service's own
-        // requireWritableMembership would answer.
+        // requireWritableMembership would answer. The projection answers
+        // empty for (author, THIS post's neighborhood).
         NeighborhoodPost post = post();
         when(postRepository.findById(post.getId())).thenReturn(Optional.of(post));
-        when(membershipRepository.findByUserId(authorId)).thenReturn(Optional.empty());
+        when(membershipRepository.findVerificationStateByUserIdAndLocationId(
+                authorId, post.getLocationId()))
+                .thenReturn(Optional.empty());
 
         PostLookupPort.PostInfo info = adapter.getPostInfo(post.getId());
 
@@ -127,25 +118,18 @@ class PostLookupAdapterTest {
     void visiblePost_byAuthorWhoSwitchedNeighborhoods_carriesTheRefusedWriteRight() {
         // Row 43 (agent findings 2026-10-26): the finding's own scenario —
         // the author's CURRENT membership lives in ANOTHER neighborhood,
-        // so there is no community-write right in the POST's own
-        // neighborhood. The pre-fix computation consulted the membership
-        // wherever it lived and kept the old hood's posts attachable; the
-        // location equality is the fix (an APPROVED membership elsewhere
-        // is the strongest case: the right exists, just not HERE).
+        // so there is no community-write right in the POST'S OWN
+        // neighborhood. The location equality now lives IN THE PROJECTION
+        // QUERY itself (where m.userId = :author and m.locationId = :post's),
+        // so a membership that lives elsewhere answers empty HERE — the
+        // pre-fix computation consulted the membership wherever it lived
+        // and kept the old hood's posts attachable (an APPROVED membership
+        // elsewhere is the strongest case: the right exists, just not HERE).
         NeighborhoodPost post = post();
         when(postRepository.findById(post.getId())).thenReturn(Optional.of(post));
-        NeighborhoodMembership elsewhere =
-                NeighborhoodMembership.join(authorId, UUID.randomUUID(),
-                        Clock.fixed(FIXED, ZoneOffset.UTC));
-        // Review round 1 (part 3): the membership state machine is
-        // UNVERIFIED -> (member-controlled) PENDING -> (admin) VERIFIED —
-        // approveVerification() rejects the freshly-joined UNVERIFIED row
-        // with IllegalStateException, so the re-application step must run
-        // first (the same sequence the primary fixture and the
-        // membershipInState helper walk).
-        elsewhere.requestVerification();
-        elsewhere.approveVerification();
-        when(membershipRepository.findByUserId(authorId)).thenReturn(Optional.of(elsewhere));
+        when(membershipRepository.findVerificationStateByUserIdAndLocationId(
+                authorId, post.getLocationId()))
+                .thenReturn(Optional.empty());
 
         PostLookupPort.PostInfo info = adapter.getPostInfo(post.getId());
 

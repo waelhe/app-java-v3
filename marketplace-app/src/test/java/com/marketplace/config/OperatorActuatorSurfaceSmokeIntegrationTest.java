@@ -1,7 +1,9 @@
 package com.marketplace.config;
 
+import com.marketplace.media.ObjectPurgeLock;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.boot.actuate.audit.AuditEvent;
 import org.springframework.boot.actuate.audit.AuditEventRepository;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -16,8 +18,16 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import test.config.IntegrationContainers;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
@@ -84,6 +94,88 @@ class OperatorActuatorSurfaceSmokeIntegrationTest {
 
     @Autowired
     private AuditEventRepository auditEventRepository;
+
+    @Autowired
+    private ObjectPurgeLock mediaObjectPurgeLock;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @Test
+    void mediaObjectPurgeLocksSerializeTheSameKeyAcrossDatabaseSessions() throws Exception {
+        String objectKey = "integration-test/" + UUID.randomUUID() + ".jpg";
+        CountDownLatch firstHasLock = new CountDownLatch(1);
+        CountDownLatch secondStarted = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch secondHasLock = new CountDownLatch(1);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        try {
+            Future<?> first = executor.submit(() -> mediaObjectPurgeLock.withLocks(
+                    "test-media-bucket", List.of(objectKey), () -> {
+                        firstHasLock.countDown();
+                        try {
+                            if (!releaseFirst.await(10, TimeUnit.SECONDS)) {
+                                throw new AssertionError("Timed out waiting to release the first media purge lock");
+                            }
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError("Interrupted while holding the first media purge lock", interrupted);
+                        }
+                    }));
+
+            assertThat(firstHasLock.await(5, TimeUnit.SECONDS))
+                    .as("first PostgreSQL session acquired the advisory lock")
+                    .isTrue();
+
+            Future<?> second = executor.submit(() -> {
+                secondStarted.countDown();
+                mediaObjectPurgeLock.withLocks(
+                        "test-media-bucket", List.of(objectKey), secondHasLock::countDown);
+            });
+
+            assertThat(secondStarted.await(5, TimeUnit.SECONDS))
+                    .as("second worker started before checking lock contention")
+                    .isTrue();
+
+            String lockId = "marketplace-media-object:test-media-bucket:" + objectKey;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            boolean databaseObservedAdvisoryWait = false;
+            while (System.nanoTime() < deadline && !databaseObservedAdvisoryWait) {
+                Integer waitingLocks = jdbcTemplate.queryForObject("""
+                        SELECT COUNT(*)
+                        FROM pg_locks
+                        WHERE locktype = 'advisory'
+                          AND NOT granted
+                          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                          AND classid::bigint = ((hashtextextended(?, 0) >> 32) & 4294967295)
+                          AND objid::bigint = (hashtextextended(?, 0) & 4294967295)
+                          AND objsubid = 1
+                        """, Integer.class, lockId, lockId);
+                databaseObservedAdvisoryWait = waitingLocks != null && waitingLocks > 0;
+                if (!databaseObservedAdvisoryWait) {
+                    Thread.sleep(25);
+                }
+            }
+            assertThat(databaseObservedAdvisoryWait)
+                    .as("PostgreSQL pg_locks reports the second session waiting on this exact advisory key")
+                    .isTrue();
+            assertThat(secondHasLock.getCount())
+                    .as("second purge has not entered while the first holds the database session lock")
+                    .isEqualTo(1);
+
+            releaseFirst.countDown();
+
+            assertThat(secondHasLock.await(5, TimeUnit.SECONDS))
+                    .as("second database session enters after the first releases its advisory lock")
+                    .isTrue();
+            first.get(5, TimeUnit.SECONDS);
+            second.get(5, TimeUnit.SECONDS);
+        } finally {
+            releaseFirst.countDown();
+            executor.shutdownNow();
+        }
+    }
 
     /** The operator's own token — the ADMIN authority the /actuator/** rule requires. */
     private static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors
