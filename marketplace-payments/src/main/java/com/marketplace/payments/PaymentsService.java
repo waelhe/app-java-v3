@@ -853,7 +853,24 @@ public class PaymentsService implements PaymentsSpi {
                                          StableRefundScope idempotencyScope) {
         Payment payment = paymentRepository.findById(paymentId)
                 .orElseThrow(() -> new ResourceNotFoundException("Payment not found: " + paymentId));
-        PaymentIntent intent = paymentIntentRepository.findById(payment.getPaymentIntentId())
+        // F-001 follow-up (CodeRabbit full review on de08808, Minor): the
+        // refund's own serialization half. The intent loads under the row's
+        // PESSIMISTIC_WRITE BEFORE the provider call, and this transaction
+        // holds the lock through the remote refund and the local books
+        // write — the pre-fix window (provider already returned the money,
+        // local row still SUCCEEDED) let the fulfillment gate's locked read
+        // pass on stale capture truth and fulfill a refunded order. With
+        // both halves under one lock: the refund commits first -> the
+        // gate's read answers the refunded truth and fulfillment refuses;
+        // the gate commits first -> the refund lands on the FULFILLED
+        // order, the legitimate fulfill-then-refund order (the money WAS
+        // captured at fulfillment time). Every synchronous refund edge
+        // (the admin path, the V230 return, the dispute) funnels through
+        // this method, so one locked load serializes them all; the
+        // auto-refund listeners (order/booking/loan/delivery cancellation)
+        // only ever refund intents whose order the state machine already
+        // made unfulfillable, so their plain loads stay correct.
+        PaymentIntent intent = paymentIntentRepository.findByIdForUpdate(payment.getPaymentIntentId())
                 .orElseThrow(() -> new ResourceNotFoundException("Payment intent not found: " + payment.getPaymentIntentId()));
 
         // Review round 1 (the payments trio): a dispute-scoped refund rides

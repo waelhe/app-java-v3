@@ -76,6 +76,26 @@ public interface PaymentIntentRepository extends JpaRepository<PaymentIntent, UU
     Optional<PaymentIntent> findByOrderIdForUpdate(@Param("orderId") UUID orderId);
 
     /**
+     * F-001 follow-up (CodeRabbit full review on the refund leg, Minor):
+     * the intent row by primary key under the SAME PESSIMISTIC_WRITE lock
+     * the fulfillment gate rides — the refund path's own serialization
+     * half. {@code PaymentsService.refundPayment} loads the intent here,
+     * BEFORE the provider call, and the surrounding transaction holds the
+     * row lock through the remote refund and the local books write: the
+     * provider-call window (remote money already returned, local row still
+     * SUCCEEDED) is exactly where the pre-fix plain read let the
+     * fulfillment gate's locked read pass on stale capture truth and ship
+     * goods on refunded money. With both halves under one lock, either the
+     * refund commits first and the gate answers the refunded truth, or the
+     * gate commits first and the refund lands on the FULFILLED order (the
+     * legitimate fulfill-then-refund order — the money was captured at
+     * fulfillment time).
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select i from PaymentIntent i where i.id = :id")
+    Optional<PaymentIntent> findByIdForUpdate(@Param("id") UUID id);
+
+    /**
      * Stage 8 (ADR-0004): the loan's intent — the V200
      * {@code payment_intents_loan_id_unique} constraint guarantees at most
      * one row per loan (the {@code findByOrderId} twin verbatim).

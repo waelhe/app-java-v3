@@ -102,7 +102,7 @@ class PaymentsServiceDisputeRefundJournalTest {
             payment.markPartiallyRefunded(refundedSoFar);
             intent.markPartiallyRefunded(refundedSoFar);
         }
-        when(intentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
         return payment;

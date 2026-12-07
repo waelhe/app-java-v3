@@ -346,7 +346,7 @@ class PaymentsServicePspTest {
         intent.assignPspIntentId("pi_remote_r1");
         Payment payment = Payment.create(intent.getId(), 5000L);
         payment.markCompleted("ch_r1");
-        when(intentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
         when(pspChannel.createRemoteRefund(eq("pi_remote_r1"), eq(400L),
@@ -359,6 +359,44 @@ class PaymentsServicePspTest {
         assertEquals(PaymentStatus.PARTIALLY_REFUNDED, result.getStatus());
         assertEquals(400L, result.getRefundedAmountCents());
         assertEquals(Long.valueOf(400L), intent.getRefundedAmountCents());
+    }
+
+    /**
+     * F-001 follow-up (CodeRabbit full review on de08808, Minor — the
+     * provider-call window): the refund takes the intent row's
+     * PESSIMISTIC_WRITE BEFORE the remote call, and the surrounding
+     * transaction holds it through the local books write — the locked
+     * load is the serialization half that closes the window where the
+     * remote money already returned but the local row still reads
+     * SUCCEEDED, the exact state the fulfillment gate's locked read
+     * (findByOrderIdForUpdate) must never observe as capture truth. The
+     * InOrder verification pins the ordering that makes the two locked
+     * halves one critical section: refund commits first -> the gate
+     * answers the refunded truth; gate commits first -> the refund lands
+     * on the FULFILLED order (the legitimate fulfill-then-refund order).
+     */
+    @Test
+    void refundPayment_takesTheIntentRowLockBeforeTheProviderCall() {
+        PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
+        intent.markProcessing();
+        intent.markSucceeded();
+        intent.assignPspIntentId("pi_remote_lock");
+        Payment payment = Payment.create(intent.getId(), 5000L);
+        payment.markCompleted("ch_lock");
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
+        when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
+        when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
+        when(pspChannel.createRemoteRefund(eq("pi_remote_lock"), eq(400L), anyString()))
+                .thenReturn(new PspChannel.RemoteRefund("re_lock", "succeeded", 400L));
+
+        service(boundChannel).refundPayment(payment.getId(), 400L).payment();
+
+        // the lock is taken BEFORE the provider call — and the plain
+        // findById is never the refund's window onto the row
+        org.mockito.InOrder inOrder = org.mockito.Mockito.inOrder(intentRepository, pspChannel);
+        inOrder.verify(intentRepository).findByIdForUpdate(intent.getId());
+        inOrder.verify(pspChannel).createRemoteRefund(eq("pi_remote_lock"), eq(400L), anyString());
+        verify(intentRepository, org.mockito.Mockito.never()).findById(intent.getId());
     }
 
     /**
@@ -382,7 +420,7 @@ class PaymentsServicePspTest {
         // the state-derived key would have drifted past it; the return-scoped
         // key must not care
         payment.markPartiallyRefunded(1000L);
-        when(intentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
         when(pspChannel.createRemoteRefund(eq("pi_remote_r3"), eq(1500L),
@@ -468,7 +506,7 @@ class PaymentsServicePspTest {
         intent.assignPspIntentId("pi_remote_r2");
         Payment payment = Payment.create(intent.getId(), 5000L);
         payment.markCompleted("ch_r2");
-        when(intentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
         // Remote says 800 total (a dashboard refund of 400 existed) while the
@@ -491,7 +529,7 @@ class PaymentsServicePspTest {
         intent.markSucceeded();
         Payment payment = Payment.create(intent.getId(), 5000L);
         payment.markCompleted("ch_r3");
-        when(intentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
         when(intentRepository.save(any(PaymentIntent.class))).thenAnswer(inv -> inv.getArgument(0));
@@ -512,7 +550,7 @@ class PaymentsServicePspTest {
         intent.assignPspIntentId("pi_remote_r4");
         Payment payment = Payment.create(intent.getId(), 5000L);
         payment.markCompleted("ch_r4");
-        when(intentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
         when(pspChannel.createRemoteRefund(any(), any(), anyString()))
@@ -535,7 +573,7 @@ class PaymentsServicePspTest {
         intent.assignPspIntentId("pi_remote_r5");
         Payment payment = Payment.create(intent.getId(), 5000L);
         payment.markCompleted("ch_r5");
-        when(intentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
         when(pspChannel.createRemoteRefund(any(), any(), anyString()))
