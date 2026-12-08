@@ -103,6 +103,18 @@ public class PaymentRefundOperationJournal {
                 log.debug("Refund operation {} already recorded REJECTED", idempotencyKey);
                 return;
             }
+            // The executed truth is FINAL for this key: the provider's
+            // idempotency contract replays the same answer for the same key,
+            // so a rejection arriving after an execution can only mean the
+            // provider violated its own replay contract — the stronger truth
+            // (the money moved, with its durable remote identity) is the
+            // one the books predicate must keep judging.
+            if ("EXECUTED".equals(operation.getStatus())) {
+                log.warn("Refund operation {} already recorded EXECUTED (remote refund {}) — a"
+                                + " later rejection under the same key cannot erase the execution truth",
+                        idempotencyKey, operation.getRemoteRefundId());
+                return;
+            }
             operation.markRejected();
             log.info("Refund operation definitively rejected by the provider: key={}", idempotencyKey);
         });
