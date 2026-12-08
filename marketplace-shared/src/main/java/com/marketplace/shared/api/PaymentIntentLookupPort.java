@@ -56,6 +56,20 @@ public interface PaymentIntentLookupPort {
      * for the business gates that are not money-critical races (the
      * intent-request door — the engine's own creation guard and the V184
      * unique index back that edge).
+     *
+     * <p>F-001 follow-up round 8 (the partial-failure Major): the lock
+     * serializes against the refund's TRANSACTION, but a SUCCEEDED row can
+     * still be a rollback artifact — the remote refund executed at the
+     * provider, then the refund's local transaction died and unwrote every
+     * local mark. The answer therefore consults the payments module's
+     * durable attempt journal too (every scope's refund is recorded in its
+     * own REQUIRES_NEW transaction BEFORE the provider call): while any
+     * recorded attempt's refund is not reflected in the local books —
+     * pending at the provider, or executed remotely but rolled back
+     * locally — the money's fate is unsettled and this read answers false
+     * (fail-closed until the charge.refunded sync or a retried submission
+     * lands the truth). Refunding a fulfilled order stays legal — this
+     * read is only the fulfill edge's answer, never a refund veto.</p>
      */
     boolean isOrderPaymentCapturedForUpdate(UUID orderId);
 }

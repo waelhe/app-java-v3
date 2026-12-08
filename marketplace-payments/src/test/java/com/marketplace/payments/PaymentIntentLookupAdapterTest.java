@@ -22,6 +22,12 @@ class PaymentIntentLookupAdapterTest {
     @Mock
     private PaymentIntentRepository repository;
 
+    @Mock
+    private PaymentRepository paymentRepository;
+
+    @Mock
+    private PaymentRefundOperationRepository refundOperationRepository;
+
     @InjectMocks
     private com.marketplace.payments.spi.PaymentIntentLookupAdapter adapter;
 
@@ -199,5 +205,85 @@ class PaymentIntentLookupAdapterTest {
         // carries the fulfillment edge's serialized captured-check.
         verify(repository, org.mockito.Mockito.times(3)).findByOrderIdForUpdate(orderId);
         verify(repository, org.mockito.Mockito.never()).findByOrderId(orderId);
+    }
+
+    // ------------------------------------------------------------------
+    // F-001 follow-up round 8 (CodeRabbit full review, the partial-failure
+    // Major): the SUCCEEDED row that is a ROLLBACK ARTIFACT — the remote
+    // refund executed at the provider, then the refund's local transaction
+    // died and unwrote every local mark. The durable attempt journal
+    // (REQUIRES_NEW, committed BEFORE the provider call) is the gate's
+    // second truth: while any recorded attempt's refund is not reflected
+    // in the local books, "captured" is not proven.
+    // ------------------------------------------------------------------
+
+    @Test
+    void isOrderPaymentCapturedForUpdate_refusesWhileARecordedRefundIsUnreflected() {
+        UUID orderId = UUID.randomUUID();
+        PaymentIntent rollbackArtifact = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        rollbackArtifact.markProcessing();
+        rollbackArtifact.markSucceeded();
+        when(repository.findByOrderIdForUpdate(orderId)).thenReturn(Optional.of(rollbackArtifact));
+
+        // the payment as the rollback left it: COMPLETED, nothing refunded —
+        // while the journal holds an EXECUTED attempt (the provider answered
+        // success, the local books never landed the refund)
+        Payment payment = Payment.create(rollbackArtifact.getId(), 5000L);
+        payment.markCompleted("ch_partial");
+        when(paymentRepository.findByPaymentIntentId(rollbackArtifact.getId()))
+                .thenReturn(Optional.of(payment));
+        PaymentRefundOperation executedButUnreflected =
+                new PaymentRefundOperation("key-partial", payment.getId(), 400L, 0L);
+        executedButUnreflected.markExecuted("re_partial");
+        when(refundOperationRepository.findByPaymentIdIn(java.util.List.of(payment.getId())))
+                .thenReturn(java.util.List.of(executedButUnreflected));
+
+        // the Major's exact scenario: SUCCEEDED + an executed-but-unreflected
+        // attempt = goods must NOT ship on remotely-refunded money
+        assertFalse(adapter.isOrderPaymentCapturedForUpdate(orderId));
+
+        // the same window with a SUBMITTED attempt (pending at the provider —
+        // the async safety net has not synced yet) refuses too: fail-closed
+        PaymentRefundOperation pendingAtProvider =
+                new PaymentRefundOperation("key-pending", payment.getId(), 400L, 0L);
+        when(refundOperationRepository.findByPaymentIdIn(java.util.List.of(payment.getId())))
+                .thenReturn(java.util.List.of(pendingAtProvider));
+        assertFalse(adapter.isOrderPaymentCapturedForUpdate(orderId));
+
+        // the full-refund shape (null amount): an unresolved full attempt on
+        // a payment that never reached REFUNDED refuses too
+        PaymentRefundOperation unresolvedFullRefund =
+                new PaymentRefundOperation("key-full", payment.getId(), null, 0L);
+        when(refundOperationRepository.findByPaymentIdIn(java.util.List.of(payment.getId())))
+                .thenReturn(java.util.List.of(unresolvedFullRefund));
+        assertFalse(adapter.isOrderPaymentCapturedForUpdate(orderId));
+    }
+
+    @Test
+    void isOrderPaymentCapturedForUpdate_passesWhenEveryRecordedRefundIsReflected() {
+        UUID orderId = UUID.randomUUID();
+        PaymentIntent succeeded = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        succeeded.markProcessing();
+        succeeded.markSucceeded();
+        when(repository.findByOrderIdForUpdate(orderId)).thenReturn(Optional.of(succeeded));
+
+        // the books landed the recorded attempt's refund (500 cumulative >=
+        // 0 baseline + 400 amount) — and a sibling refund advanced the books
+        // past ANOTHER attempt's baseline too: every attempt is reflected,
+        // so the SUCCEEDED truth stands (the fulfill edge's honest answer).
+        Payment payment = Payment.create(succeeded.getId(), 5000L);
+        payment.markCompleted("ch_reflected");
+        payment.markPartiallyRefunded(500L);
+        when(paymentRepository.findByPaymentIntentId(succeeded.getId()))
+                .thenReturn(Optional.of(payment));
+        PaymentRefundOperation reflectedAttempt =
+                new PaymentRefundOperation("key-r", payment.getId(), 400L, 0L);
+        reflectedAttempt.markExecuted("re_r");
+        PaymentRefundOperation reflectedSibling =
+                new PaymentRefundOperation("key-s", payment.getId(), 100L, 0L);
+        when(refundOperationRepository.findByPaymentIdIn(java.util.List.of(payment.getId())))
+                .thenReturn(java.util.List.of(reflectedAttempt, reflectedSibling));
+
+        assertTrue(adapter.isOrderPaymentCapturedForUpdate(orderId));
     }
 }

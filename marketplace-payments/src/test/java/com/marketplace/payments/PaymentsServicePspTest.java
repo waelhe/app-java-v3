@@ -400,6 +400,78 @@ class PaymentsServicePspTest {
     }
 
     /**
+     * F-001 follow-up (CodeRabbit round 8, the partial-failure Major): the
+     * refund path records its DURABLE attempt in the operation journal —
+     * its own REQUIRES_NEW transaction, committed BEFORE the provider call
+     * — on EVERY scope (the admin's state-derived key here, not just the
+     * dispute's pre-check). The row is what survives the rollback window
+     * where the remote refund executed while every local write died, and
+     * the fulfillment gate's locked captured-read consults it: an attempt
+     * whose refund is not reflected in the local books keeps the gate
+     * closed (goods never ship on remotely-refunded money).
+     */
+    @Test
+    void refundPayment_recordsTheDurableAttemptBeforeTheProviderCall() {
+        PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
+        intent.markProcessing();
+        intent.markSucceeded();
+        intent.assignPspIntentId("pi_remote_attempt");
+        Payment payment = Payment.create(intent.getId(), 5000L);
+        payment.markCompleted("ch_attempt");
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
+        when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
+        when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
+        String derivedKey = "marketplace-refund-" + payment.getId() + "-0-400";
+        when(pspChannel.createRemoteRefund(eq("pi_remote_attempt"), eq(400L), eq(derivedKey)))
+                .thenReturn(new PspChannel.RemoteRefund("re_attempt", "succeeded", 400L));
+
+        service(boundChannel).refundPayment(payment.getId(), 400L).payment();
+
+        // the durable attempt is journaled BEFORE the provider call — the
+        // row exists even if every local write after it dies — and the
+        // provider's success identity is recorded EXECUTED for the same key
+        org.mockito.InOrder attemptOrder =
+                org.mockito.Mockito.inOrder(refundOperationJournal, pspChannel);
+        attemptOrder.verify(refundOperationJournal)
+                .ensureSubmitted(derivedKey, payment.getId(), 400L, 0L);
+        attemptOrder.verify(pspChannel).createRemoteRefund(eq("pi_remote_attempt"), eq(400L), eq(derivedKey));
+        verify(refundOperationJournal).markExecuted(derivedKey, "re_attempt");
+    }
+
+    /**
+     * The partial-failure Major's pending leg: a refund created at the
+     * provider but not yet completed (PENDING_AT_PROVIDER) leaves the local
+     * books untouched — so the durable attempt stays UNRESOLVED (no
+     * EXECUTED identity, the books never advanced). The fulfillment gate
+     * must keep answering "not captured" in that window: the money's fate
+     * is unsettled until the charge.refunded webhook syncs the books or a
+     * retried submission reconciles the truth.
+     */
+    @Test
+    void refundPayment_pendingAtProviderLeavesTheDurableAttemptUnresolved() {
+        PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
+        intent.markProcessing();
+        intent.markSucceeded();
+        intent.assignPspIntentId("pi_remote_pending");
+        Payment payment = Payment.create(intent.getId(), 5000L);
+        payment.markCompleted("ch_pending");
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
+        when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
+        when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
+        String derivedKey = "marketplace-refund-" + payment.getId() + "-0-400";
+        when(pspChannel.createRemoteRefund(eq("pi_remote_pending"), eq(400L), eq(derivedKey)))
+                .thenReturn(new PspChannel.RemoteRefund("re_pending", "pending", 0L));
+
+        service(boundChannel).refundPayment(payment.getId(), 400L).payment();
+
+        // the attempt was journaled before the provider call, but NO
+        // executed identity is recorded — the row stays the unresolved
+        // truth the fulfillment gate reads
+        verify(refundOperationJournal).ensureSubmitted(derivedKey, payment.getId(), 400L, 0L);
+        verify(refundOperationJournal, org.mockito.Mockito.never()).markExecuted(anyString(), anyString());
+    }
+
+    /**
      * The V230 return-scoped key (the RMA completion edge): a completing
      * return's refund derives the STABLE return-scoped PSP idempotency key —
      * payment + return + frozen amount, deliberately NOT the refunded-so-far

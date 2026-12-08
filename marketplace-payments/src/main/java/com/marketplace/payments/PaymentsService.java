@@ -1363,6 +1363,21 @@ public class PaymentsService implements PaymentsSpi {
                 ? idempotencyScope.idempotencyKey(payment.getId(), amountCents)
                 : refundIdempotencyKey(
                         payment.getId(), payment.getRefundedAmountCents(), amountCents);
+        // F-001 follow-up (CodeRabbit round 8, the partial-failure Major): the
+        // durable ATTEMPT record — committed in its own REQUIRES_NEW
+        // transaction BEFORE the provider call, so it survives the rollback
+        // window where the remote refund executed while every local write
+        // (the intent marks, the books) died. The dispute path already froze
+        // its row in the pre-check above (the same key — find-or-create is a
+        // no-op there); every OTHER scope now records the same durable
+        // attempt. The fulfillment gate's locked captured-read
+        // (isOrderPaymentCapturedForUpdate) consults this journal: while any
+        // attempt's refund is NOT reflected in the local books — pending at
+        // the provider, executed remotely but rolled back locally — the gate
+        // keeps answering "not captured" (fail-closed until the
+        // charge.refunded sync or a retried submission lands the truth).
+        refundOperationJournal.ensureSubmitted(idempotencyKey, payment.getId(), amountCents,
+                payment.getRefundedAmountCents());
         PspChannel.RemoteRefund remote = channel.createRemoteRefund(
                 intent.getPspIntentId(), amountCents, idempotencyKey);
         if ("pending".equals(remote.status())) {
@@ -1377,13 +1392,14 @@ public class PaymentsService implements PaymentsSpi {
                     + "' — no local refund state changed");
         }
         applyRemoteRefund(payment, intent, remote.refundedTotalCents());
-        if (idempotencyScope != null && "dispute".equals(idempotencyScope.kind())) {
-            // The journal's EXECUTED record — the durable local identity of
-            // the remote refund, outliving the provider's 24-hour
-            // idempotency-record retention (its own transaction commits it
-            // even if this caller's transaction rolls back afterwards).
-            refundOperationJournal.markExecuted(idempotencyKey, remote.refundId());
-        }
+        // The journal's EXECUTED record — the durable local identity of the
+        // remote refund, outliving the provider's 24-hour idempotency-record
+        // retention (its own transaction commits it even if this caller's
+        // transaction rolls back afterwards). CodeRabbit round 8: widened
+        // from the dispute scope to EVERY scope — the attempt journal is the
+        // fulfillment gate's second truth, and the remote refund's identity
+        // is not dispute-specific.
+        refundOperationJournal.markExecuted(idempotencyKey, remote.refundId());
         return RemoteRefundOutcome.SYNCED;
     }
 

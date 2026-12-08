@@ -1,7 +1,12 @@
 package com.marketplace.payments.spi;
 
+import com.marketplace.payments.Payment;
 import com.marketplace.payments.PaymentIntent;
 import com.marketplace.payments.PaymentIntentRepository;
+import com.marketplace.payments.PaymentRefundOperation;
+import com.marketplace.payments.PaymentRefundOperationRepository;
+import com.marketplace.payments.PaymentRepository;
+import com.marketplace.payments.PaymentStatus;
 import com.marketplace.shared.api.PaymentIntentDetails;
 import com.marketplace.shared.api.PaymentIntentLookupPort;
 import org.springframework.stereotype.Component;
@@ -31,9 +36,15 @@ public class PaymentIntentLookupAdapter implements PaymentIntentLookupPort {
                     com.marketplace.payments.PaymentIntentStatus.REFUNDED);
 
     private final PaymentIntentRepository paymentIntentRepository;
+    private final PaymentRepository paymentRepository;
+    private final PaymentRefundOperationRepository refundOperationRepository;
 
-    public PaymentIntentLookupAdapter(PaymentIntentRepository paymentIntentRepository) {
+    public PaymentIntentLookupAdapter(PaymentIntentRepository paymentIntentRepository,
+                                       PaymentRepository paymentRepository,
+                                       PaymentRefundOperationRepository refundOperationRepository) {
         this.paymentIntentRepository = paymentIntentRepository;
+        this.paymentRepository = paymentRepository;
+        this.refundOperationRepository = refundOperationRepository;
     }
 
     @Override
@@ -77,12 +88,66 @@ public class PaymentIntentLookupAdapter implements PaymentIntentLookupPort {
      * lives until the surrounding fulfillment transaction commits: an
      * in-flight refund either committed first — and this read answers
      * the refunded truth — or waits and lands on the FULFILLED order).
+     *
+     * <p>F-001 follow-up (CodeRabbit round 8, the partial-failure Major):
+     * the gate's SECOND truth. The locked read serializes against the
+     * refund's own transaction, but a SUCCEEDED row can still be a
+     * ROLLBACK ARTIFACT — the remote refund executed at the provider,
+     * then the refund's local transaction died (the books write, the
+     * caller's own writes, a crash) and unwrote every local mark while
+     * the row lock dissolved with it. The attempt journal closes that
+     * window from OUTSIDE the transaction: every scope's refund is
+     * recorded in its own REQUIRES_NEW transaction BEFORE the provider
+     * call (surviving the rollback by construction), and while any
+     * recorded attempt's refund is NOT reflected in the local books —
+     * pending at the provider, or executed remotely but rolled back
+     * locally — the money's fate is not settled, so "captured" is not
+     * proven and this read answers false. The gate's own lock
+     * guarantees the journal read observes committed state: the refund's
+     * outer transaction (holding the intent lock through its end) has
+     * ended before this locked read answers, and the journal row was
+     * committed before that end. The truth stays closed until the
+     * charge.refunded webhook sync (the async safety net) or a retried
+     * submission lands the books — the fail-closed posture the review
+     * prescribed. Refunding an already-fulfilled order stays legal
+     * (the legitimate fulfill-then-refund flow): the gate is only the
+     * fulfill edge's answer, never a refund veto.</p>
      */
     @Override
     public boolean isOrderPaymentCapturedForUpdate(UUID orderId) {
         return paymentIntentRepository.findByOrderIdForUpdate(orderId)
-                .map(intent -> intent.getStatus() == com.marketplace.payments.PaymentIntentStatus.SUCCEEDED)
+                .map(intent -> intent.getStatus() == com.marketplace.payments.PaymentIntentStatus.SUCCEEDED
+                        && noUnresolvedRefundAttempt(intent))
                 .orElse(false);
+    }
+
+    /**
+     * The partial-failure window's second truth: true when every recorded
+     * refund attempt for the intent's payment is reflected in the local
+     * books — the SAME books-synced predicate the dispute path's own
+     * reconciled-answer gate uses, generalized to the fulfill edge. An
+     * intent with no payment row was never charged through settlement —
+     * no remote refund could exist, so nothing is unresolved.
+     */
+    private boolean noUnresolvedRefundAttempt(PaymentIntent intent) {
+        return paymentRepository.findByPaymentIntentId(intent.getId())
+                .map(payment -> refundOperationRepository
+                        .findByPaymentIdIn(List.of(payment.getId())).stream()
+                        .allMatch(operation -> reflectedInBooks(operation, payment)))
+                .orElse(true);
+    }
+
+    /**
+     * A recorded refund attempt is reflected in the books when the local
+     * cumulative reached the attempt's frozen baseline plus its amount
+     * (the dispute gate's own booksSynced test, verbatim), and a full
+     * refund ({@code null} amount) when the payment reached REFUNDED.
+     */
+    private static boolean reflectedInBooks(PaymentRefundOperation operation, Payment payment) {
+        return operation.getAmountCents() == null
+                ? payment.getStatus() == PaymentStatus.REFUNDED
+                : payment.getRefundedAmountCents()
+                        >= operation.getBooksAtSubmitCents() + operation.getAmountCents();
     }
 
     private static PaymentIntentDetails toDetails(PaymentIntent i) {
