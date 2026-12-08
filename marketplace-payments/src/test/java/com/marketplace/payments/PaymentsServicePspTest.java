@@ -657,6 +657,48 @@ class PaymentsServicePspTest {
 
         assertTrue(thrown.getMessage().contains("failed"));
         verify(intentRepository, never()).save(any());
+        // F-001 follow-up round 9 (the definitive-rejection Major): the named
+        // non-success status is the provider's DEFINITIVE answer — journaled
+        // REJECTED (in its own REQUIRES_NEW transaction, surviving this very
+        // throw) so the fulfillment gate never keeps the PAID order blocked on
+        // a refund that definitively never happened; no executed identity is
+        // ever recorded for it
+        verify(refundOperationJournal).markRejected("marketplace-refund-" + payment.getId() + "-0-400");
+        verify(refundOperationJournal, org.mockito.Mockito.never()).markExecuted(anyString(), anyString());
+    }
+
+    /**
+     * The definitive-rejection Major's OTHER half (the reviewer's prescribed
+     * asymmetry): a connection-level exception from the channel itself is an
+     * UNKNOWN fate — the request may have landed and a remote refund may
+     * follow. The durable attempt was journaled before the call (it stays),
+     * but NO definitive answer is recorded: the row stays SUBMITTED and the
+     * fulfillment gate keeps the fail-closed posture until the
+     * charge.refunded sync or a retried submission settles the truth.
+     */
+    @Test
+    void refundPayment_channelThrow_keepsTheAttemptUnresolved() {
+        PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
+        intent.markProcessing();
+        intent.markSucceeded();
+        intent.assignPspIntentId("pi_remote_throw");
+        Payment payment = Payment.create(intent.getId(), 5000L);
+        payment.markCompleted("ch_throw");
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
+        when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
+        when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
+        String derivedKey = "marketplace-refund-" + payment.getId() + "-0-400";
+        when(pspChannel.createRemoteRefund(any(), any(), anyString()))
+                .thenThrow(new RuntimeException("connection reset mid-flight"));
+
+        assertThrows(RuntimeException.class,
+                () -> service(boundChannel).refundPayment(payment.getId(), 400L));
+
+        // the attempt row exists (journaled before the call) but carries NO
+        // definitive answer — neither rejection nor execution
+        verify(refundOperationJournal).ensureSubmitted(derivedKey, payment.getId(), 400L, 0L);
+        verify(refundOperationJournal, org.mockito.Mockito.never()).markRejected(anyString());
+        verify(refundOperationJournal, org.mockito.Mockito.never()).markExecuted(anyString(), anyString());
     }
 
     /** CodeRabbit round 1: out-of-order webhooks (no delivery-order guarantee) must not regress the books. */

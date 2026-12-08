@@ -110,4 +110,21 @@ public class PaymentRefundOperation {
         this.status = "EXECUTED";
         this.updatedAt = Instant.now();
     }
+
+    /**
+     * F-001 follow-up round 9 (CodeRabbit, the definitive-rejection Major):
+     * records the provider's DEFINITIVE negative answer — a named
+     * non-success status the channel returned, the reconciliation's negative
+     * resolution. The money never moved and never will under this key, so the
+     * attempt no longer blocks anything. Deliberately NOT used for
+     * connection-level exceptions (a channel throw never reaches the caller
+     * of this method): an unknown fate keeps the attempt SUBMITTED — the
+     * fail-closed posture. A later successful retry under the same key
+     * overwrites this with EXECUTED — the newest provider answer is the
+     * truth.
+     */
+    void markRejected() {
+        this.status = "REJECTED";
+        this.updatedAt = Instant.now();
+    }
 }

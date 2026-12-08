@@ -70,6 +70,14 @@ public interface PaymentIntentLookupPort {
      * (fail-closed until the charge.refunded sync or a retried submission
      * lands the truth). Refunding a fulfilled order stays legal — this
      * read is only the fulfill edge's answer, never a refund veto.</p>
+     *
+     * <p>Round 9 (the definitive-rejection refinement): an attempt the
+     * provider DEFINITIVELY rejected (a named non-success answer) is the
+     * reconciliation's negative resolution — the money never moved and
+     * never will under that key — so it never keeps a paid order blocked;
+     * only pending/unknown-fate attempts and executed-but-unreflected ones
+     * do. A connection-level exception stays SUBMITTED (unknown fate) —
+     * the reviewer's prescribed asymmetry.</p>
      */
     boolean isOrderPaymentCapturedForUpdate(UUID orderId);
 }

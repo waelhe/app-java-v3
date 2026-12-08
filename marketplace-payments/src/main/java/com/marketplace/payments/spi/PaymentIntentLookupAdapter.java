@@ -142,8 +142,23 @@ public class PaymentIntentLookupAdapter implements PaymentIntentLookupPort {
      * cumulative reached the attempt's frozen baseline plus its amount
      * (the dispute gate's own booksSynced test, verbatim), and a full
      * refund ({@code null} amount) when the payment reached REFUNDED.
+     *
+     * <p>F-001 follow-up round 9 (CodeRabbit, the definitive-rejection
+     * Major): an attempt the provider DEFINITIVELY rejected
+     * ({@code REJECTED}) is resolved-negative — the money never moved and
+     * never will under that key, so it is excluded from the unresolved
+     * check entirely. The two halves of the asymmetry the review
+     * prescribed: a pending or unknown-fate attempt ({@code SUBMITTED})
+     * and an executed-but-unreflected one keep blocking (the fail-closed
+     * partial-failure posture), while the provider's definitive negative
+     * answer never keeps a paid order blocked. A later successful retry
+     * under the same key overwrites REJECTED with EXECUTED, and then the
+     * books predicate governs again.</p>
      */
     private static boolean reflectedInBooks(PaymentRefundOperation operation, Payment payment) {
+        if ("REJECTED".equals(operation.getStatus())) {
+            return true;
+        }
         return operation.getAmountCents() == null
                 ? payment.getStatus() == PaymentStatus.REFUNDED
                 : payment.getRefundedAmountCents()

@@ -81,4 +81,30 @@ public class PaymentRefundOperationJournal {
                     idempotencyKey, remoteRefundId);
         });
     }
+
+    /**
+     * F-001 follow-up round 9 (CodeRabbit, the definitive-rejection Major):
+     * the provider's DEFINITIVE negative answer — the channel returned a
+     * named non-success status (the reconciliation's negative resolution:
+     * the money never moved and never will under this key), recorded in the
+     * journal's own REQUIRES_NEW transaction so it survives the very
+     * ConflictException the refund path throws right after. Without it the
+     * attempt row stays SUBMITTED forever and the fulfillment gate keeps
+     * refusing a PAID order whose refund simply failed — the regression the
+     * round-8 generalization introduced on the admin path. A
+     * connection-level exception never reaches this method: an unknown fate
+     * keeps the attempt SUBMITTED (fail-closed), and a later successful
+     * retry under the same key overwrites REJECTED with EXECUTED.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void markRejected(String idempotencyKey) {
+        repository.findById(idempotencyKey).ifPresent(operation -> {
+            if ("REJECTED".equals(operation.getStatus())) {
+                log.debug("Refund operation {} already recorded REJECTED", idempotencyKey);
+                return;
+            }
+            operation.markRejected();
+            log.info("Refund operation definitively rejected by the provider: key={}", idempotencyKey);
+        });
+    }
 }

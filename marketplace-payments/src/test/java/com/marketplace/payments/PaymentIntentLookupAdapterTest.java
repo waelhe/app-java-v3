@@ -286,4 +286,48 @@ class PaymentIntentLookupAdapterTest {
 
         assertTrue(adapter.isOrderPaymentCapturedForUpdate(orderId));
     }
+
+    /**
+     * F-001 follow-up round 9 (CodeRabbit, the definitive-rejection Major) —
+     * the reviewer's requested gate test: a refund attempt the provider
+     * DEFINITIVELY rejected passes through the fulfillment gate. The
+     * provider's named non-success answer is the reconciliation's negative
+     * resolution (the money never moved and never will under that key), so a
+     * REJECTED row never keeps a paid order blocked — even though its frozen
+     * baseline-plus-amount (0 + 400) is NOT reflected in the books (0). The
+     * fail-closed halves stay closed: a sibling SUBMITTED attempt in the
+     * same journal still refuses.
+     */
+    @Test
+    void isOrderPaymentCapturedForUpdate_definitivelyRejectedAttemptPassesThroughTheGate() {
+        UUID orderId = UUID.randomUUID();
+        PaymentIntent succeeded = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        succeeded.markProcessing();
+        succeeded.markSucceeded();
+        when(repository.findByOrderIdForUpdate(orderId)).thenReturn(Optional.of(succeeded));
+
+        // the books as they stand: nothing refunded — the rejected attempt's
+        // frozen 400 never landed (and never will)
+        Payment payment = Payment.create(succeeded.getId(), 5000L);
+        payment.markCompleted("ch_rejected");
+        when(paymentRepository.findByPaymentIntentId(succeeded.getId()))
+                .thenReturn(Optional.of(payment));
+
+        // the REJECTED row alone: resolved-negative — the gate opens
+        PaymentRefundOperation rejected =
+                new PaymentRefundOperation("key-rejected", payment.getId(), 400L, 0L);
+        rejected.markRejected();
+        when(refundOperationRepository.findByPaymentIdIn(java.util.List.of(payment.getId())))
+                .thenReturn(java.util.List.of(rejected));
+        assertTrue(adapter.isOrderPaymentCapturedForUpdate(orderId));
+
+        // the same journal holding a REJECTED row AND a live SUBMITTED sibling
+        // (a retried attempt in flight): the unresolved sibling still refuses
+        // — only definitive answers lift the block
+        PaymentRefundOperation retriedAttemptInFlight =
+                new PaymentRefundOperation("key-retry", payment.getId(), 400L, 0L);
+        when(refundOperationRepository.findByPaymentIdIn(java.util.List.of(payment.getId())))
+                .thenReturn(java.util.List.of(rejected, retriedAttemptInFlight));
+        assertFalse(adapter.isOrderPaymentCapturedForUpdate(orderId));
+    }
 }

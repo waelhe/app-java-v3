@@ -1387,6 +1387,18 @@ public class PaymentsService implements PaymentsSpi {
             return RemoteRefundOutcome.PENDING_AT_PROVIDER;
         }
         if (!"succeeded".equals(remote.status())) {
+            // F-001 follow-up round 9 (CodeRabbit, the definitive-rejection
+            // Major): a named non-success status is the provider's DEFINITIVE
+            // answer — the reconciliation's negative resolution. Recorded in
+            // the journal's own REQUIRES_NEW transaction (surviving this very
+            // throw's rollback) so the fulfillment gate stops treating it as
+            // an unresolved attempt and never keeps a PAID order blocked on a
+            // refund that definitively never happened. A connection-level
+            // exception from createRemoteRefund itself never reaches this
+            // branch: an unknown fate keeps the attempt SUBMITTED
+            // (fail-closed) — a channel throw propagates with the row
+            // untouched, exactly the reviewer's prescribed asymmetry.
+            refundOperationJournal.markRejected(idempotencyKey);
             throw new ConflictException("Remote refund " + remote.refundId() + " for payment "
                     + payment.getId() + " returned status '" + remote.status()
                     + "' — no local refund state changed");
