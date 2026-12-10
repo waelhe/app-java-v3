@@ -315,15 +315,12 @@ class PaymentsServiceDisputeRefundJournalTest {
     @Test
     void ensureSubmitted_flipsARejectedAttemptBackToSubmittedAndPreservesTheExecutedTruth() {
         UUID paymentId = UUID.randomUUID();
+        // store-backed findById only: both rows are pre-seeded, and the flip
+        // path never creates a row — so no save stub (strict stubs would flag
+        // an unconsumed one)
         java.util.Map<String, PaymentRefundOperation> store = new java.util.HashMap<>();
         when(journalRepository.findById(anyString()))
                 .thenAnswer(inv -> Optional.ofNullable(store.get(inv.getArgument(0, String.class))));
-        when(journalRepository.save(any(PaymentRefundOperation.class)))
-                .thenAnswer(inv -> {
-                    PaymentRefundOperation operation = inv.getArgument(0);
-                    store.put(operation.getIdempotencyKey(), operation);
-                    return operation;
-                });
         PaymentRefundOperationJournal journal = new PaymentRefundOperationJournal(journalRepository);
 
         // a definitively rejected attempt (round 9's mark)…
