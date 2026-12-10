@@ -853,6 +853,22 @@ public class PaymentsService implements PaymentsSpi {
                                          StableRefundScope idempotencyScope) {
         Payment payment = paymentRepository.findById(paymentId)
                 .orElseThrow(() -> new ResourceNotFoundException("Payment not found: " + paymentId));
+        // F-001 follow-up round 10 (CodeRabbit, the early-refund Major): the
+        // refundability door — refused HERE, before the dispute freeze, before
+        // the durable attempt journal, and before the provider call. An
+        // un-captured payment (PENDING — a refund requested after processIntent
+        // but before the capture) has nothing to refund at the provider: the
+        // provider would reject the request as an EXCEPTION (nothing to
+        // refund), which never reaches the definitive-rejection recording —
+        // the attempt row would stay SUBMITTED forever and block the order's
+        // fulfillment after the capture lands (a full-refund row only
+        // resolves on payment REFUNDED; a just-captured payment is not
+        // REFUNDED). The same guard refuses FAILED (never captured) and
+        // REFUNDED (already fully refunded — the local no-op contract is the
+        // listeners' own map, never this door) payments. The refundable
+        // family: COMPLETED and PARTIALLY_REFUNDED — captured and not
+        // terminal.
+        requireRefundable(payment);
         // F-001 follow-up (CodeRabbit full review on de08808, Minor): the
         // refund's own serialization half. The intent loads under the row's
         // PESSIMISTIC_WRITE BEFORE the provider call, and this transaction
@@ -1359,6 +1375,15 @@ public class PaymentsService implements PaymentsSpi {
         if (channel == null || intent.getPspIntentId() == null) {
             return RemoteRefundOutcome.NO_CHANNEL;
         }
+        // F-001 follow-up round 10 (the early-refund Major, the listeners'
+        // half): refundFully funnels HERE without the refundPayment door
+        // above, so the same refundability guard protects its path too — the
+        // auto-refund listeners only ever refund captured intents (the S12
+        // cancellation map refunds SUCCEEDED/PARTIALLY_REFUNDED; the
+        // abandonment pays after payment_intent.succeeded), so this guard
+        // never trips on their paths; it exists so the door is impossible to
+        // bypass, never to change the listeners' behavior.
+        requireRefundable(payment);
         String idempotencyKey = idempotencyScope != null
                 ? idempotencyScope.idempotencyKey(payment.getId(), amountCents)
                 : refundIdempotencyKey(
@@ -1420,6 +1445,26 @@ public class PaymentsService implements PaymentsSpi {
         NO_CHANNEL,
         PENDING_AT_PROVIDER,
         SYNCED
+    }
+
+    /**
+     * F-001 follow-up round 10 (CodeRabbit, the early-refund Major): the
+     * refundable family — the states after capture and before terminal.
+     * COMPLETED (the capture landed, nothing refunded yet) and
+     * PARTIALLY_REFUNDED (captured, partially refunded — the RMA partial
+     * and dispute-amount refunds ride this state). PENDING is pre-capture
+     * (a refund requested between processIntent and the capture — nothing
+     * to refund at the provider); FAILED never captured; REFUNDED is
+     * already fully refunded (the listener maps' own no-op contract). A
+     * refusal here journals nothing and calls no provider — the honest
+     * "not refundable" before any durable attempt exists.
+     */
+    private static void requireRefundable(Payment payment) {
+        if (payment.getStatus() != PaymentStatus.COMPLETED
+                && payment.getStatus() != PaymentStatus.PARTIALLY_REFUNDED) {
+            throw new ConflictException("The payment " + payment.getId() + " is not refundable (status "
+                    + payment.getStatus() + ") — nothing captured to refund at the provider");
+        }
     }
 
     private void refundFully(PaymentIntent intent) {

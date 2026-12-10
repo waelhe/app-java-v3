@@ -701,6 +701,108 @@ class PaymentsServicePspTest {
         verify(refundOperationJournal, org.mockito.Mockito.never()).markExecuted(anyString(), anyString());
     }
 
+    /**
+     * F-001 follow-up round 10 (CodeRabbit, the early-refund Major) — the
+     * reviewer's requested sequence: an EARLY refund (requested after
+     * processIntent but BEFORE the capture — a PENDING payment, a
+     * PROCESSING intent) is refused at the refundability door BEFORE any
+     * durable attempt is journaled and before the provider is called: the
+     * provider would reject the request as an exception (nothing to
+     * refund), which never reaches the definitive-rejection recording and
+     * would leave the attempt row SUBMITTED forever — blocking the order's
+     * fulfillment after the capture lands. Then the capture lands, and the
+     * SAME refund succeeds — no stale row in the way.
+     */
+    @Test
+    void refundPayment_refusesTheUncapturedPaymentBeforeJournalingAnything() {
+        PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
+        intent.markProcessing();
+        intent.assignPspIntentId("pi_remote_early");
+        Payment payment = Payment.create(intent.getId(), 5000L); // PENDING — not captured yet
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
+        when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
+        when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
+
+        // the early refund: refused at the door — nothing journaled, no provider call
+        com.marketplace.shared.api.ConflictException thrown = assertThrows(
+                com.marketplace.shared.api.ConflictException.class,
+                () -> service(boundChannel).refundPayment(payment.getId(), 400L));
+
+        assertTrue(thrown.getMessage().contains("not refundable"));
+        org.mockito.Mockito.verifyNoInteractions(refundOperationJournal);
+        verify(pspChannel, org.mockito.Mockito.never()).createRemoteRefund(any(), any(), anyString());
+
+        // the capture lands (the settlement's own marks) — the SAME refund now succeeds
+        intent.markSucceeded();
+        payment.markCompleted("ch_early");
+        when(pspChannel.createRemoteRefund(eq("pi_remote_early"), eq(400L), anyString()))
+                .thenReturn(new PspChannel.RemoteRefund("re_early", "succeeded", 400L));
+
+        Payment refunded = service(boundChannel).refundPayment(payment.getId(), 400L).payment();
+
+        assertEquals(PaymentStatus.PARTIALLY_REFUNDED, refunded.getStatus());
+        assertEquals(400L, refunded.getRefundedAmountCents());
+    }
+
+    /**
+     * F-001 follow-up round 10 (CodeRabbit, the re-submission Major) — the
+     * reviewer's requested re-submission test: a REJECTED attempt retried
+     * under the same key re-enters the journal BEFORE the provider call
+     * (the REQUIRES_NEW journal call flips the stale REJECTED row back to
+     * SUBMITTED — the provider may have deleted the old idempotency record
+     * and would create a FRESH refund, so the new attempt's unknown fate
+     * must not wear the old rejection's free pass). The pending answer
+     * leaves the attempt unresolved, and the connection-throw retry leaves
+     * it unknown — the definitive answers are recorded exactly once, for
+     * the first rejection only.
+     */
+    @Test
+    void refundPayment_resubmittedRejectedAttemptJourneysTheNewUnknownFate() {
+        PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
+        intent.markProcessing();
+        intent.markSucceeded();
+        intent.assignPspIntentId("pi_remote_rej");
+        Payment payment = Payment.create(intent.getId(), 5000L);
+        payment.markCompleted("ch_rej");
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
+        when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
+        when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
+        String derivedKey = "marketplace-refund-" + payment.getId() + "-0-400";
+        when(pspChannel.createRemoteRefund(eq("pi_remote_rej"), eq(400L), eq(derivedKey)))
+                .thenReturn(new PspChannel.RemoteRefund("re_rej", "failed", 0L))
+                .thenReturn(new PspChannel.RemoteRefund("re_rej2", "pending", 0L))
+                .thenThrow(new RuntimeException("connection reset mid-flight"));
+
+        // first attempt: the definitive rejection — journaled REJECTED, loud conflict
+        assertThrows(com.marketplace.shared.api.ConflictException.class,
+                () -> service(boundChannel).refundPayment(payment.getId(), 400L));
+        verify(refundOperationJournal).markRejected(derivedKey);
+
+        // the retry: the journal is re-entered BEFORE the provider call (the
+        // REJECTED row flips back to SUBMITTED inside that call), the pending
+        // answer leaves the attempt unresolved — the gate blocks again
+        Payment refunded = service(boundChannel).refundPayment(payment.getId(), 400L).payment();
+        assertEquals(PaymentStatus.COMPLETED, refunded.getStatus());
+
+        // the connection-throw retry: the journal is re-entered again, and
+        // the unknown fate records NO definitive answer either way
+        assertThrows(RuntimeException.class,
+                () -> service(boundChannel).refundPayment(payment.getId(), 400L));
+
+        // the journey's ordering: every provider call is preceded by its
+        // journal entry, and the one definitive answer is the first rejection
+        org.mockito.InOrder journey = org.mockito.Mockito.inOrder(refundOperationJournal, pspChannel);
+        journey.verify(refundOperationJournal).ensureSubmitted(derivedKey, payment.getId(), 400L, 0L);
+        journey.verify(pspChannel).createRemoteRefund(eq("pi_remote_rej"), eq(400L), eq(derivedKey));
+        journey.verify(refundOperationJournal).markRejected(derivedKey);
+        journey.verify(refundOperationJournal).ensureSubmitted(derivedKey, payment.getId(), 400L, 0L);
+        journey.verify(pspChannel).createRemoteRefund(eq("pi_remote_rej"), eq(400L), eq(derivedKey));
+        journey.verify(refundOperationJournal).ensureSubmitted(derivedKey, payment.getId(), 400L, 0L);
+        journey.verify(pspChannel).createRemoteRefund(eq("pi_remote_rej"), eq(400L), eq(derivedKey));
+        verify(refundOperationJournal, org.mockito.Mockito.times(1)).markRejected(derivedKey);
+        verify(refundOperationJournal, org.mockito.Mockito.never()).markExecuted(anyString(), anyString());
+    }
+
     /** CodeRabbit round 1: out-of-order webhooks (no delivery-order guarantee) must not regress the books. */
     @Test
     void handleStripeWebhook_chargeRefunded_outOfOrderSnapshot_isIgnored() {

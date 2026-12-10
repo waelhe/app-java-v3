@@ -299,4 +299,56 @@ class PaymentsServiceDisputeRefundJournalTest {
                 .isEqualTo("EXECUTED");
         assertThat(operation.getRemoteRefundId()).isEqualTo("re_dispute_1");
     }
+
+    /**
+     * F-001 follow-up round 10 (CodeRabbit, the re-submission Major) — the
+     * journal's flip mechanics, proven through the REAL journal: a
+     * re-submission under a REJECTED key flips the row back to SUBMITTED
+     * (the new attempt's unknown fate must never wear the stale rejection's
+     * free pass — the provider may have deleted the old idempotency record
+     * and would create a FRESH refund), while an EXECUTED row is never
+     * flipped (the executed truth is final and the books predicate governs
+     * it). The REQUIRES_NEW journal call commits the flip BEFORE the
+     * re-submission's provider call — exactly the ordering the service's
+     * InOrder test pins.
+     */
+    @Test
+    void ensureSubmitted_flipsARejectedAttemptBackToSubmittedAndPreservesTheExecutedTruth() {
+        UUID paymentId = UUID.randomUUID();
+        java.util.Map<String, PaymentRefundOperation> store = new java.util.HashMap<>();
+        when(journalRepository.findById(anyString()))
+                .thenAnswer(inv -> Optional.ofNullable(store.get(inv.getArgument(0, String.class))));
+        when(journalRepository.save(any(PaymentRefundOperation.class)))
+                .thenAnswer(inv -> {
+                    PaymentRefundOperation operation = inv.getArgument(0);
+                    store.put(operation.getIdempotencyKey(), operation);
+                    return operation;
+                });
+        PaymentRefundOperationJournal journal = new PaymentRefundOperationJournal(journalRepository);
+
+        // a definitively rejected attempt (round 9's mark)…
+        PaymentRefundOperation rejected = new PaymentRefundOperation("key-flip", paymentId, 400L, 0L);
+        rejected.markRejected();
+        store.put("key-flip", rejected);
+
+        // …re-submitted: the journal flips it back to SUBMITTED — the new
+        // attempt is in flight and its fate is unknown until the provider
+        // answers (a pending or errored re-submission blocks the gate again)
+        PaymentRefundOperation resubmitted = journal.ensureSubmitted("key-flip", paymentId, 400L, 0L);
+        assertThat(resubmitted.getStatus()).describedAs("the re-submission flips REJECTED back to SUBMITTED")
+                .isEqualTo("SUBMITTED");
+        assertThat(resubmitted.getAmountCents()).describedAs("the frozen amount survives the flip")
+                .isEqualTo(400L);
+        assertThat(resubmitted.getBooksAtSubmitCents()).isEqualTo(0L);
+
+        // an EXECUTED row is never flipped — the executed truth is final
+        PaymentRefundOperation executed = new PaymentRefundOperation("key-exec", paymentId, 400L, 0L);
+        executed.markExecuted("re_exec");
+        store.put("key-exec", executed);
+
+        PaymentRefundOperation stillExecuted = journal.ensureSubmitted("key-exec", paymentId, 400L, 0L);
+        assertThat(stillExecuted.getStatus()).describedAs("the executed truth is never flipped")
+                .isEqualTo("EXECUTED");
+        assertThat(stillExecuted.getRemoteRefundId()).isEqualTo("re_exec");
+    }
 }

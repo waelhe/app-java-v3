@@ -127,4 +127,20 @@ public class PaymentRefundOperation {
         this.status = "REJECTED";
         this.updatedAt = Instant.now();
     }
+
+    /**
+     * F-001 follow-up round 10 (CodeRabbit, the re-submission Major): a NEW
+     * attempt under this key is in flight — flipped back from REJECTED by the
+     * journal's {@code ensureSubmitted} BEFORE the re-submission's provider
+     * call. The provider may have deleted the old idempotency record
+     * (24-hour retention) and would create a FRESH refund, so the stale
+     * REJECTED verdict must never mask the new attempt's unknown fate: a
+     * pending or errored re-submission blocks the fulfillment gate again.
+     * EXECUTED rows are never flipped — the executed truth is final and the
+     * books predicate governs them.
+     */
+    void markResubmitted() {
+        this.status = "SUBMITTED";
+        this.updatedAt = Instant.now();
+    }
 }

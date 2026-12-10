@@ -49,18 +49,36 @@ public class PaymentRefundOperationJournal {
      * first caller's amount and books-snapshot are the frozen truth every
      * retry is checked against; the transaction commits immediately, so
      * the freeze outlives the caller's own rollback.
+     *
+     * <p>F-001 follow-up round 10 (CodeRabbit, the re-submission Major): a
+     * RE-Submission under a previously REJECTED key flips the row back to
+     * SUBMITTED right here — this very REQUIRES_NEW transaction commits the
+     * flip BEFORE the re-submission's provider call. The provider may have
+     * deleted the old idempotency record (24-hour retention) and would
+     * create a FRESH refund for the retried request, so the stale REJECTED
+     * verdict must never mask the new attempt's unknown fate: a pending or
+     * errored re-submission blocks the fulfillment gate again, exactly like
+     * the first attempt. An EXECUTED row is never flipped — the executed
+     * truth is final and the books predicate governs it.</p>
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public PaymentRefundOperation ensureSubmitted(String idempotencyKey, UUID paymentId,
                                                   Long amountCents, long booksAtSubmitCents) {
-        return repository.findById(idempotencyKey).orElseGet(() -> {
+        PaymentRefundOperation found = repository.findById(idempotencyKey).orElse(null);
+        if (found == null) {
             PaymentRefundOperation born =
                     new PaymentRefundOperation(idempotencyKey, paymentId, amountCents, booksAtSubmitCents);
             PaymentRefundOperation persisted = repository.save(born);
             log.info("Dispute refund operation submitted: key={}, payment={}, amount={} cents, books-at-submit={} cents",
                     idempotencyKey, paymentId, amountCents, booksAtSubmitCents);
             return persisted;
-        });
+        }
+        if ("REJECTED".equals(found.getStatus())) {
+            found.markResubmitted();
+            log.info("Refund operation {} re-submitted — the attempt is in flight again (was REJECTED)",
+                    idempotencyKey);
+        }
+        return found;
     }
 
     /**
