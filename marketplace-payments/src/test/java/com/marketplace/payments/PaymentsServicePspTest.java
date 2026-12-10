@@ -668,6 +668,52 @@ class PaymentsServicePspTest {
     }
 
     /**
+     * F-001 follow-up round 11 (CodeRabbit, the non-final-status Major): only
+     * the provider's TERMINAL failure statuses (failed, canceled) are a
+     * definitive rejection — REJECTED, the free pass that lifts the
+     * fulfillment block. A NON-final named status — requires_action above
+     * all, or any status this channel version does not know — may still
+     * complete at the provider later (requires_action resolves into a real
+     * refund once the action lands), so recording it REJECTED would hand
+     * the stale free pass to a refund that later completes. The attempt row
+     * stays SUBMITTED and the gate keeps refusing until the charge.refunded
+     * sync or a retried submission settles the truth.
+     */
+    @Test
+    void refundPayment_nonFinalProviderStatusStaysSubmitted_terminalCanceledIsRecordedRejected() {
+        PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
+        intent.markProcessing();
+        intent.markSucceeded();
+        intent.assignPspIntentId("pi_remote_status");
+        Payment payment = Payment.create(intent.getId(), 5000L);
+        payment.markCompleted("ch_status");
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
+        when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
+        when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
+        String derivedKey = "marketplace-refund-" + payment.getId() + "-0-400";
+        when(pspChannel.createRemoteRefund(eq("pi_remote_status"), eq(400L), eq(derivedKey)))
+                .thenReturn(new PspChannel.RemoteRefund("re_ra", "requires_action", 0L))
+                .thenReturn(new PspChannel.RemoteRefund("re_cx", "canceled", 0L));
+
+        // the NON-final status: a loud conflict, but NO definitive record —
+        // the attempt row stays SUBMITTED and the gate keeps refusing
+        com.marketplace.shared.api.ConflictException nonFinal = assertThrows(
+                com.marketplace.shared.api.ConflictException.class,
+                () -> service(boundChannel).refundPayment(payment.getId(), 400L));
+        assertTrue(nonFinal.getMessage().contains("requires_action"));
+        verify(refundOperationJournal, org.mockito.Mockito.never()).markRejected(anyString());
+
+        // the TERMINAL canceled status (like failed): the definitive
+        // rejection is recorded — the money will never move under this key
+        com.marketplace.shared.api.ConflictException terminal = assertThrows(
+                com.marketplace.shared.api.ConflictException.class,
+                () -> service(boundChannel).refundPayment(payment.getId(), 400L));
+        assertTrue(terminal.getMessage().contains("canceled"));
+        verify(refundOperationJournal).markRejected(derivedKey);
+        verify(refundOperationJournal, org.mockito.Mockito.never()).markExecuted(anyString(), anyString());
+    }
+
+    /**
      * The definitive-rejection Major's OTHER half (the reviewer's prescribed
      * asymmetry): a connection-level exception from the channel itself is an
      * UNKNOWN fate — the request may have landed and a remote refund may

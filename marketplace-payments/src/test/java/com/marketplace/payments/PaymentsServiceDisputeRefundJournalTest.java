@@ -194,6 +194,48 @@ class PaymentsServiceDisputeRefundJournalTest {
         verify(journalRepository, never()).save(any(PaymentRefundOperation.class));
     }
 
+    /**
+     * F-001 follow-up round 11 (CodeRabbit, the reconciled-dispute Major) —
+     * the reviewer's exact sequence: an executed dispute refund whose books
+     * synced all the way to the payment's REFUNDED terminal (the full refund
+     * executed remotely and landed), then the dispute's retry with the
+     * explicit frozen amount. The round-10 refundability door sat BEFORE the
+     * executed-reconciled answer and rejected the REFUNDED payment at the
+     * door — the dispute could never complete its own resolution. The door
+     * now sits AFTER the answer: the reconciled terminal truth arrives with
+     * no exception, no re-submission, and no journal write.
+     */
+    @Test
+    void aFullyRefundedPaymentStillReceivesTheExecutedDisputeAnswer_TheDoorCannotBlockTheTruth() {
+        UUID disputeId = UUID.randomUUID();
+        PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
+        intent.markProcessing();
+        intent.markSucceeded();
+        intent.markRefunded();
+        intent.assignPspIntentId("pi_remote_full");
+        Payment payment = Payment.create(intent.getId(), 5000L);
+        payment.markCompleted("ch_full");
+        payment.markRefunded(); // 5000/5000 — the books reached the terminal
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
+        when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
+        when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
+        PaymentRefundOperation executed =
+                new PaymentRefundOperation(disputeKey(payment.getId(), disputeId), payment.getId(), 3000L, 0L);
+        executed.markExecuted("re_dispute_full");
+        when(journalRepository.findById(disputeKey(payment.getId(), disputeId)))
+                .thenReturn(Optional.of(executed));
+
+        PaymentsService.RefundedPayment refunded = service().refundPayment(payment.getId(), 3000L,
+                PaymentsService.StableRefundScope.forDispute(disputeId));
+
+        // the reconciled terminal truth answers — the refundability door
+        // never fired, the provider was never called, the journal untouched
+        assertThat(refunded.payment().getStatus()).isEqualTo(PaymentStatus.REFUNDED);
+        assertThat(refunded.payment().getRefundedAmountCents()).isEqualTo(5000L);
+        verify(pspChannel, never()).createRemoteRefund(anyString(), any(), anyString());
+        verify(journalRepository, never()).save(any(PaymentRefundOperation.class));
+    }
+
     @Test
     void aSubmittedOperationIsNotExecutedByTheBooksAlone() {
         // Review round 2, the executed-proof finding: a SUBMITTED operation
