@@ -882,7 +882,8 @@ class OrdersServiceTest {
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(consumer);
         // The unpaid fact — the lenient default (captured=true) is the paid
         // door; this order's money never landed, so the door stays open.
-        when(paymentIntentLookupPort.isOrderPaymentCaptured(order.getId())).thenReturn(false);
+        // Round 13: the door reads the settled family now.
+        when(paymentIntentLookupPort.isOrderPayableSettled(order.getId())).thenReturn(false);
         var details = new com.marketplace.shared.api.PaymentIntentDetails(
                 UUID.randomUUID(), null, consumer, null, "CREATED",
                 com.marketplace.shared.api.PaymentIntentDetails.ORIGIN_ORDER,
@@ -897,20 +898,22 @@ class OrdersServiceTest {
     }
 
     @Test
-    void paymentIntentIsRefusedOnceThePaymentIsCaptured() {
+    void paymentIntentIsRefusedOnceThePaymentIsCollected() {
         // CodeRabbit on F-001: the documented "unpaid" rule is enforced, not
         // just stated — the captured payment closes this edge too (the
         // settlement auto-confirmed the order; a re-request gets the honest
-        // 409, never the paid intent handed back).
+        // 409, never the paid intent handed back). Round 13: the door reads
+        // the settled family — the money landing once closes the door even
+        // if a refund followed, so the stub rides the settled read.
         Order order = soldOrder();
         order.confirm(java.time.Instant.now());
         when(orderRepository.findById(order.getId())).thenReturn(Optional.of(order));
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(consumer);
-        when(paymentIntentLookupPort.isOrderPaymentCaptured(order.getId())).thenReturn(true);
+        when(paymentIntentLookupPort.isOrderPayableSettled(order.getId())).thenReturn(true);
 
         assertThatThrownBy(() -> service.requestPaymentIntent(order.getId(), authentication))
                 .isInstanceOf(ConflictException.class)
-                .hasMessageContaining("payment is already captured");
+                .hasMessageContaining("payment has been collected");
 
         // The refusal is total: no engine call, no link write, no state move.
         verify(orderPaymentPort, never()).createForOrder(any(), any(),

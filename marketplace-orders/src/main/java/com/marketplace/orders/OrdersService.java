@@ -930,6 +930,16 @@ public class OrdersService implements OrderDeliveryPort {
      * the buyer to open; the deeper captured-payment gate stays on the
      * fulfillment edge — merchant acceptance is not payment, so a
      * CONFIRMED order that is still unpaid keeps the door open.</p>
+     *
+     * <p><b>Round 13 (CodeRabbit, the refunded-door Minor):</b> the door's
+     * read is the settled family ({@link PaymentIntentLookupPort#isOrderPayableSettled}),
+     * not the strict SUCCEEDED-only capture check: a refunded (fully or
+     * partially) order's money LANDED once — the door stays closed after a
+     * refund too, or an admin-refunded CONFIRMED order would hand the
+     * client a 201 returning the refunded intent instead of the honest
+     * 409, re-opening the double-charge window this door exists to close.
+     * The strict SUCCEEDED-only read stays EXACTLY where it belongs: the
+     * fulfillment gate's locked captured-proof.</p>
      */
     @Transactional
     @Observed(name = "order.payment-intent")
@@ -939,8 +949,12 @@ public class OrdersService implements OrderDeliveryPort {
             throw new ConflictException("Order " + orderId + " is " + order.getStatus()
                     + " — a payment intent is legal while PLACED or CONFIRMED and unpaid");
         }
-        if (paymentIntentLookupPort.isOrderPaymentCaptured(order.getId())) {
-            throw new ConflictException("Order " + orderId + "'s payment is already captured"
+        if (paymentIntentLookupPort.isOrderPayableSettled(order.getId())) {
+            // Round 13: the settled family — SUCCEEDED and the refunded
+            // states that imply the money landed at least once. The strict
+            // SUCCEEDED-only read stays on the fulfillment gate; this door
+            // closes once ANY money landed, refund or not.
+            throw new ConflictException("Order " + orderId + "'s payment has been collected"
                     + " — a payment intent is legal while the order is still unpaid");
         }
         PaymentIntentDetails details = orderPaymentPort.createForOrder(
