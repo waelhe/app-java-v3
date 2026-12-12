@@ -853,7 +853,41 @@ public class PaymentsService implements PaymentsSpi {
                                          StableRefundScope idempotencyScope) {
         Payment payment = paymentRepository.findById(paymentId)
                 .orElseThrow(() -> new ResourceNotFoundException("Payment not found: " + paymentId));
-        PaymentIntent intent = paymentIntentRepository.findById(payment.getPaymentIntentId())
+        // F-001 follow-up round 11 (CodeRabbit, the reconciled-dispute
+        // Major): the round-10 refundability door moved DOWN from here —
+        // its old position refused BEFORE the dispute branch could answer
+        // an EXECUTED operation's reconciled truth, so a retry of a dispute
+        // whose full refund executed AND synced (the payment reached
+        // REFUNDED — exactly the booksSynced terminal the executed-match
+        // gate reads) was rejected at the door and the dispute could never
+        // complete its own resolution. The door now sits INSIDE the dispute
+        // branch — after the amount-freeze check and the executed-reconciled
+        // answer, BEFORE the freeze — and refundThroughChannel keeps the
+        // general belt for every other path (before any journaling or
+        // provider call). An un-captured payment (PENDING — a refund
+        // requested after processIntent but before the capture) still has
+        // nothing to refund at the provider, whose EXCEPTION-shaped
+        // rejection never reaches the definitive-rejection recording, and
+        // the same door still refuses FAILED (never captured) and REFUNDED
+        // (nothing left to refund) payments before any durable attempt.
+        // F-001 follow-up (CodeRabbit full review on de08808, Minor): the
+        // refund's own serialization half. The intent loads under the row's
+        // PESSIMISTIC_WRITE BEFORE the provider call, and this transaction
+        // holds the lock through the remote refund and the local books
+        // write — the pre-fix window (provider already returned the money,
+        // local row still SUCCEEDED) let the fulfillment gate's locked read
+        // pass on stale capture truth and fulfill a refunded order. With
+        // both halves under one lock: the refund commits first -> the
+        // gate's read answers the refunded truth and fulfillment refuses;
+        // the gate commits first -> the refund lands on the FULFILLED
+        // order, the legitimate fulfill-then-refund order (the money WAS
+        // captured at fulfillment time). Every synchronous refund edge
+        // (the admin path, the V230 return, the dispute) funnels through
+        // this method, so one locked load serializes them all; the
+        // auto-refund listeners (order/booking/loan/delivery cancellation)
+        // only ever refund intents whose order the state machine already
+        // made unfulfillable, so their plain loads stay correct.
+        PaymentIntent intent = paymentIntentRepository.findByIdForUpdate(payment.getPaymentIntentId())
                 .orElseThrow(() -> new ResourceNotFoundException("Payment intent not found: " + payment.getPaymentIntentId()));
 
         // Review round 1 (the payments trio): a dispute-scoped refund rides
@@ -962,6 +996,16 @@ public class PaymentsService implements PaymentsSpi {
                 // frozen amount, so the key's params never drift.
                 amountCents = operation.getAmountCents();
             }
+            // F-001 follow-up round 11 (the reconciled-dispute Major): the
+            // refundability door sits HERE in the dispute branch — AFTER
+            // the amount-freeze check and the executed-reconciled answer
+            // (a fully-refunded payment IS the synced terminal truth of an
+            // EXECUTED operation; refusing it first would leave the dispute
+            // forever unable to complete its own resolution) and BEFORE the
+            // freeze and the provider: no durable attempt is journaled on
+            // an un-captured payment, exactly the round-10 protection — just
+            // ordered after the one answer that must survive the door.
+            requireRefundable(payment);
             // The cap validation runs BEFORE the freeze (review round 2):
             // the effective amount — the frozen one on a retry, the
             // request's own on a first submission — must be refundable
@@ -1342,10 +1386,37 @@ public class PaymentsService implements PaymentsSpi {
         if (channel == null || intent.getPspIntentId() == null) {
             return RemoteRefundOutcome.NO_CHANNEL;
         }
+        // F-001 follow-up rounds 10-11 (the early-refund Major, the general
+        // belt): refundThroughChannel carries the refundability door for
+        // EVERY path — the dispute branch owns its own door (ordered after
+        // the executed-reconciled answer, before the freeze), and every
+        // other caller (the admin/return paths and refundFully's listeners)
+        // is guarded HERE, before any journaling or provider call. The
+        // auto-refund listeners only ever refund captured intents (the S12
+        // cancellation map refunds SUCCEEDED/PARTIALLY_REFUNDED; the
+        // abandonment pays after payment_intent.succeeded), so this guard
+        // never trips on their paths; it exists so the door is impossible to
+        // bypass, never to change the listeners' behavior.
+        requireRefundable(payment);
         String idempotencyKey = idempotencyScope != null
                 ? idempotencyScope.idempotencyKey(payment.getId(), amountCents)
                 : refundIdempotencyKey(
                         payment.getId(), payment.getRefundedAmountCents(), amountCents);
+        // F-001 follow-up (CodeRabbit round 8, the partial-failure Major): the
+        // durable ATTEMPT record — committed in its own REQUIRES_NEW
+        // transaction BEFORE the provider call, so it survives the rollback
+        // window where the remote refund executed while every local write
+        // (the intent marks, the books) died. The dispute path already froze
+        // its row in the pre-check above (the same key — find-or-create is a
+        // no-op there); every OTHER scope now records the same durable
+        // attempt. The fulfillment gate's locked captured-read
+        // (isOrderPaymentCapturedForUpdate) consults this journal: while any
+        // attempt's refund is NOT reflected in the local books — pending at
+        // the provider, executed remotely but rolled back locally — the gate
+        // keeps answering "not captured" (fail-closed until the
+        // charge.refunded sync or a retried submission lands the truth).
+        refundOperationJournal.ensureSubmitted(idempotencyKey, payment.getId(), amountCents,
+                payment.getRefundedAmountCents());
         PspChannel.RemoteRefund remote = channel.createRemoteRefund(
                 intent.getPspIntentId(), amountCents, idempotencyKey);
         if ("pending".equals(remote.status())) {
@@ -1355,18 +1426,35 @@ public class PaymentsService implements PaymentsSpi {
             return RemoteRefundOutcome.PENDING_AT_PROVIDER;
         }
         if (!"succeeded".equals(remote.status())) {
+            // F-001 follow-up round 11 (CodeRabbit, the non-final-status
+            // Major): only the provider's TERMINAL failure statuses are a
+            // definitive rejection — failed and canceled (the money will
+            // never move under this key). Any OTHER named status —
+            // requires_action above all, or any status this channel version
+            // does not know — is NOT final: the provider may still complete
+            // the refund later (requires_action resolves into a real refund
+            // once the action lands), so the attempt row stays SUBMITTED
+            // and the fulfillment gate keeps refusing until the
+            // charge.refunded sync or a retried submission settles the
+            // truth. Recording a non-final status as REJECTED would hand
+            // the stale free pass to a refund that later completes — the
+            // exact inversion of the fail-closed posture.
+            if ("failed".equals(remote.status()) || "canceled".equals(remote.status())) {
+                refundOperationJournal.markRejected(idempotencyKey);
+            }
             throw new ConflictException("Remote refund " + remote.refundId() + " for payment "
                     + payment.getId() + " returned status '" + remote.status()
                     + "' — no local refund state changed");
         }
         applyRemoteRefund(payment, intent, remote.refundedTotalCents());
-        if (idempotencyScope != null && "dispute".equals(idempotencyScope.kind())) {
-            // The journal's EXECUTED record — the durable local identity of
-            // the remote refund, outliving the provider's 24-hour
-            // idempotency-record retention (its own transaction commits it
-            // even if this caller's transaction rolls back afterwards).
-            refundOperationJournal.markExecuted(idempotencyKey, remote.refundId());
-        }
+        // The journal's EXECUTED record — the durable local identity of the
+        // remote refund, outliving the provider's 24-hour idempotency-record
+        // retention (its own transaction commits it even if this caller's
+        // transaction rolls back afterwards). CodeRabbit round 8: widened
+        // from the dispute scope to EVERY scope — the attempt journal is the
+        // fulfillment gate's second truth, and the remote refund's identity
+        // is not dispute-specific.
+        refundOperationJournal.markExecuted(idempotencyKey, remote.refundId());
         return RemoteRefundOutcome.SYNCED;
     }
 
@@ -1375,6 +1463,26 @@ public class PaymentsService implements PaymentsSpi {
         NO_CHANNEL,
         PENDING_AT_PROVIDER,
         SYNCED
+    }
+
+    /**
+     * F-001 follow-up round 10 (CodeRabbit, the early-refund Major): the
+     * refundable family — the states after capture and before terminal.
+     * COMPLETED (the capture landed, nothing refunded yet) and
+     * PARTIALLY_REFUNDED (captured, partially refunded — the RMA partial
+     * and dispute-amount refunds ride this state). PENDING is pre-capture
+     * (a refund requested between processIntent and the capture — nothing
+     * to refund at the provider); FAILED never captured; REFUNDED is
+     * already fully refunded (the listener maps' own no-op contract). A
+     * refusal here journals nothing and calls no provider — the honest
+     * "not refundable" before any durable attempt exists.
+     */
+    private static void requireRefundable(Payment payment) {
+        if (payment.getStatus() != PaymentStatus.COMPLETED
+                && payment.getStatus() != PaymentStatus.PARTIALLY_REFUNDED) {
+            throw new ConflictException("The payment " + payment.getId() + " is not refundable (status "
+                    + payment.getStatus() + ") — nothing captured to refund at the provider");
+        }
     }
 
     private void refundFully(PaymentIntent intent) {
