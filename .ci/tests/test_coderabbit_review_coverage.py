@@ -390,6 +390,7 @@ class RunClient:
         self._manifests = manifests or {}
         self._merge_bases = merge_bases or {}
         self._comments = comments or {}
+        self._commits = {}
         self.calls = []
 
     def pull(self, number):
@@ -405,6 +406,10 @@ class RunClient:
     def issue_comments(self, number):
         self.calls.append(("issue_comments", number))
         return self._comments.get(number, [])
+
+    def commit(self, sha, source_repo=None):
+        self.calls.append(("commit", sha))
+        return self._commits.get(sha, {"commit": {"committer": {"date": "2026-12-12T10:00:00Z"}}})
 
     def tree(self, sha, source_repo=None):
         self.calls.append(("tree", sha))
@@ -686,6 +691,7 @@ class RunPathTests(ManifestTests):
         app_comment = {
             "id": 77, "user": {"login": gate.BOT},
             "created_at": "2026-12-12T17:25:36Z",
+            "updated_at": "2026-12-12T17:25:36Z",
             "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
                      "<details><summary><strong>Files selected for processing: 2</strong></summary>\n"
                      "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n* " + BT2 + "src/B.java" + BT2 +
@@ -715,6 +721,56 @@ class RunPathTests(ManifestTests):
         result = self.run_gate(client)
         self.assertIsNone(result)
         self.assertIn(("issue_comments", 50), client.calls)
+
+    def test_previous_head_declaration_comment_rejected(self):
+        """CodeRabbit review on #868, adopted: a bot declaration comment from
+        a PREVIOUS head must not count for the current head even if the file
+        names match — the lower bound is the head commit's push time, and the
+        binding uses max(created_at, updated_at) so a comment the app reused
+        and UPDATED inside this round still counts (measured on #868: the
+        summary comment is edited as the review lands)."""
+        small = ["src/A.java", "src/B.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z", "body": "",
+        }
+        stale_round_comment = {
+            "id": 76, "user": {"login": gate.BOT},
+            "created_at": "2026-12-11T09:00:00Z",
+            "updated_at": "2026-12-11T09:00:30Z",
+            "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
+                     "<details><summary><strong>Files selected for processing: 2</strong></summary>\n"
+                     "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n* " + BT2 + "src/B.java" + BT2 +
+                     "\n</dd></dl></details>"),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        reused_and_updated_comment = {
+            "id": 77, "user": {"login": gate.BOT},
+            "created_at": "2026-12-11T09:00:00Z",
+            "updated_at": "2026-12-12T17:30:00Z",
+            "body": stale_round_comment["body"],
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        base = {path: (path + "-base", "100644", "blob") for path in small}
+        head = {path: (path + "-head", "100644", "blob") for path in small}
+        trees = {
+            "mb-1": base, self.trusted_base: dict(base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+            "head-A": head, "shard-head-A": head,
+        }
+        files = {50: [{"filename": path} for path in small],
+                 51: [{"filename": path} for path in small]}
+        # head-A pushed at 17:24:53Z (measured #867 shape)
+        def make_client(comments):
+            client = self.client(
+                pulls={50: self.candidate_pull, 51: self.shard_pull},
+                reviews={50: [approval], 51: [self.shard_review]},
+                files=files, trees=trees, manifests={}, comments={50: comments})
+            client._commits["head-A"] = {"commit": {"committer": {"date": "2026-12-12T17:24:53Z"}}}
+            return client
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(make_client([stale_round_comment]))
+        # same comment, reused and UPDATED inside this head's round → accepted
+        self.assertIsNone(self.run_gate(make_client([reused_and_updated_comment])))
 
     def test_human_comment_mimicking_declaration_still_fails(self):
         """A human comment quoting the declaration header must never pass —

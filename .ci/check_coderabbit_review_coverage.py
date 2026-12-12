@@ -113,6 +113,10 @@ class GitHub:
     def pull(self, number):
         return self.get(f"/pulls/{number}")
 
+    def commit(self, sha, source_repo=None):
+        root = self.repo_root(source_repo)
+        return self.get_from(root, f"/commits/{sha}")
+
     def files(self, number):
         return self.pages(f"/pulls/{number}/files")
 
@@ -296,7 +300,24 @@ def declaring_review(reviews, sha, login, states):
     return None, None
 
 
-def declaring_bot_comment(comments, reviews, sha, login):
+def _head_pushed_at(client, head_sha, candidate):
+    """The head commit's committer timestamp, the provable lower bound.
+
+    The REST commit object carries it from the same source of truth the
+    merge-base and tree comparisons use. It is missing only when the head
+    repository is unavailable — and then declaring_bot_comment fails
+    closed anyway.
+    """
+    try:
+        head_repo = (candidate.get("head") or {}).get("repo") or {}
+        commit = client.commit(head_sha, source_repo=head_repo.get("full_name"))
+        stamp = ((commit.get("commit") or {}).get("committer") or {}).get("date")
+        return stamp or None
+    except GateError:
+        return None
+
+
+def declaring_bot_comment(comments, reviews, sha, login, head_pushed_at=None):
     """Newest CodeRabbit APPLICATION summary comment carrying the declaration.
 
     Measured provider drift (2026-12-12, PR #867 and PR #860): CodeRabbit now
@@ -325,17 +346,20 @@ def declaring_bot_comment(comments, reviews, sha, login):
        ``coderabbit-ai-generated`` — CodeRabbit documents its own comments
        with this marker, and it is absent from human-authored imitations.
     3. The comment must be chronologically bound to the CURRENT head's
-       review round: submitted at-or-after the newest good-state review on
-       the head MINUS the round window (the measured provider sequence posts
-       the summary seconds after the acknowledgement and minutes before the
-       verdict review object), and strictly before any NEWER review by the
-       same bot. Concretely: ``acknowledged <= comment <= verdict`` cannot be
-       enforced without the acknowledgement, so the enforced envelope is
-       [head push time, newest bot review on the head] — the comment must
-       fall inside the head's own review round, never before the head
-       existed (that would read a previous head's declaration onto this
-       head) and never after the verdict (a later bot comment describes a
-       later round).
+       review round on BOTH sides. Upper bound: never newer than the newest
+       bot review on the head (a later bot comment describes a later
+       round). Lower bound (CodeRabbit review on #868, adopted): a comment
+       that predates the head's own push time declares a PREVIOUS head's
+       review round — accepting it on this head would count files by name
+       while the content under those names belongs to the old head. The
+       lower bound uses ``max(created_at, updated_at)``: the app reuses
+       and UPDATES its summary comment per round (measured on #868: the
+       19:16:49Z summary grew from 3507 to 9006 bytes as the review
+       landed), so a comment CREATED before the push but UPDATED inside
+       the round is the current round's declaration, while a comment
+       neither created nor updated since before the push is provably
+       stale. When the caller cannot supply the head push time the
+       function fails closed and returns None.
     4. The verdict itself still comes ONLY from the review objects — the
        caller already enforces ``latest_review`` in GOOD_STATES before this
        fallback runs. A CHANGES_REQUESTED or DISMISSED newest review on the
@@ -345,6 +369,10 @@ def declaring_bot_comment(comments, reviews, sha, login):
     Returns ``(comment, selected_paths)`` or ``(None, None)``; the caller
     fails closed on ``None``.
     """
+    if not head_pushed_at:
+        # No provable lower bound — fail closed rather than accept a
+        # possibly previous-head declaration (CodeRabbit review on #868).
+        return None, None
     marker = "coderabbit-ai-generated"
     head_reviews = [item for item in reviews
                     if (item.get("user") or {}).get("login") == login
@@ -364,9 +392,11 @@ def declaring_bot_comment(comments, reviews, sha, login):
         if marker not in body or not declares_processed_files(body):
             continue
         created = item.get("created_at") or ""
-        if created > newest_review_time:
+        updated = item.get("updated_at") or ""
+        effective = max(created, updated)
+        if effective < head_pushed_at or effective > newest_review_time:
             continue
-        candidates.append((created, item, body))
+        candidates.append((effective, item, body))
     if not candidates:
         return None, None
     # Newest declaration wins; a MALFORMED declaration (header without a
@@ -580,7 +610,8 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             # the comment only supplies the declaration, under the identity
             # and chronology rules documented on declaring_bot_comment.
             comment, selected = declaring_bot_comment(
-                client.issue_comments(number), candidate_reviews, head_sha, BOT)
+                client.issue_comments(number), candidate_reviews, head_sha, BOT,
+                head_pushed_at=_head_pushed_at(client, head_sha, candidate))
             if comment is not None:
                 review, declaration_source = comment, "CodeRabbit app comment"
         need(review is not None,
