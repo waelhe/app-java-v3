@@ -113,11 +113,18 @@ class GitHub:
     def pull(self, number):
         return self.get(f"/pulls/{number}")
 
+    def commit(self, sha, source_repo=None):
+        root = self.repo_root(source_repo)
+        return self.get_from(root, f"/commits/{sha}")
+
     def files(self, number):
         return self.pages(f"/pulls/{number}/files")
 
     def reviews(self, number):
         return self.pages(f"/pulls/{number}/reviews")
+
+    def issue_comments(self, number):
+        return self.pages(f"/issues/{number}/comments")
 
     def tree(self, sha, source_repo=None):
         root = self.repo_root(source_repo)
@@ -291,6 +298,132 @@ def declaring_review(reviews, sha, login, states):
                           reverse=True):
         return item, processed_files(item.get("body", ""))
     return None, None
+
+
+def _head_pushed_at(client, head_sha, candidate):
+    """The head commit's committer timestamp, the provable lower bound.
+
+    The REST commit object carries it from the same source of truth the
+    merge-base and tree comparisons use. It is missing only when the head
+    repository is unavailable — and then declaring_bot_comment fails
+    closed anyway.
+    """
+    try:
+        head_repo = (candidate.get("head") or {}).get("repo") or {}
+        commit = client.commit(head_sha, source_repo=head_repo.get("full_name"))
+        stamp = ((commit.get("commit") or {}).get("committer") or {}).get("date")
+        return stamp or None
+    except GateError:
+        return None
+
+
+def declaring_bot_comment(comments, reviews, sha, login, head_pushed_at=None):
+    """Newest CodeRabbit APPLICATION summary comment carrying the declaration.
+
+    Measured provider drift (2026-12-12, PR #867 and PR #860): CodeRabbit now
+    publishes the substantive review — the one whose body used to carry
+    ``Files selected for processing: N`` — as a standalone ISSUE comment
+    authored by the coderabbitai GitHub App, then completes the round with an
+    empty-bodied APPROVED review object on the same head (comment
+    7656450996 at 17:25:36Z between the 17:25:30Z acknowledgement and the
+    18:15:13Z APPROVED review 6314581485, all on head 1d22b612). The body of
+    the review object asserts nothing, so ``declaring_review`` alone can no
+    longer find coverage evidence on this provider shape — every clean PR
+    measured that day failed the verifier with "a bare empty-bodied approval
+    is not coverage evidence" while the bot's explicit declaration sat one
+    REST table away.
+
+    Fail-closed binding rules for accepting a comment as the declaration:
+
+    1. The comment must be authored by the SAME bot login that authors the
+       verdict reviews, AND published through the official CodeRabbit GitHub
+       App (``performed_via_github_app.slug == "coderabbitai"``) — the same
+       identity dimension CodeRabbit itself authenticates with. A human
+       comment quoting the header (measured: the #860 status comment at
+       18:16:30Z embeds the phrase "Files selected for processing") must NOT
+       count: app attribution cannot be obtained by a repository user.
+    2. The comment body must carry the auto-generated marker
+       ``coderabbit-ai-generated`` — CodeRabbit documents its own comments
+       with this marker, and it is absent from human-authored imitations.
+    3. The comment must be chronologically bound to the CURRENT head's
+       review round on BOTH sides. Upper bound: never newer than the newest
+       bot review on the head (a later bot comment describes a later
+       round). Lower bound (CodeRabbit review on #868, adopted): a comment
+       that predates the head's own push time declares a PREVIOUS head's
+       review round — accepting it on this head would count files by name
+       while the content under those names belongs to the old head. The
+       lower bound uses ``max(created_at, updated_at)``: the app reuses
+       and UPDATES its summary comment per round (measured on #868: the
+       19:16:49Z summary grew from 3507 to 9006 bytes as the review
+       landed), so a comment CREATED before the push but UPDATED inside
+       the round is the current round's declaration, while a comment
+       neither created nor updated since before the push is provably
+       stale. When the caller cannot supply the head push time the
+       function fails closed and returns None.
+    4. The verdict itself still comes ONLY from the review objects — the
+       caller already enforces ``latest_review`` in GOOD_STATES before this
+       fallback runs. A CHANGES_REQUESTED or DISMISSED newest review on the
+       head keeps failing exactly as before; this function only supplies
+       the DECLARATION, never the verdict.
+
+    Returns ``(comment, selected_paths)`` or ``(None, None)``; the caller
+    fails closed on ``None``.
+    """
+    if not head_pushed_at:
+        # No provable lower bound — fail closed rather than accept a
+        # possibly previous-head declaration (CodeRabbit review on #868).
+        return None, None
+    marker = "coderabbit-ai-generated"
+    head_reviews = [item for item in reviews
+                    if (item.get("user") or {}).get("login") == login
+                    and item.get("commit_id") == sha
+                    and item.get("state") != "PENDING"]
+    if not head_reviews:
+        return None, None
+    # Upper bound (CodeRabbit round on #868, Minor finding, adopted): the
+    # declaration must not predate the NEWEST blocking (CHANGES_REQUESTED or
+    # DISMISSED) review on this head — the documented PR #842 decision holds
+    # for comment declarations exactly as it holds for review bodies: a
+    # declaration that predates a request for changes describes the files as
+    # they stood when changes were requested, and a later empty approval
+    # must not resurrect it. A comment the app reuses and UPDATES after the
+    # newest blocking review is this round's fresh declaration and stays
+    # acceptable; that freshness rule is the same one declaring_review
+    # enforces by taking the newest declaration only.
+    blocking_times = [item.get("submitted_at") or "" for item in head_reviews
+                      if item.get("state") not in GOOD_STATES]
+    newest_blocking = max(blocking_times) if blocking_times else ""
+    newest_review_time = max(item.get("submitted_at") or "" for item in head_reviews)
+    candidates = []
+    for item in comments:
+        if (item.get("user") or {}).get("login") != login:
+            continue
+        app = item.get("performed_via_github_app") or {}
+        if app.get("slug") != "coderabbitai":
+            continue
+        body = item.get("body") or ""
+        if marker not in body or not declares_processed_files(body):
+            continue
+        created = item.get("created_at") or ""
+        updated = item.get("updated_at") or ""
+        effective = max(created, updated)
+        if effective < head_pushed_at or effective > newest_review_time:
+            continue
+        if newest_blocking and effective < newest_blocking:
+            # The declaration predates the newest request-for-changes on
+            # this head — the PR #842 decision rejects it (CodeRabbit
+            # round on #868, Minor finding).
+            continue
+        candidates.append((effective, item, body))
+    if not candidates:
+        return None, None
+    # Newest declaration wins; a MALFORMED declaration (header without a
+    # parseable list) still reaches processed_files and raises — never
+    # papered over by falling back to an older comment (same posture as
+    # declaring_review's tie handling, round 12).
+    candidates.sort(key=lambda triple: (triple[0], triple[1].get("id") or 0))
+    _, comment, body = candidates[-1]
+    return comment, processed_files(body)
 
 
 def exact_review(reviews, review_id, sha, login, states):
@@ -485,6 +618,20 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
              f"latest CodeRabbit review on head {head_sha} is {newest.get('state')}; "
              "coverage requires a good verdict")
         review, selected = declaring_review(candidate_reviews, head_sha, BOT, GOOD_STATES)
+        declaration_source = "review body"
+        if review is None:
+            # Provider drift fallback (measured 2026-12-12 on #867/#860, see
+            # declaring_bot_comment): the newest provider shape posts the
+            # substantive declaration as a CodeRabbit App issue comment and
+            # an empty-bodied APPROVED review object. The verdict gate above
+            # already ran (GOOD_STATES enforced from the review objects);
+            # the comment only supplies the declaration, under the identity
+            # and chronology rules documented on declaring_bot_comment.
+            comment, selected = declaring_bot_comment(
+                client.issue_comments(number), candidate_reviews, head_sha, BOT,
+                head_pushed_at=_head_pushed_at(client, head_sha, candidate))
+            if comment is not None:
+                review, declaration_source = comment, "CodeRabbit app comment"
         need(review is not None,
              "no CodeRabbit review on the current candidate head declares its processed-file list "
              "(a bare empty-bodied approval is not coverage evidence)")
@@ -497,7 +644,8 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         need(direct <= set(candidate_changes),
              f"candidate CodeRabbit review lists paths outside its diff: {sorted(direct-set(candidate_changes))}")
         if direct == set(candidate_changes):
-            print(f"PASS — all {len(candidate_changes)} changed paths are listed in CodeRabbit review {review['id']}.")
+            print(f"PASS — all {len(candidate_changes)} changed paths are listed in CodeRabbit review "
+                  f"{review['id']} (declaration source: {declaration_source}).")
             return
     else:
         print(f"Oversized candidate: {len(candidate_changes)} changed paths exceed the {MAX_FILES}-file "
