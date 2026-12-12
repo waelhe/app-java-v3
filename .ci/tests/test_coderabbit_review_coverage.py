@@ -382,13 +382,14 @@ class MergeBaseTests(unittest.TestCase):
 class RunClient:
     """In-memory GitHub client for gate.run() integration tests."""
 
-    def __init__(self, pulls=None, files=None, reviews=None, trees=None, manifests=None, merge_bases=None):
+    def __init__(self, pulls=None, files=None, reviews=None, trees=None, manifests=None, merge_bases=None, comments=None):
         self._pulls = pulls or {}
         self._files = files or {}
         self._reviews = reviews or {}
         self._trees = trees or {}
         self._manifests = manifests or {}
         self._merge_bases = merge_bases or {}
+        self._comments = comments or {}
         self.calls = []
 
     def pull(self, number):
@@ -400,6 +401,10 @@ class RunClient:
 
     def reviews(self, number):
         return self._reviews[number]
+
+    def issue_comments(self, number):
+        self.calls.append(("issue_comments", number))
+        return self._comments.get(number, [])
 
     def tree(self, sha, source_repo=None):
         self.calls.append(("tree", sha))
@@ -498,6 +503,7 @@ class RunPathTests(ManifestTests):
             }),
             manifests=overrides.get("manifests", {(MANIFEST_PATH, "head-A"): self.manifest}),
             merge_bases=overrides.get("merge_bases", self.merge_bases),
+            comments=overrides.get("comments", {}),
         )
 
     def run_gate(self, client):
@@ -663,6 +669,82 @@ class RunPathTests(ManifestTests):
                 "head-A": head, "shard-head-A": head,
             },
             manifests={},
+        )
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(client)
+
+    def test_app_comment_declaration_with_empty_approval_passes(self):
+        """The measured provider drift (2026-12-12, #867): the substantive
+        declaration arrives as a coderabbitai-App issue comment and the review
+        object is an empty-bodied APPROVED. The declaration must be accepted
+        through declaring_bot_comment and full coverage verified."""
+        small = ["src/A.java", "src/B.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z", "body": "",
+        }
+        app_comment = {
+            "id": 77, "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T17:25:36Z",
+            "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
+                     "<details><summary><strong>Files selected for processing: 2</strong></summary>\n"
+                     "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n* " + BT2 + "src/B.java" + BT2 +
+                     "\n</dd></dl></details>"),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        human_mimic = {
+            "id": 78, "user": {"login": "waelhe"},
+            "created_at": "2026-12-12T18:16:30Z",
+            "body": "تحديث حالة يحاكي «Files selected for processing» من مستخدم — يجب ألا يُقبل",
+            "performed_via_github_app": None,
+        }
+        base = {path: (path + "-base", "100644", "blob") for path in small}
+        head = {path: (path + "-head", "100644", "blob") for path in small}
+        client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": path} for path in small],
+                   51: [{"filename": path} for path in small]},
+            trees={
+                "mb-1": base, self.trusted_base: dict(base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": head, "shard-head-A": head,
+            },
+            manifests={},
+            comments={50: [app_comment, human_mimic]},
+        )
+        result = self.run_gate(client)
+        self.assertIsNone(result)
+        self.assertIn(("issue_comments", 50), client.calls)
+
+    def test_human_comment_mimicking_declaration_still_fails(self):
+        """A human comment quoting the declaration header must never pass —
+        measured on #860 (status comment 18:16:30Z embeds the phrase)."""
+        small = ["src/A.java", "src/B.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z", "body": "",
+        }
+        human_mimic = {
+            "id": 78, "user": {"login": "waelhe"},
+            "created_at": "2026-12-12T18:16:30Z",
+            "body": ("Files selected for processing: 2</strong></summary>\n<dl><dd>\n"
+                     "* " + BT2 + "src/A.java" + BT2 + "\n* " + BT2 + "src/B.java" + BT2 +
+                     "\n</dd></dl></details>"),
+            "performed_via_github_app": None,
+        }
+        base = {path: (path + "-base", "100644", "blob") for path in small}
+        head = {path: (path + "-head", "100644", "blob") for path in small}
+        client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": path} for path in small],
+                   51: [{"filename": path} for path in small]},
+            trees={
+                "mb-1": base, self.trusted_base: dict(base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": head, "shard-head-A": head,
+            },
+            manifests={},
+            comments={50: [human_mimic]},
         )
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(client)

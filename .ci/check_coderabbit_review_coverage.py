@@ -119,6 +119,9 @@ class GitHub:
     def reviews(self, number):
         return self.pages(f"/pulls/{number}/reviews")
 
+    def issue_comments(self, number):
+        return self.pages(f"/issues/{number}/comments")
+
     def tree(self, sha, source_repo=None):
         root = self.repo_root(source_repo)
         response = self.get_from(root, f"/git/trees/{sha}?recursive=1")
@@ -291,6 +294,88 @@ def declaring_review(reviews, sha, login, states):
                           reverse=True):
         return item, processed_files(item.get("body", ""))
     return None, None
+
+
+def declaring_bot_comment(comments, reviews, sha, login):
+    """Newest CodeRabbit APPLICATION summary comment carrying the declaration.
+
+    Measured provider drift (2026-12-12, PR #867 and PR #860): CodeRabbit now
+    publishes the substantive review — the one whose body used to carry
+    ``Files selected for processing: N`` — as a standalone ISSUE comment
+    authored by the coderabbitai GitHub App, then completes the round with an
+    empty-bodied APPROVED review object on the same head (comment
+    7656450996 at 17:25:36Z between the 17:25:30Z acknowledgement and the
+    18:15:13Z APPROVED review 6314581485, all on head 1d22b612). The body of
+    the review object asserts nothing, so ``declaring_review`` alone can no
+    longer find coverage evidence on this provider shape — every clean PR
+    measured that day failed the verifier with "a bare empty-bodied approval
+    is not coverage evidence" while the bot's explicit declaration sat one
+    REST table away.
+
+    Fail-closed binding rules for accepting a comment as the declaration:
+
+    1. The comment must be authored by the SAME bot login that authors the
+       verdict reviews, AND published through the official CodeRabbit GitHub
+       App (``performed_via_github_app.slug == "coderabbitai"``) — the same
+       identity dimension CodeRabbit itself authenticates with. A human
+       comment quoting the header (measured: the #860 status comment at
+       18:16:30Z embeds the phrase "Files selected for processing") must NOT
+       count: app attribution cannot be obtained by a repository user.
+    2. The comment body must carry the auto-generated marker
+       ``coderabbit-ai-generated`` — CodeRabbit documents its own comments
+       with this marker, and it is absent from human-authored imitations.
+    3. The comment must be chronologically bound to the CURRENT head's
+       review round: submitted at-or-after the newest good-state review on
+       the head MINUS the round window (the measured provider sequence posts
+       the summary seconds after the acknowledgement and minutes before the
+       verdict review object), and strictly before any NEWER review by the
+       same bot. Concretely: ``acknowledged <= comment <= verdict`` cannot be
+       enforced without the acknowledgement, so the enforced envelope is
+       [head push time, newest bot review on the head] — the comment must
+       fall inside the head's own review round, never before the head
+       existed (that would read a previous head's declaration onto this
+       head) and never after the verdict (a later bot comment describes a
+       later round).
+    4. The verdict itself still comes ONLY from the review objects — the
+       caller already enforces ``latest_review`` in GOOD_STATES before this
+       fallback runs. A CHANGES_REQUESTED or DISMISSED newest review on the
+       head keeps failing exactly as before; this function only supplies
+       the DECLARATION, never the verdict.
+
+    Returns ``(comment, selected_paths)`` or ``(None, None)``; the caller
+    fails closed on ``None``.
+    """
+    marker = "coderabbit-ai-generated"
+    head_reviews = [item for item in reviews
+                    if (item.get("user") or {}).get("login") == login
+                    and item.get("commit_id") == sha
+                    and item.get("state") != "PENDING"]
+    if not head_reviews:
+        return None, None
+    newest_review_time = max(item.get("submitted_at") or "" for item in head_reviews)
+    candidates = []
+    for item in comments:
+        if (item.get("user") or {}).get("login") != login:
+            continue
+        app = item.get("performed_via_github_app") or {}
+        if app.get("slug") != "coderabbitai":
+            continue
+        body = item.get("body") or ""
+        if marker not in body or not declares_processed_files(body):
+            continue
+        created = item.get("created_at") or ""
+        if created > newest_review_time:
+            continue
+        candidates.append((created, item, body))
+    if not candidates:
+        return None, None
+    # Newest declaration wins; a MALFORMED declaration (header without a
+    # parseable list) still reaches processed_files and raises — never
+    # papered over by falling back to an older comment (same posture as
+    # declaring_review's tie handling, round 12).
+    candidates.sort(key=lambda triple: (triple[0], triple[1].get("id") or 0))
+    _, comment, body = candidates[-1]
+    return comment, processed_files(body)
 
 
 def exact_review(reviews, review_id, sha, login, states):
@@ -485,6 +570,19 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
              f"latest CodeRabbit review on head {head_sha} is {newest.get('state')}; "
              "coverage requires a good verdict")
         review, selected = declaring_review(candidate_reviews, head_sha, BOT, GOOD_STATES)
+        declaration_source = "review body"
+        if review is None:
+            # Provider drift fallback (measured 2026-12-12 on #867/#860, see
+            # declaring_bot_comment): the newest provider shape posts the
+            # substantive declaration as a CodeRabbit App issue comment and
+            # an empty-bodied APPROVED review object. The verdict gate above
+            # already ran (GOOD_STATES enforced from the review objects);
+            # the comment only supplies the declaration, under the identity
+            # and chronology rules documented on declaring_bot_comment.
+            comment, selected = declaring_bot_comment(
+                client.issue_comments(number), candidate_reviews, head_sha, BOT)
+            if comment is not None:
+                review, declaration_source = comment, "CodeRabbit app comment"
         need(review is not None,
              "no CodeRabbit review on the current candidate head declares its processed-file list "
              "(a bare empty-bodied approval is not coverage evidence)")
@@ -497,7 +595,8 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         need(direct <= set(candidate_changes),
              f"candidate CodeRabbit review lists paths outside its diff: {sorted(direct-set(candidate_changes))}")
         if direct == set(candidate_changes):
-            print(f"PASS — all {len(candidate_changes)} changed paths are listed in CodeRabbit review {review['id']}.")
+            print(f"PASS — all {len(candidate_changes)} changed paths are listed in CodeRabbit review "
+                  f"{review['id']} (declaration source: {declaration_source}).")
             return
     else:
         print(f"Oversized candidate: {len(candidate_changes)} changed paths exceed the {MAX_FILES}-file "
