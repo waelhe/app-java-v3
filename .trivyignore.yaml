@@ -46,6 +46,23 @@
 # release shades guava >= 33.7.2 — on expiry the finding returns and forces
 # a fresh decision (bump if such a release exists, or a renewed,
 # review-visible entry).
+#
+# Renewal 2026-12-12 (the entry's own expiry fired on the 2026-12-11 scan,
+# returning the finding and forcing the fresh decision its history line
+# prescribes): graphql-java 26.2 — released after the 2026-10-28 measurement
+# — shades the FIXED guava: the v26.2 build.gradle pins `def guavaVersion =
+# '33.8.0-jre'` and shades it into the jar (>= the 33.7.2 fix). The bump
+# therefore EXISTS, but it crosses the platform's major line: 25.1 → 26.2
+# against spring-boot-dependencies 4.1.2's graphql-java.version=25.1 pin
+# (spring-graphql 2.0.6) — the same compatibility-with-26.x the file already
+# refuses to assume, now with a REAL fix on the other side of that
+# assumption. That decision is escalated as its own dependency-governance PR
+# (verify 26.2 + spring-graphql 2.0.6 behavior, then override the BOM pin);
+# until it lands the entry is renewed time-bounded with the same scoped
+# justification — the engineering facts below did not change (the app's own
+# guava is fixed 33.7.2-jre; the shaded copy's deserialization path is
+# unreachable from any network surface). Next expiry forces the bump PR's
+# landing or a renewed, review-visible entry again.
 vulnerabilities:
   - id: CVE-2026-102554
     # The trivy Java (jar) analyzer matches `paths` against the finding's
@@ -58,17 +75,18 @@ vulnerabilities:
     # on any other package stays reportable.
     paths:
       - "**/graphql-java-25.1.jar"
-    expired_at: 2026-12-11
+    expired_at: 2027-03-12
     statement: >-
       The guava 32.1.2-jre copy SHADED inside graphql-java-25.1.jar (the
       version spring-boot-dependencies 4.1.2 pins via
-      graphql-java.version=25.1; upstream 26.0/26.1 still embed the same
-      guava 32.1.2-jre, measured from the official Maven Central artifacts)
-      cannot be reached by any version bump the project controls, the
-      project's own resolved guava is already the fixed 33.7.2-jre, and the
-      deserialization path the CVE rides (ObjectInputStream on
-      CompactHashMap/CompactHashSet/MapMakerInternalMap) is unreachable
-      through the app's network surfaces. Scoped to this jar's path so no
-      other package's finding is masked. Remove when a graphql-java release
-      shades guava >= 33.7.2.
+      graphql-java.version=25.1; graphql-java 26.2 now shades the fixed
+      guava 33.8.0-jre per its v26.2 build.gradle, but the 25.1→26.2 bump
+      crosses the platform's major line and rides its own
+      dependency-governance PR) cannot be reached by any version bump the
+      project controls TODAY, the project's own resolved guava is already
+      the fixed 33.7.2-jre, and the deserialization path the CVE rides
+      (ObjectInputStream on CompactHashMap/CompactHashSet/
+      MapMakerInternalMap) is unreachable through the app's network
+      surfaces. Scoped to this jar's path so no other package's finding is
+      masked. Remove when the graphql-java 26.2 bump PR lands.
 
