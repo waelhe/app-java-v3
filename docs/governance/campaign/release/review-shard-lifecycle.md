@@ -56,6 +56,18 @@ The earlier 2026-11-01 alignment to `1fcb6b87` (the then-current main tip after 
 
 **Execution — 2026-11-30T17:50Z (the zero-overlap re-cut landed):** shard 06 (#811) was re-cut at `1c8cbbaa3` (force-with-lease from `777f0b49d9`): the ten doubly-carried paths were removed from THAT shard alone — `.github/workflows/ci.yml` and the two `docs/governance/plans/` files restored to their base blobs (kept in shards 04/01), the three `agent-handoffs` CSVs, `saleor-458-root-inventory.csv` and the three `P2` SDL files removed (kept in shards 01/04 — the base carries no such paths). Post-cut live measurement: partitions **100 / 100 / 100 / 89 / 92 / 90** — union **571 distinct paths = exactly the candidate's 571** with **zero missing, zero extra, zero overlap**, all six bases still `main@9b5e29afd0`, and per-path blobs still in sync with candidate `a57a5d238f` (measured by the same staleness tooling). The endgame is unblocked: the six shard review requests (each in its own >=75-minute window) can now be issued on the zero-overlap heads, then the manifest, then the #787 gate re-run.
 
+**Sequencing caveat (2026-12-12, review round on this PR):** the zero-overlap
+partition above was measured BEFORE this documentation PR merges into the
+candidate branch. This PR itself changes paths in shard 06's partition
+(`PROJECT_MAP.md` and this lifecycle file), so the strict order stands: merge
+this docs PR into the candidate branch FIRST, THEN re-cut shard 06 (#811) from
+the resulting candidate head and repeat the exact per-path blob comparison, and
+only THEN request the six fresh shard reviews on the zero-overlap heads, write
+the manifest from the six actual review IDs, and re-run the #787 gate. Head
+`1c8cbbaa3` is NOT review-ready until that re-cut and comparison land;
+requesting reviews before them would consume the serial review quota on a
+partition this PR invalidates.
+
 
  
 **Post-repair measurement — 2026-11-13T16:52:20Z (GitHub live):**
