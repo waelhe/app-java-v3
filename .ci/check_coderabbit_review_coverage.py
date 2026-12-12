@@ -380,6 +380,19 @@ def declaring_bot_comment(comments, reviews, sha, login, head_pushed_at=None):
                     and item.get("state") != "PENDING"]
     if not head_reviews:
         return None, None
+    # Upper bound (CodeRabbit round on #868, Minor finding, adopted): the
+    # declaration must not predate the NEWEST blocking (CHANGES_REQUESTED or
+    # DISMISSED) review on this head — the documented PR #842 decision holds
+    # for comment declarations exactly as it holds for review bodies: a
+    # declaration that predates a request for changes describes the files as
+    # they stood when changes were requested, and a later empty approval
+    # must not resurrect it. A comment the app reuses and UPDATES after the
+    # newest blocking review is this round's fresh declaration and stays
+    # acceptable; that freshness rule is the same one declaring_review
+    # enforces by taking the newest declaration only.
+    blocking_times = [item.get("submitted_at") or "" for item in head_reviews
+                      if item.get("state") not in GOOD_STATES]
+    newest_blocking = max(blocking_times) if blocking_times else ""
     newest_review_time = max(item.get("submitted_at") or "" for item in head_reviews)
     candidates = []
     for item in comments:
@@ -395,6 +408,11 @@ def declaring_bot_comment(comments, reviews, sha, login, head_pushed_at=None):
         updated = item.get("updated_at") or ""
         effective = max(created, updated)
         if effective < head_pushed_at or effective > newest_review_time:
+            continue
+        if newest_blocking and effective < newest_blocking:
+            # The declaration predates the newest request-for-changes on
+            # this head — the PR #842 decision rejects it (CodeRabbit
+            # round on #868, Minor finding).
             continue
         candidates.append((effective, item, body))
     if not candidates:

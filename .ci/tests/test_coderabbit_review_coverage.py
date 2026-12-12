@@ -772,6 +772,52 @@ class RunPathTests(ManifestTests):
         # same comment, reused and UPDATED inside this head's round → accepted
         self.assertIsNone(self.run_gate(make_client([reused_and_updated_comment])))
 
+    def test_comment_declaration_predating_changes_requested_rejected(self):
+        """CodeRabbit round on #868, Minor finding, adopted: the comment
+        declaration must not predate the newest CHANGES_REQUESTED/DISMISSED
+        review on the head — the documented PR #842 decision extends to
+        comment declarations. A comment the app UPDATED after the blocking
+        review (between it and the newest review) is this round's fresh
+        declaration and stays acceptable; one updated after the newest
+        review describes a later, unfinished round and is rejected."""
+        small = ["src/A.java"]
+        blocking = {
+            "id": 8, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T17:40:00Z",
+            "body": "changes",
+        }
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:00Z", "body": "",
+        }
+        decl = ("<details><summary><strong>Files selected for processing: 1</strong></summary>\n"
+                "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n</dd></dl></details>")
+        def bot_comment(updated):
+            return {"id": 77, "user": {"login": gate.BOT},
+                    "created_at": "2026-12-12T17:39:00Z", "updated_at": updated,
+                    "body": "<!-- coderabbit-ai-generated:v1 -->\n" + decl,
+                    "performed_via_github_app": {"slug": "coderabbitai"}}
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        trees = {"mb-1": base, self.trusted_base: dict(base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                 "head-A": head, "shard-head-A": head}
+        files = {50: [{"filename": "src/A.java"}], 51: [{"filename": "src/A.java"}]}
+        def make_client(comment):
+            client = self.client(
+                pulls={50: self.candidate_pull, 51: self.shard_pull},
+                reviews={50: [blocking, approval], 51: [self.shard_review]},
+                files=files, trees=trees, manifests={}, comments={50: [comment]})
+            client._commits["head-A"] = {"commit": {"committer": {"date": "2026-12-12T17:38:00Z"}}}
+            return client
+        # A: comment predates the blocking review → rejected (PR-842 decision)
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(make_client(bot_comment("2026-12-12T17:39:00Z")))
+        # B: comment updated between the blocking review and the newest review → accepted
+        self.assertIsNone(self.run_gate(make_client(bot_comment("2026-12-12T17:50:00Z"))))
+        # C: comment updated after the newest review (later round) → rejected
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(make_client(bot_comment("2026-12-12T18:16:30Z")))
+
     def test_human_comment_mimicking_declaration_still_fails(self):
         """A human comment quoting the declaration header must never pass —
         measured on #860 (status comment 18:16:30Z embeds the phrase)."""
