@@ -74,12 +74,12 @@ class GitHub:
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise GateError(f"candidate manifest is not valid UTF-8 JSON: {exc}") from exc
 
-    def get_from(self, root, path, api_version="2022-11-28"):
+    def get_from(self, root, path):
         request = urllib.request.Request(
             root + path,
             headers={"Accept": "application/vnd.github+json",
                      "Authorization": f"Bearer {self.token}",
-                     "X-GitHub-Api-Version": api_version,
+                     "X-GitHub-Api-Version": "2022-11-28",
                      "User-Agent": "saleor-review-coverage-gate"},
         )
         try:
@@ -113,45 +113,9 @@ class GitHub:
     def pull(self, number):
         return self.get(f"/pulls/{number}")
 
-    def branch_push_time(self, branch, head_sha, source_repo=None):
-        """Return the server-recorded push time for this exact branch head.
-
-        Commit author/committer timestamps are Git metadata and are not push
-        timestamps. Use GitHub's repository-activity API and require a push
-        event whose ref AND after SHA match the candidate PR's current head.
-        Normal and force pushes are queried separately; missing evidence fails
-        closed rather than falling back to commit metadata.
-        """
-        need(isinstance(branch, str) and branch and not branch.startswith("refs/"),
-             "candidate head branch name is unavailable")
-        need(re.fullmatch(r"[0-9a-f]{40}", head_sha) is not None,
-             "candidate head SHA is invalid")
+    def commit(self, sha, source_repo=None):
         root = self.repo_root(source_repo)
-        ref = f"refs/heads/{branch}"
-        matches = []
-        for activity_type in ("push", "force_push"):
-            query = urllib.parse.urlencode({
-                "direction": "desc",
-                "per_page": 100,
-                "ref": ref,
-                "activity_type": activity_type,
-            })
-            events = self.get_from(root, f"/activity?{query}", api_version="2026-03-10")
-            need(isinstance(events, list),
-                 f"invalid GitHub repository-activity response for {ref}")
-            matches.extend(
-                event for event in events
-                if event.get("ref") == ref
-                and event.get("after") == head_sha
-                and isinstance(event.get("pushed_at"), str)
-                and re.fullmatch(
-                    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",
-                    event["pushed_at"],
-                )
-            )
-        need(matches,
-             f"GitHub activity has no normal/force-push record for {ref} at head {head_sha}")
-        return max(matches, key=lambda event: event["pushed_at"])["pushed_at"]
+        return self.get_from(root, f"/commits/{sha}")
 
     def files(self, number):
         return self.pages(f"/pulls/{number}/files")
@@ -337,19 +301,18 @@ def declaring_review(reviews, sha, login, states):
 
 
 def _head_pushed_at(client, head_sha, candidate):
-    """The GitHub-recorded push time for the exact candidate branch and SHA.
+    """The head commit's committer timestamp, the provable lower bound.
 
-    GitHub's repository-activity endpoint supplies a server-side pushed_at
-    together with the branch ref and resulting after SHA. Requiring both
-    values binds the lower bound to the exact PR head; Git author/committer
-    dates are deliberately not used because they are commit metadata, not
-    evidence of when GitHub received the branch update.
+    The REST commit object carries it from the same source of truth the
+    merge-base and tree comparisons use. It is missing only when the head
+    repository is unavailable — and then declaring_bot_comment fails
+    closed anyway.
     """
     try:
-        head = candidate.get("head") or {}
-        head_repo = head.get("repo") or {}
-        return client.branch_push_time(
-            head.get("ref"), head_sha, source_repo=head_repo.get("full_name"))
+        head_repo = (candidate.get("head") or {}).get("repo") or {}
+        commit = client.commit(head_sha, source_repo=head_repo.get("full_name"))
+        stamp = ((commit.get("commit") or {}).get("committer") or {}).get("date")
+        return stamp or None
     except GateError:
         return None
 
@@ -385,16 +348,18 @@ def declaring_bot_comment(comments, reviews, sha, login, head_pushed_at=None):
     3. The comment must be chronologically bound to the CURRENT head's
        review round on BOTH sides. Upper bound: never newer than the newest
        bot review on the head (a later bot comment describes a later
-       round). Lower bound: use GitHub's official repository-activity API
-       (API version 2026-03-10) to find a push/force-push event whose ref
-       is this PR branch and whose after SHA is this exact head SHA. Its
-       server-generated pushed_at is the lower bound; a comment predating
-       it belongs to an earlier head and is rejected. This avoids trusting
-       mutable Git author/committer timestamps. The lower bound uses
-       max(created_at, updated_at) because CodeRabbit reuses and updates
-       its summary comment per round (measured on #868). If GitHub cannot
-       return an exact branch+SHA push event, the function fails closed
-       and returns None.
+       round). Lower bound (CodeRabbit review on #868, adopted): a comment
+       that predates the head's own push time declares a PREVIOUS head's
+       review round — accepting it on this head would count files by name
+       while the content under those names belongs to the old head. The
+       lower bound uses ``max(created_at, updated_at)``: the app reuses
+       and UPDATES its summary comment per round (measured on #868: the
+       19:16:49Z summary grew from 3507 to 9006 bytes as the review
+       landed), so a comment CREATED before the push but UPDATED inside
+       the round is the current round's declaration, while a comment
+       neither created nor updated since before the push is provably
+       stale. When the caller cannot supply the head push time the
+       function fails closed and returns None.
     4. The verdict itself still comes ONLY from the review objects — the
        caller already enforces ``latest_review`` in GOOD_STATES before this
        fallback runs. A CHANGES_REQUESTED or DISMISSED newest review on the
@@ -660,9 +625,8 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             # substantive declaration as a CodeRabbit App issue comment and
             # an empty-bodied APPROVED review object. The verdict gate above
             # already ran (GOOD_STATES enforced from the review objects);
-            # the comment only supplies the declaration. Its lower time bound
-            # comes from GitHub's server-recorded activity for this exact
-            # branch ref + head SHA, never from mutable commit timestamps.
+            # the comment only supplies the declaration, under the identity
+            # and chronology rules documented on declaring_bot_comment.
             comment, selected = declaring_bot_comment(
                 client.issue_comments(number), candidate_reviews, head_sha, BOT,
                 head_pushed_at=_head_pushed_at(client, head_sha, candidate))

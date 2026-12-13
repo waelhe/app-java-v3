@@ -534,7 +534,8 @@ class RunPathTests(ManifestTests):
         self.candidate_pull = {
             "state": "open",
             "base": {"sha": self.trusted_base, "ref": "main"},
-            "head": {"sha": "head-A", "repo": {"full_name": "example/repo"}},
+            "head": {"sha": "head-A", "ref": "review-candidate",
+                     "repo": {"full_name": "example/repo"}},
             "user": {"login": "pull-author"},
         }
         self.shard_pull = {
