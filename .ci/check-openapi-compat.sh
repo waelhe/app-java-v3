@@ -5,6 +5,10 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK_DIR="$ROOT_DIR/.ci/openapi-compat"
 mkdir -p "$WORK_DIR"
 
+# Retry only transient Maven Central HTTP 429 responses; fail immediately for
+# unrelated build errors. The retry helper is covered by the .ci unit suite.
+source "$ROOT_DIR/.ci/maven-central-retry.sh"
+
 LATEST_TAG="${OPENAPI_BASELINE_TAG:-$(git tag --sort=-creatordate | head -n1)}"
 if [[ -z "$LATEST_TAG" ]]; then
   echo "No release tag found. Skipping OpenAPI compatibility gate."
@@ -65,7 +69,8 @@ generate_spec() {
   # baseline tag can reference a valid release that a transient Central
   # response marked absent; without -U, the shared ~/.m2 cache may repeat
   # that false negative and prevent the compatibility comparison from running.
-  ./mvnw -U -q -pl marketplace-app -am clean package -DskipTests
+  run_maven_with_central_429_retry "$WORK_DIR/${label}-maven.log" \
+    ./mvnw -U -q -pl marketplace-app -am clean package -DskipTests
   java -jar marketplace-app/target/marketplace-app-*.jar >"$WORK_DIR/${label}.log" 2>&1 &
   local app_pid=$!
   trap 'kill $app_pid >/dev/null 2>&1 || true' RETURN
