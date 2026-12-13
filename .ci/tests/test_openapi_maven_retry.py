@@ -9,6 +9,13 @@ HELPER = Path(__file__).resolve().parents[1] / "maven-central-retry.sh"
 
 
 class MavenCentralRetryTests(unittest.TestCase):
+    def test_openapi_compat_entrypoint_remains_executable(self):
+        entrypoint = Path(__file__).resolve().parents[1] / "check-openapi-compat.sh"
+        self.assertTrue(
+            entrypoint.stat().st_mode & 0o111,
+            "check-openapi-compat.sh must retain its executable Git mode",
+        )
+
     def run_helper(self, fake_maven, max_attempts="3"):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
