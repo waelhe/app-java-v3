@@ -570,9 +570,8 @@ class ExpectedReviewRangeStartTests(unittest.TestCase):
         # make an otherwise valid, push-bound declaration fail closed.
         body = (
             "Reviewing files that changed from the base of the PR and between "
-            + self.merge_base + " and " + self.current_head + ".\\n"
-            + "<details><summary>Files selected for processing: 1</summary>\\n"
-            + "* " + BT + "src/A.java" + BT + "\\n</details>"
+            + self.merge_base + " and " + self.current_head + ".\n"
+            + shard_review_body(["src/A.java"])
         )
         self.assertEqual(
             gate.processed_files_for_head(body, self.current_head, expected_start),
