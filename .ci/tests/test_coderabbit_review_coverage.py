@@ -410,12 +410,14 @@ class BranchPushActivityTests(unittest.TestCase):
                     {"ref": expected_ref, "after": head,
                      "pushed_at": "2026-12-12T17:25:00Z"},
                 ]
+            if query.get("activity_type") == ["branch_creation"]:
+                return []
             self.fail("unexpected repository activity type")
 
         self.client.get_from = fake_get_from
         self.assertEqual(self.client.branch_push_time("review-candidate", head),
                          "2026-12-12T17:25:00Z")
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertTrue(all(call[2] == "2026-03-10" for call in calls))
         self.assertTrue(all(call[1]["ref"] == [expected_ref] for call in calls))
 

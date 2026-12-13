@@ -467,7 +467,7 @@ def processed_files_for_head(body, head_sha):
     return processed_files(text[selected_range.end():section_end])
 
 
-def declaring_bot_comment(comments, reviews, sha, login, head_pushed_at=None):
+def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=None):
     """Newest CodeRabbit APPLICATION summary comment carrying the declaration.
 
     Measured provider drift (2026-12-12, PR #867 and PR #860): CodeRabbit now
@@ -795,7 +795,7 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             # comes from GitHub's server-recorded activity for this exact
             # branch ref + head SHA, never from mutable commit timestamps.
             comment, selected = declaring_bot_comment(
-                client.issue_comments(number), candidate_reviews, head_sha, BOT,
+                client, client.issue_comments(number), candidate_reviews, head_sha, BOT,
                 head_pushed_at=_head_pushed_at(client, head_sha, candidate))
             if comment is not None:
                 review, declaration_source = comment, "CodeRabbit app comment"
