@@ -277,7 +277,11 @@ jobs:
           SPRING_DATA_REDIS_HOST: localhost
           SPRING_DATA_REDIS_PORT: 6379
         run: |
-          ./mvnw verify -pl marketplace-app --batch-mode \
+          # Maven 3.10.0 -UA (--update-artifacts) retries cached artifact-resolution
+          # failures. A previous shard received a cached "not found" for the
+          # published Surefire 3.5.6 provider; do not let ~/.m2 negative-cache
+          # state turn a remote-repository miss into a persistent shard failure.
+          ./mvnw -UA verify -pl marketplace-app --batch-mode \
             -Dtest=NoneMatchThisUnitTest \
             -Dsurefire.failIfNoSpecifiedTests=false \
             -Dit.test="$BUCKET" \
