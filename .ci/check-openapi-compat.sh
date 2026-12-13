@@ -20,6 +20,19 @@ fi
 
 CURRENT_SHA="$(git rev-parse HEAD)"
 
+# If the baseline build exits before the explicit restore below, put the
+# checkout back on the candidate commit and leave its worktree clean.
+RESTORE_CANDIDATE_ON_EXIT=0
+restore_candidate_checkout_on_exit() {
+  local exit_code=$?
+  if [[ "$RESTORE_CANDIDATE_ON_EXIT" == "1" ]]; then
+    git -C "$ROOT_DIR" restore --source="$CURRENT_SHA" --staged --worktree .mvn/wrapper/maven-wrapper.properties || true
+    git -C "$ROOT_DIR" checkout -q "$CURRENT_SHA" || true
+  fi
+  exit "$exit_code"
+}
+trap restore_candidate_checkout_on_exit EXIT
+
 generate_spec() {
   local label="$1"
   local out_file="$2"
@@ -74,6 +87,7 @@ generate_spec() {
 # identical checksums (the never-edit rule + MigrationChecksumGuardTest), and
 # the tag-era R__seed_oauth2_client checksum difference is a pending
 # repeatable, not a validation error — it re-applies as the retired no-op.
+RESTORE_CANDIDATE_ON_EXIT=1
 BASELINE_BRANCH="openapi-baseline-$LATEST_TAG"
 git checkout -q "$LATEST_TAG"
 # The baseline tag may pin an older Maven Wrapper distribution that is not
@@ -90,6 +104,8 @@ generate_spec "baseline" "$WORK_DIR/baseline-openapi.json"
 git restore --source="$CURRENT_SHA" --staged --worktree .mvn/wrapper/maven-wrapper.properties
 cd "$ROOT_DIR"
 git checkout -q "$CURRENT_SHA"
+RESTORE_CANDIDATE_ON_EXIT=0
+trap - EXIT
 generate_spec "current" "$WORK_DIR/current-openapi.json"
 
 # Breaking-change gate: endpoint deletions, schema narrowing, status/media type changes.
