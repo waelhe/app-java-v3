@@ -526,7 +526,7 @@ class CommentEditorGraphQLTests(unittest.TestCase):
                 "nodes": [{
                     "__typename": "IssueComment",
                     "id": node_id,
-                    "editor": {"__typename": "Bot", "login": gate.BOT},
+                    "editor": {"__typename": "Bot", "login": "coderabbitai"},
                     "lastEditedAt": "2026-12-13T07:10:00Z",
                 }]
             }
@@ -535,7 +535,7 @@ class CommentEditorGraphQLTests(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=self.Response(response)) as opened:
             result = self.client.comment_editors([comment])
         self.assertEqual(result[node_id]["editor"]["__typename"], "Bot")
-        self.assertEqual(result[node_id]["editor"]["login"], gate.BOT)
+        self.assertEqual(result[node_id]["editor"]["login"], "coderabbitai")
         self.assertEqual(result[node_id]["last_edited_at"], "2026-12-13T07:10:00Z")
         request = opened.call_args.args[0]
         self.assertEqual(request.full_url, "https://api.github.com/graphql")
@@ -919,6 +919,31 @@ class RunPathTests(ManifestTests):
         self.assertIn(("branch_push_time", "review-candidate", "head-A", "example/repo"), client.calls)
         self.assertIn(("comment_editors", ("IC_app_comment_77",)), client.calls)
 
+        bot_edited_comment = dict(
+            app_comment,
+            id=80,
+            node_id="IC_bot_edited_comment",
+            updated_at="2026-12-12T18:00:00Z",
+        )
+        bot_edited_client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": path} for path in small],
+                   51: [{"filename": path} for path in small]},
+            trees={
+                "mb-1": base, self.trusted_base: dict(base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": head, "shard-head-A": head,
+            },
+            comments={50: [bot_edited_comment]},
+            comment_editors={
+                "IC_bot_edited_comment": {
+                    "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                    "last_edited_at": "2026-12-12T18:00:00Z",
+                }
+            },
+        )
+        self.assertIsNone(self.run_gate(bot_edited_client))
+
         human_edited_comment = dict(
             app_comment,
             id=79,
@@ -956,7 +981,9 @@ class RunPathTests(ManifestTests):
             "id": 77, "node_id": "IC_no_activity_77", "user": {"login": gate.BOT},
             "created_at": "2026-12-12T17:25:36Z",
             "updated_at": "2026-12-12T17:25:36Z",
-            "body": "<!-- coderabbit-ai-generated:v1 -->\\n" + shard_review_body(small),
+            "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
+                     "Reviewing files that changed from the base of the PR and between base-A and head-A.\n"
+                     + shard_review_body(small)),
             "performed_via_github_app": {"slug": "coderabbitai"},
         }
         base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
@@ -974,6 +1001,21 @@ class RunPathTests(ManifestTests):
         )
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(client)
+
+        # Control: the identical, current-head declaration is accepted when
+        # GitHub supplies the exact branch-activity lower bound.
+        valid_activity_client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": "src/A.java"}], 51: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base, self.trusted_base: dict(base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": head, "shard-head-A": head,
+            },
+            comments={50: [app_comment]},
+            push_times={("review-candidate", "head-A"): "2026-12-12T10:00:00Z"},
+        )
+        self.assertIsNone(self.run_gate(valid_activity_client))
 
     def test_previous_head_declaration_comment_rejected(self):
         """CodeRabbit review on #868, adopted: a bot declaration comment from

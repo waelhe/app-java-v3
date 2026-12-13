@@ -76,6 +76,12 @@ generate_spec() {
 # repeatable, not a validation error — it re-applies as the retired no-op.
 BASELINE_BRANCH="openapi-baseline-$LATEST_TAG"
 git checkout -q "$LATEST_TAG"
+# The baseline tag may pin an older Maven Wrapper distribution that is not
+# present in setup-java's wrapper cache (which is keyed from the candidate
+# checkout). Use the candidate's pinned wrapper properties for both builds:
+# compatibility comparison must not fail because the historical tag tries
+# to download an obsolete Maven ZIP from Central.
+git show "$CURRENT_SHA:.mvn/wrapper/maven-wrapper.properties" > "$ROOT_DIR/.mvn/wrapper/maven-wrapper.properties"
 generate_spec "baseline" "$WORK_DIR/baseline-openapi.json"
 
 cd "$ROOT_DIR"

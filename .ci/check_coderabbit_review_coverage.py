@@ -574,7 +574,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
             if last_edited_at is not None or not created or updated != created:
                 continue
             effective = created
-        elif editor.get("__typename") == "Bot" and editor.get("login") == login:
+        elif editor.get("__typename") == "Bot" and editor.get("login") == login.removesuffix("[bot]"):
             if not last_edited_at or last_edited_at < created or last_edited_at > updated:
                 continue
             effective = last_edited_at
