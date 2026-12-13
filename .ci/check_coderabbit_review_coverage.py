@@ -176,7 +176,7 @@ class GitHub:
              "GitHub GraphQL comment-editor lookup did not resolve every comment")
         return result
 
-    def pages(self, path):    def pages(self, path):
+    def pages(self, path):
         result, page = [], 1
         while True:
             separator = "&" if "?" in path else "?"
