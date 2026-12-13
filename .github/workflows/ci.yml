@@ -114,6 +114,11 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
 
       # Compile the 29-module reactor ONCE per round. -DskipTests keeps the
       # test COMPILATION (a broken test source still fails here, exactly as
@@ -233,6 +238,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Restore installed module artifacts
         uses: actions/download-artifact@v8
@@ -368,6 +379,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Restore installed module artifacts
         uses: actions/download-artifact@v8
@@ -478,6 +495,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Fetch git tags for OpenAPI baseline
         run: git fetch --force --tags
@@ -552,6 +575,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Fetch git tags for GraphQL schema baseline
         run: git fetch --force --tags
@@ -615,6 +644,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Restore installed module artifacts
         uses: actions/download-artifact@v8
