@@ -1,0 +1,134 @@
+{
+  "schemaVersion": 1,
+  "pullRequest": 868,
+  "status": "open",
+  "governingFiles": [
+    ".ci/check_coderabbit_review_coverage.py",
+    ".ci/tests/test_coderabbit_review_coverage.py",
+    ".github/workflows/coderabbit-gate.yml",
+    "docs/governance/defect-knowledge/change-protocol.md",
+    "docs/governance/defect-knowledge/rulebook.md",
+    "pom.xml",
+    ".trivyignore.yaml",
+    "marketplace-app/src/test/java/com/marketplace/config/PlatformGovernanceFilesTest.java"
+  ],
+  "rulesTriggered": [
+    "A1",
+    "A2",
+    "A3",
+    "A4",
+    "A5",
+    "A6",
+    "B6"
+  ],
+  "patternsReviewed": [
+    "P7",
+    "P9"
+  ],
+  "historicalCasesReviewed": [
+    "E-13",
+    "E-20"
+  ],
+  "invariants": [
+    "A CodeRabbit issue comment is declaration-only. It never supplies the review verdict; the newest Review object on the exact candidate head remains authoritative, and CHANGES_REQUESTED or DISMISSED rejects coverage.",
+    "A reused CodeRabbit App comment may contain several review rounds. Only the newest file-list block whose CodeRabbit review-range metadata ends at the exact candidate head SHA may be considered.",
+    "Commit author/committer timestamps are Git metadata, not proof of when GitHub received a branch update. The lower time bound must come from GitHub repository activity matching both refs/heads/<branch> and after == candidate head SHA.",
+    "The activity lookup accepts only exact matching push, force_push, or branch_creation events. Missing, malformed, or mismatched activity evidence fails closed.",
+    "REST author and GitHub App attribution remain the original creator after comment edits. GraphQL IssueComment.editor and lastEditedAt must prove that the latest editor was the CodeRabbit Bot; human or other-app edits are rejected.",
+    "A malformed declaration for the matching head cannot fall back to an older declaration. Missing GraphQL nodes/errors and ambiguous edit metadata fail closed.",
+    "The expired Trivy ignore for CVE-2026-102554 is removed only after the GraphQL Java 25.2 artifact replaces shaded Guava 32.1.2-jre with 33.8.0-jre."
+  ],
+  "doors": [
+    ".ci/check_coderabbit_review_coverage.py GitHub.branch_push_time — exact branch/ref/after-SHA activity evidence",
+    ".ci/check_coderabbit_review_coverage.py GitHub.comment_editors — GraphQL last-editor identity and edit time",
+    ".ci/check_coderabbit_review_coverage.py processed_files_for_head — review-range SHA binding for reused comments",
+    ".ci/check_coderabbit_review_coverage.py declaring_bot_comment — identity, chronology, declaration, and latest-blocking-review selection",
+    ".ci/check_coderabbit_review_coverage.py run() — final candidate-head verdict and exact file coverage",
+    ".ci/tests/test_coderabbit_review_coverage.py — regression pins for event types, reused comments, malformed declarations, GraphQL errors, and human edits",
+    ".github/workflows/coderabbit-gate.yml — trusted main-only workflow; candidate code is not trusted by the gate",
+    "pom.xml + .trivyignore.yaml + PlatformGovernanceFilesTest.java — security dependency pin and removal of the expired vulnerability exception"
+  ],
+  "siblingSearch": [
+    {
+      "family": "External review evidence timestamps",
+      "pathsSearched": [
+        ".ci/check_coderabbit_review_coverage.py",
+        ".github/workflows/coderabbit-gate.yml",
+        ".ci/defect_knowledge_intake.py"
+      ],
+      "result": "The coverage verifier's lower bound now comes from GitHub repository activity rather than commit metadata. The trusted workflow independently selects the newest completed Review by submitted_at and exact commit_id; its verdict selector is unchanged."
+    },
+    {
+      "family": "Bot-authored issue-comment trust",
+      "pathsSearched": [
+        ".ci/check_coderabbit_review_coverage.py",
+        ".ci/tests/test_coderabbit_review_coverage.py"
+      ],
+      "result": "The CodeRabbit App fallback is the only issue-comment declaration path found in this verifier. It now verifies App attribution, exact review-range SHA, GraphQL last editor, and edit time before parsing file coverage."
+    },
+    {
+      "family": "Dependency vulnerability suppressions",
+      "pathsSearched": [
+        "pom.xml",
+        ".trivyignore.yaml",
+        "marketplace-app/src/test/java/com/marketplace/config/PlatformGovernanceFilesTest.java"
+      ],
+      "result": "The scoped exception for the shaded Guava copy is removed, not renewed; the Maven override pins GraphQL Java 25.2, and the governance test asserts the vulnerabilities list remains empty."
+    }
+  ],
+  "tests": [
+    {
+      "name": "Test CodeRabbit coverage verifier",
+      "command": "python3 -m unittest discover -s .ci/tests -p 'test_coderabbit_review_coverage.py' -v",
+      "testedHead": "e54cd393464e589ce35a9076462d59add2059578",
+      "verification": "GitHub Actions CI Build job 150973605388 completed successfully; the dedicated verifier-test step passed."
+    },
+    {
+      "name": "Build (JDK 25) and Dependency Review",
+      "testedHead": "e54cd393464e589ce35a9076462d59add2059578",
+      "verification": "Build (JDK 25) and Dependency Review completed successfully on the recorded head."
+    },
+    {
+      "name": "Full CI matrix, Integration Test, OpenAPI/GraphQL compatibility, CodeQL, Container Image Scan",
+      "testedHead": "e54cd393464e589ce35a9076462d59add2059578",
+      "verification": "These checks were still in progress at the time this record was written. No passing result is claimed. The record remains open until current-head checks and the trusted CodeRabbit coverage gate complete."
+    }
+  ],
+  "findings": [
+    {
+      "key": "W-868-1",
+      "domain": "ci.coderabbit-review-coverage",
+      "scenario": "Provider publication drift moves the processed-file declaration out of the Review body into a GitHub App issue comment. Empty-body approvals contain no coverage evidence; reused or human-edited comments can falsely lend prior file coverage to a current head if the verifier trusts only REST author/app fields and timestamps.",
+      "invariant": "The declaration is bound to the exact candidate head SHA, exact branch push activity, and verified last editor; only the Review object determines the verdict.",
+      "classification": "confirmed_defect",
+      "severity": "high",
+      "status": "open",
+      "sourceUrls": [
+        "https://github.com/waelhe/app-java-v3/pull/868",
+        "https://github.com/waelhe/app-java-v3/pull/867",
+        "https://docs.github.com/en/rest/activity/events#list-repository-activities",
+        "https://docs.github.com/en/graphql/reference/objects#issuecomment"
+      ]
+    },
+    {
+      "key": "W-868-2",
+      "domain": "dependency.graphql-java.shaded-guava",
+      "scenario": "The expired Trivy exception for the shaded Guava copy in GraphQL Java 25.1 returned the CVE finding to the gate. GraphQL Java 25.2 bundles fixed Guava 33.8.0-jre.",
+      "invariant": "Remove the suppression when the upstream artifact satisfies the recorded fixed-version condition; retain an explicit dependency pin until the managed BOMs supply a fixed compatible version.",
+      "classification": "confirmed_defect",
+      "severity": "high",
+      "status": "open",
+      "sourceUrls": [
+        "https://github.com/graphql-java/graphql-java/releases/tag/v25.2",
+        "https://github.com/advisories/GHSA-xxph-c9ww-hj94"
+      ]
+    }
+  ],
+  "sourceUrls": [
+    "https://github.com/waelhe/app-java-v3/pull/868",
+    "https://docs.github.com/en/rest/activity/events#list-repository-activities",
+    "https://docs.github.com/en/graphql/reference/objects#issuecomment",
+    "https://github.com/graphql-java/graphql-java/releases/tag/v25.2",
+    "https://github.com/advisories/GHSA-xxph-c9ww-hj94"
+  ]
+}
