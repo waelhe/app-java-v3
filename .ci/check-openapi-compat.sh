@@ -7,7 +7,7 @@ mkdir -p "$WORK_DIR"
 
 # Retry only transient Maven Central HTTP 429 responses; fail immediately for
 # unrelated build errors. The retry helper is covered by the .ci unit suite.
-source "$ROOT_DIR/.ci/maven-central-retry.sh"
+source "$ROOT_DIR/maven-central-retry.sh"
 
 LATEST_TAG="${OPENAPI_BASELINE_TAG:-$(git tag --sort=-creatordate | head -n1)}"
 if [[ -z "$LATEST_TAG" ]]; then

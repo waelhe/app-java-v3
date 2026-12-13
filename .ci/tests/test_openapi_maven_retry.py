@@ -5,7 +5,8 @@ import unittest
 from pathlib import Path
 
 
-HELPER = Path(__file__).resolve().parents[1] / "maven-central-retry.sh"
+ROOT = Path(__file__).resolve().parents[2]
+HELPER = ROOT / "maven-central-retry.sh"
 
 
 class MavenCentralRetryTests(unittest.TestCase):
@@ -15,6 +16,13 @@ class MavenCentralRetryTests(unittest.TestCase):
             entrypoint.stat().st_mode & 0o111,
             "check-openapi-compat.sh must retain its executable Git mode",
         )
+
+    def test_dockerfile_uses_the_same_retry_helper(self):
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
+        self.assertIn(". ./maven-central-retry.sh", dockerfile)
+        self.assertIn("run_maven_with_central_429_retry", dockerfile)
+        self.assertNotIn("maven-central-retry.sh", dockerignore)
 
     def run_helper(self, fake_maven, max_attempts="3"):
         temp = tempfile.TemporaryDirectory()
@@ -30,8 +38,8 @@ class MavenCentralRetryTests(unittest.TestCase):
         })
         result = subprocess.run(
             [
-                "bash", "-c",
-                'source "$1"; shift; run_maven_with_central_429_retry "$1" "$2"',
+                "sh", "-c",
+                '. "$1"; shift; run_maven_with_central_429_retry "$1" "$2"',
                 "maven-retry-test", str(HELPER), str(log_file), str(fake_maven),
             ],
             check=False,
@@ -91,8 +99,8 @@ class MavenCentralRetryTests(unittest.TestCase):
         env = os.environ.copy()
         env["MAVEN_CENTRAL_429_MAX_ATTEMPTS"] = "0"
         result = subprocess.run(
-            ["bash", "-c",
-             'source "$1"; run_maven_with_central_429_retry "$2" true',
+            ["sh", "-c",
+             '. "$1"; run_maven_with_central_429_retry "$2" true',
              "maven-retry-config-test", str(HELPER), str(Path(temp.name) / "maven.log")],
             check=False, capture_output=True, text=True, env=env,
         )
