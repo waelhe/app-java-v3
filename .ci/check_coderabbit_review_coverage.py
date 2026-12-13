@@ -446,14 +446,17 @@ REVIEWED_HEAD_RANGE = re.compile(
 )
 
 
-def processed_files_for_head(body, head_sha):
-    """Parse only the CodeRabbit declaration block bound to this exact head.
+def processed_files_for_head(body, head_sha, expected_start_sha=None):
+    """Parse only the CodeRabbit declaration block bound to this exact range.
 
     A reused CodeRabbit App comment can contain multiple review rounds and
-    multiple "Files selected" lists. Bind the list to the explicit review
-    range whose ending SHA equals the candidate head, and parse only that
-    range's section. A malformed declaration for the matching head raises;
-    a declaration for an older head returns None.
+    multiple "Files selected" lists. Select the latest range ending at the
+    candidate head, then require its start to equal the independently derived
+    review baseline (the latest preceding blocking review head, or the PR
+    merge-base when no such ancestor exists). This prevents a comment that
+    mentions the current head but omits intervening, unreviewed changes from
+    supplying the file declaration. A malformed matching declaration raises;
+    an older-head declaration returns None.
     """
     text = body or ""
     ranges = list(REVIEWED_HEAD_RANGE.finditer(text))
@@ -461,13 +464,73 @@ def processed_files_for_head(body, head_sha):
     if not matching:
         return None
     selected_range = matching[-1]
+    if expected_start_sha is not None:
+        need(selected_range.group(1) == expected_start_sha,
+             "CodeRabbit review range starts at "
+             f"{selected_range.group(1)!r}, expected the trusted review baseline "
+             f"{expected_start_sha!r}")
     next_range = next((match for match in ranges
                        if match.start() > selected_range.start()), None)
     section_end = next_range.start() if next_range else len(text)
     return processed_files(text[selected_range.end():section_end])
 
 
-def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=None):
+def expected_review_range_start(client, reviews, head_sha, login,
+                                merge_base_sha, source_repo=None):
+    """Derive the earliest safe start for CodeRabbit's incremental review range.
+
+    Live provider evidence from PRs #860, #867, and #868 shows that CodeRabbit
+    uses the last blocking review's commit as the start of a subsequent review
+    when that commit is an ancestor of the current head. With no prior blocking
+    review (or after a force-push/rebase that removes that ancestor), it reviews
+    from the PR merge-base. A blocking review on the current head also requires
+    a full PR-range re-review. Review chronology and ancestry are verified
+    against GitHub; the candidate's declared range never selects its own base.
+    """
+    current_reviews = [
+        (position, item) for position, item in enumerate(reviews)
+        if (item.get("user") or {}).get("login") == login
+        and item.get("commit_id") == head_sha
+        and item.get("state") != "PENDING"
+        and item.get("submitted_at")
+    ]
+    need(current_reviews, "no completed CodeRabbit review on the current head")
+    newest_current = max(
+        current_reviews,
+        key=lambda pair: (pair[1].get("submitted_at") or "", pair[0]),
+    )[1]
+    cutoff = newest_current["submitted_at"]
+
+    blocking_states = {"CHANGES_REQUESTED", "DISMISSED"}
+    previous_blockers = [
+        (position, item) for position, item in enumerate(reviews)
+        if (item.get("user") or {}).get("login") == login
+        and item.get("state") in blocking_states
+        and item.get("submitted_at")
+        and item["submitted_at"] <= cutoff
+    ]
+
+    # A same-head request for changes means the next declaration must cover
+    # the complete PR diff again, not only a delta from an earlier commit.
+    if any(item.get("commit_id") == head_sha for _, item in previous_blockers):
+        return merge_base_sha
+
+    ordered = sorted(
+        previous_blockers,
+        key=lambda pair: (pair[1].get("submitted_at") or "", pair[0]),
+        reverse=True,
+    )
+    for _, review in ordered:
+        previous_head = review.get("commit_id")
+        if not isinstance(previous_head, str) or not re.fullmatch(r"[0-9a-f]{40}", previous_head):
+            continue
+        if client.merge_base(previous_head, head_sha, source_repo) == previous_head:
+            return previous_head
+    return merge_base_sha
+
+
+def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=None,
+                         expected_range_start_sha=None):
     """Newest CodeRabbit APPLICATION summary comment carrying the declaration.
 
     Measured provider drift (2026-12-12, PR #867 and PR #860): CodeRabbit now
@@ -515,9 +578,8 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
     Returns ``(comment, selected_paths)`` or ``(None, None)``; the caller
     fails closed on ``None``.
     """
-    if not head_pushed_at:
-        # No provable lower bound — fail closed rather than accept a
-        # possibly previous-head declaration (CodeRabbit review on #868).
+    if not head_pushed_at or not expected_range_start_sha:
+        # No provable push lower bound or review-range baseline: fail closed.
         return None, None
     marker = "coderabbit-ai-generated"
     head_reviews = [item for item in reviews
@@ -552,7 +614,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
             continue
         # The App can reuse one issue comment for multiple review rounds.
         # Require the file list to belong to the exact candidate head SHA.
-        selected = processed_files_for_head(body, sha)
+        selected = processed_files_for_head(body, sha, expected_range_start_sha)
         if selected is not None:
             declarations.append((item, selected))
     if not declarations:
@@ -750,7 +812,8 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     need(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", candidate_head_repo) is not None,
          "candidate head repository name is invalid")
     need(base_sha == trusted_base_sha, f"PR base {base_sha} differs from trusted workflow base {trusted_base_sha}")
-    base_tree = client.tree(client.merge_base(base_sha, head_sha, candidate_head_repo))
+    candidate_merge_base = client.merge_base(base_sha, head_sha, candidate_head_repo)
+    base_tree = client.tree(candidate_merge_base)
     head_tree = client.tree(head_sha, candidate_head_repo)
     candidate_changes = tree_changes(base_tree, head_tree)
     need(candidate_changes, "candidate has no changed paths")
@@ -794,9 +857,13 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             # the comment only supplies the declaration. Its lower time bound
             # comes from GitHub's server-recorded activity for this exact
             # branch ref + head SHA, never from mutable commit timestamps.
+            expected_start_sha = expected_review_range_start(
+                client, candidate_reviews, head_sha, BOT,
+                candidate_merge_base, candidate_head_repo)
             comment, selected = declaring_bot_comment(
                 client, client.issue_comments(number), candidate_reviews, head_sha, BOT,
-                head_pushed_at=_head_pushed_at(client, head_sha, candidate))
+                head_pushed_at=_head_pushed_at(client, head_sha, candidate),
+                expected_range_start_sha=expected_start_sha)
             if comment is not None:
                 review, declaration_source = comment, "CodeRabbit app comment"
         need(review is not None,

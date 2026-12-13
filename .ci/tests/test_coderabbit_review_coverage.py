@@ -466,6 +466,75 @@ class BranchPushActivityTests(unittest.TestCase):
         self.assertEqual(calls, ["push", "force_push", "branch_creation"])
 
 
+class ExpectedReviewRangeStartTests(unittest.TestCase):
+    class Client:
+        def __init__(self, merge_bases):
+            self.merge_bases = merge_bases
+            self.calls = []
+
+        def merge_base(self, base_sha, head_sha, source_repo=None):
+            self.calls.append((base_sha, head_sha, source_repo))
+            return self.merge_bases[(base_sha, head_sha)]
+
+    def setUp(self):
+        self.previous_head = "a" * 40
+        self.older_head = "b" * 40
+        self.current_head = "c" * 40
+        self.merge_base = "d" * 40
+        self.current_approval = {
+            "id": 3, "user": {"login": gate.BOT},
+            "commit_id": self.current_head, "state": "APPROVED",
+            "submitted_at": "2026-12-13T10:00:00Z",
+        }
+
+    def test_uses_latest_ancestor_blocking_review_as_incremental_baseline(self):
+        older = {
+            "id": 1, "user": {"login": gate.BOT}, "commit_id": self.older_head,
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T10:00:00Z",
+        }
+        latest = {
+            "id": 2, "user": {"login": gate.BOT}, "commit_id": self.previous_head,
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T12:00:00Z",
+        }
+        client = self.Client({
+            (self.previous_head, self.current_head): self.previous_head,
+        })
+        self.assertEqual(
+            gate.expected_review_range_start(
+                client, [older, latest, self.current_approval],
+                self.current_head, gate.BOT, self.merge_base),
+            self.previous_head,
+        )
+
+    def test_uses_pr_merge_base_when_prior_blocker_is_not_an_ancestor(self):
+        prior = {
+            "id": 2, "user": {"login": gate.BOT}, "commit_id": self.previous_head,
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T12:00:00Z",
+        }
+        client = self.Client({
+            (self.previous_head, self.current_head): self.older_head,
+        })
+        self.assertEqual(
+            gate.expected_review_range_start(
+                client, [prior, self.current_approval],
+                self.current_head, gate.BOT, self.merge_base),
+            self.merge_base,
+        )
+
+    def test_same_head_blocking_review_requires_full_pr_range(self):
+        same_head_blocker = {
+            "id": 2, "user": {"login": gate.BOT}, "commit_id": self.current_head,
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-13T09:00:00Z",
+        }
+        client = self.Client({})
+        self.assertEqual(
+            gate.expected_review_range_start(
+                client, [same_head_blocker, self.current_approval],
+                self.current_head, gate.BOT, self.merge_base),
+            self.merge_base,
+        )
+
+
 class AppCommentHeadBindingTests(unittest.TestCase):
     def test_selects_latest_file_list_for_exact_head_in_reused_comment(self):
         old = (
@@ -481,9 +550,18 @@ class AppCommentHeadBindingTests(unittest.TestCase):
             + shard_review_body(["src/current.java"])
         )
         self.assertEqual(
-            gate.processed_files_for_head(old + current_first + current_latest, "head-A"),
+            gate.processed_files_for_head(
+                old + current_first + current_latest, "head-A", "base-3"),
             ["src/current.java"],
         )
+
+    def test_current_head_range_with_wrong_start_fails_closed(self):
+        body = (
+            "Reviewing files that changed from the base of the PR and between base-OLD and head-A.\\n"
+            + shard_review_body(["src/A.java"])
+        )
+        with self.assertRaisesRegex(gate.GateError, "expected the trusted review baseline"):
+            gate.processed_files_for_head(body, "head-A", "base-EXPECTED")
 
     def test_old_head_range_does_not_bind_to_current_head(self):
         old = (
@@ -494,7 +572,7 @@ class AppCommentHeadBindingTests(unittest.TestCase):
 
     def test_malformed_current_head_declaration_fails_closed(self):
         body = (
-            "Reviewing files that changed from the base of the PR and between base-A and head-A.\\n"
+            "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\\n"
             + "<details><summary>Files selected for processing: 2</summary>\n"
             + "* " + BT2 + "src/A.java" + BT2 + "\n</details>"
         )
@@ -886,7 +964,7 @@ class RunPathTests(ManifestTests):
             "id": 77, "node_id": "IC_app_comment_77", "user": {"login": gate.BOT},
             "created_at": "2026-12-12T17:25:36Z",
             "updated_at": "2026-12-12T17:25:36Z",
-            "body": ("<!-- coderabbit-ai-generated:v1 -->\n"                     "Reviewing files that changed from the base of the PR and between base-A and head-A.\n"
+            "body": ("<!-- coderabbit-ai-generated:v1 -->\n"                     "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
 
                      "<details><summary><strong>Files selected for processing: 2</strong></summary>\n"
                      "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n* " + BT2 + "src/B.java" + BT2 +
@@ -982,7 +1060,7 @@ class RunPathTests(ManifestTests):
             "created_at": "2026-12-12T17:25:36Z",
             "updated_at": "2026-12-12T17:25:36Z",
             "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
-                     "Reviewing files that changed from the base of the PR and between base-A and head-A.\n"
+                     "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
                      + shard_review_body(small)),
             "performed_via_github_app": {"slug": "coderabbitai"},
         }
@@ -1071,7 +1149,7 @@ class RunPathTests(ManifestTests):
         fresh_updated_comment = dict(
             reused_and_updated_comment,
             body=("<!-- coderabbit-ai-generated:v1 -->\\n"
-                  "Reviewing files that changed from the base of the PR and between base-A and head-A.\\n"
+                  "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\\n"
                   + shard_review_body(small)),
         )
         self.assertIsNone(self.run_gate(make_client(
@@ -1107,7 +1185,7 @@ class RunPathTests(ManifestTests):
                     "user": {"login": gate.BOT},
                     "created_at": "2026-12-12T17:39:00Z", "updated_at": updated,
                     "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
-                             + "Reviewing files that changed from the base of the PR and between base-A and head-A.\n"
+                             + "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
                              + decl),
                     "performed_via_github_app": {"slug": "coderabbitai"}}
         base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
