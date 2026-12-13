@@ -38,7 +38,7 @@
     "REST author and GitHub App attribution remain the original creator after comment edits. GraphQL IssueComment.editor and lastEditedAt must prove that the latest editor was the CodeRabbit Bot; human or other-app edits are rejected.",
     "A malformed declaration for the matching head cannot fall back to an older declaration. Missing GraphQL nodes/errors and ambiguous edit metadata fail closed.",
     "The expired Trivy ignore for CVE-2026-102554 is removed only after the GraphQL Java 25.2 artifact replaces shaded Guava 32.1.2-jre with 33.8.0-jre.",
-    "The app integration-shard Maven invocation uses Maven 3.10.0 -UA (--update-artifacts) so a cached artifact-retrieval failure cannot permanently mask an artifact published by its remote repository; the flag does not skip tests or alter plugin/dependency versions."
+    "The Failsafe JUnit Platform provider graph is resolved once in the Build (JDK 25) job before the eight app integration shards fan out. The existing setup-java cache:maven is saved after build and restored by each shard; app shards retain Maven 3.10.0 -UA. No test is skipped and no Surefire/Failsafe or dependency version is altered."
   ],
   "doors": [
     ".ci/check_coderabbit_review_coverage.py GitHub.branch_push_time — exact branch/ref/after-SHA activity evidence",
@@ -49,7 +49,8 @@
     ".ci/tests/test_coderabbit_review_coverage.py — regression pins for event types, reused comments, malformed declarations, GraphQL errors, and human edits",
     ".github/workflows/coderabbit-gate.yml — trusted main-only workflow; candidate code is not trusted by the gate",
     "pom.xml + .trivyignore.yaml + PlatformGovernanceFilesTest.java — security dependency pin and removal of the expired vulnerability exception",
-    ".github/workflows/ci.yml app-shard command — Maven 3.10.0 -UA retries cached missing-artifact retrieval errors before failsafe execution."
+    ".github/workflows/ci.yml app-shard command — Maven 3.10.0 -UA retries cached missing-artifact retrieval errors before failsafe execution.",
+    ".github/workflows/ci.yml Build (JDK 25) prefetch — maven-dependency-plugin:3.11.0:get resolves surefire-junit-platform:3.5.6 transitively into the shared Maven cache before shard fan-out."
   ],
   "siblingSearch": [
     {
@@ -136,19 +137,22 @@
   ],
   "ciReliability": {
     "observedFailure": {
-      "head": "4e7d3d6b79204d48a613d6d70ad1d2878aeed142",
-      "job": "Tests — app shard 6/8 (JDK 25)",
+      "head": "84f1025a7da7bd95556dfae370c8181e1765d700",
+      "job": "Tests — app shard 3/8 (JDK 25)",
       "artifact": "org.apache.maven.surefire:surefire-junit-platform:3.5.6",
-      "result": "Maven reported the artifact absent from Maven Central although Apache's official Surefire 3.5.6 coordinates/documentation confirm the release exists.",
-      "scope": "Dependency retrieval failure before the integration tests began; not a test assertion failure."
+      "result": "The shard retried with Maven -UA, then Maven Central returned HTTP 429 for the provider POM. Other app shards concurrently needed the same provider; this confirms central rate limiting, not a missing release or test assertion failure.",
+      "officialCoordinates": "https://maven.apache.org/surefire-archives/surefire-3.5.6/surefire-providers/surefire-junit-platform/dependency-info.html"
     },
     "officialMavenBehavior": {
       "wrapperVersion": "3.10.0",
-      "option": "-UA",
-      "meaning": "Forces checks for missing artifacts and retries cached retrieval errors.",
-      "source": "https://maven.apache.org/ref/3.10.0/maven-embedder/cli.html"
+      "updateFlag": "-UA",
+      "updateFlagMeaning": "Retries cached retrieval errors for missing artifacts.",
+      "prefetchGoal": "org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get",
+      "prefetchBehavior": "Resolves the requested artifact transitively into ~/.m2/repository.",
+      "prefetchDocumentation": "https://maven.apache.org/plugins/maven-dependency-plugin/get-mojo.html",
+      "updateDocumentation": "https://maven.apache.org/ref/3.10.0/maven-embedder/cli.html"
     },
-    "change": "Apply -UA only to marketplace-app integration shards; do not change Surefire/Failsafe or dependency versions and do not suppress test failures.",
-    "verification": "Pending the new current-head CI run; no success claimed yet."
+    "change": "The Build (JDK 25) job resolves the Failsafe JUnit Platform provider graph once before test sharding. setup-java cache:maven saves ~/.m2/repository when the build job completes; every test shard depends on build and restores that cache before running. App shards retain -UA as a fail-safe for a negative cache entry.",
+    "verification": "Pending a current-head CI run. The prior -UA-only run still received HTTP 429; this prefetch step is the additional concurrency reduction."
   }
 }

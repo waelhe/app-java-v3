@@ -122,6 +122,20 @@ jobs:
       - name: Install reactor (compile once, tests skipped)
         run: ./mvnw install -DskipTests --batch-mode
 
+      - name: Pre-fetch Failsafe JUnit Platform provider into the shared Maven cache
+        # The eight app shards run on separate runners. Resolve this one provider
+        # graph once, before the shard fan-out, so all dependent jobs restore the
+        # same positive Maven-cache entries instead of issuing eight concurrent
+        # requests to Central (observed HTTP 429 on surefire-junit-platform:3.5.6).
+        # dependency:get resolves the artifact transitively; setup-java's Maven
+        # cache is saved at the end of this build job and restored by every shard.
+        run: >-
+          ./mvnw -UA
+          org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get
+          -Dartifact=org.apache.maven.surefire:surefire-junit-platform:3.5.6:jar
+          -Dtransitive=true
+          --batch-mode
+
       # Per-file existence gate: upload-artifact's if-no-files-found: error
       # checks the UNION of path patterns — a partially generated SBOM (only
       # one of the two formats) would upload green with a missing file. The
