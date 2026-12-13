@@ -20,6 +20,19 @@ fi
 
 CURRENT_SHA="$(git rev-parse HEAD)"
 
+# The EXIT recovery intentionally restores this one file from CURRENT_SHA.
+# Refuse to arm it when a caller has staged or unstaged edits to the wrapper:
+# otherwise an early exit could overwrite the caller's local work.
+WRAPPER_PROPERTIES=".mvn/wrapper/maven-wrapper.properties"
+if ! git -C "$ROOT_DIR" diff --quiet -- "$WRAPPER_PROPERTIES"; then
+  echo "Refusing OpenAPI compatibility check: $WRAPPER_PROPERTIES has unstaged local changes." >&2
+  exit 2
+fi
+if ! git -C "$ROOT_DIR" diff --cached --quiet -- "$WRAPPER_PROPERTIES"; then
+  echo "Refusing OpenAPI compatibility check: $WRAPPER_PROPERTIES has staged local changes." >&2
+  exit 2
+fi
+
 # If the baseline build exits before the explicit restore below, put the
 # checkout back on the candidate commit and leave its worktree clean.
 RESTORE_CANDIDATE_ON_EXIT=0
