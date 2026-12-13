@@ -468,7 +468,7 @@ class AppCommentHeadBindingTests(unittest.TestCase):
         body = (
             "Reviewing files that changed from the base of the PR and between base-A and head-A.\\n"
             + "<details><summary>Files selected for processing: 2</summary>\\n"
-            + "* " + BT2 + "src/A.java" + BT2 + "\\n</details>"
+            + "* " + BT2 + "src/A.java" + BT2 + "\n</details>"
         )
         with self.assertRaisesRegex(gate.GateError, "declared 2 files but listed 1"):
             gate.processed_files_for_head(body, "head-A")
