@@ -534,6 +534,51 @@ class ExpectedReviewRangeStartTests(unittest.TestCase):
             self.merge_base,
         )
 
+    def test_equal_timestamp_blocker_before_current_head_review_is_prior(self):
+        blocker = {
+            "id": 2, "user": {"login": gate.BOT}, "commit_id": self.previous_head,
+            "state": "CHANGES_REQUESTED",
+            "submitted_at": self.current_approval["submitted_at"],
+        }
+        client = self.Client({
+            (self.previous_head, self.current_head): self.previous_head,
+        })
+        self.assertEqual(
+            gate.expected_review_range_start(
+                client, [blocker, self.current_approval],
+                self.current_head, gate.BOT, self.merge_base),
+            self.previous_head,
+        )
+        self.assertEqual(
+            client.calls, [(self.previous_head, self.current_head, None)])
+
+    def test_equal_timestamp_blocker_after_current_head_review_is_not_prior(self):
+        blocker = {
+            "id": 2, "user": {"login": gate.BOT}, "commit_id": self.previous_head,
+            "state": "CHANGES_REQUESTED",
+            "submitted_at": self.current_approval["submitted_at"],
+        }
+        client = self.Client({})
+        expected_start = gate.expected_review_range_start(
+            client, [self.current_approval, blocker],
+            self.current_head, gate.BOT, self.merge_base)
+        self.assertEqual(expected_start, self.merge_base)
+        self.assertEqual(client.calls, [])
+
+        # The correctly-derived merge-base remains the acceptable start of
+        # the current-head declaration; a later same-second blocker cannot
+        # make an otherwise valid, push-bound declaration fail closed.
+        body = (
+            "Reviewing files that changed from the base of the PR and between "
+            + self.merge_base + " and " + self.current_head + ".\\n"
+            + "<details><summary>Files selected for processing: 1</summary>\\n"
+            + "* " + BT + "src/A.java" + BT + "\\n</details>"
+        )
+        self.assertEqual(
+            gate.processed_files_for_head(body, self.current_head, expected_start),
+            ["src/A.java"],
+        )
+
 
 class AppCommentHeadBindingTests(unittest.TestCase):
     def test_selects_latest_file_list_for_exact_head_in_reused_comment(self):

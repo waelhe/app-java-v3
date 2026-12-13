@@ -498,8 +498,14 @@ def expected_review_range_start(client, reviews, head_sha, login,
     newest_current = max(
         current_reviews,
         key=lambda pair: (pair[1].get("submitted_at") or "", pair[0]),
-    )[1]
-    cutoff = newest_current["submitted_at"]
+    )
+    # GitHub returns reviews in submission order. A timestamp can have only
+    # second-level precision in the REST payload, so retain the response
+    # position as the deterministic tiebreaker used by latest_review() and
+    # declaring_review(). A blocker after the newest current-head review at
+    # the same timestamp is not a prior blocker and must not move the range
+    # baseline backwards.
+    cutoff = (newest_current[1]["submitted_at"], newest_current[0])
 
     blocking_states = {"CHANGES_REQUESTED", "DISMISSED"}
     previous_blockers = [
@@ -507,7 +513,7 @@ def expected_review_range_start(client, reviews, head_sha, login,
         if (item.get("user") or {}).get("login") == login
         and item.get("state") in blocking_states
         and item.get("submitted_at")
-        and item["submitted_at"] <= cutoff
+        and (item["submitted_at"], position) <= cutoff
     ]
 
     # A same-head request for changes means the next declaration must cover
