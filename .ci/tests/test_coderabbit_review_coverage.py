@@ -1077,7 +1077,7 @@ class RunPathTests(ManifestTests):
         self.assertIsNone(self.run_gate(make_client(
             [fresh_updated_comment],
             {"IC_reused_round_77": {
-                "editor": {"__typename": "Bot", "login": gate.BOT},
+                "editor": {"__typename": "Bot", "login": "coderabbitai"},
                 "last_edited_at": "2026-12-12T17:30:00Z",
             }},
         )))
@@ -1119,7 +1119,7 @@ class RunPathTests(ManifestTests):
             comment_editors = {}
             if comment.get("updated_at") != comment.get("created_at"):
                 comment_editors["IC_blocking_round_77"] = {
-                    "editor": {"__typename": "Bot", "login": gate.BOT},
+                    "editor": {"__typename": "Bot", "login": "coderabbitai"},
                     "last_edited_at": comment.get("updated_at"),
                 }
             client = self.client(
