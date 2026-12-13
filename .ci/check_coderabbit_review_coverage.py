@@ -354,6 +354,34 @@ def _head_pushed_at(client, head_sha, candidate):
         return None
 
 
+REVIEWED_HEAD_RANGE = re.compile(
+    r"Reviewing files that changed from the base of the PR and between"
+    r"\s+(\S+)\s+and\s+(\S+)\.",
+    re.I,
+)
+
+
+def processed_files_for_head(body, head_sha):
+    """Parse only the CodeRabbit declaration block bound to this exact head.
+
+    A reused CodeRabbit App comment can contain multiple review rounds and
+    multiple "Files selected" lists. Bind the list to the explicit review
+    range whose ending SHA equals the candidate head, and parse only that
+    range's section. A malformed declaration for the matching head raises;
+    a declaration for an older head returns None.
+    """
+    text = body or ""
+    ranges = list(REVIEWED_HEAD_RANGE.finditer(text))
+    matching = [match for match in ranges if match.group(2) == head_sha]
+    if not matching:
+        return None
+    selected_range = matching[-1]
+    next_range = next((match for match in ranges
+                       if match.start() > selected_range.start()), None)
+    section_end = next_range.start() if next_range else len(text)
+    return processed_files(text[selected_range.end():section_end])
+
+
 def declaring_bot_comment(comments, reviews, sha, login, head_pushed_at=None):
     """Newest CodeRabbit APPLICATION summary comment carrying the declaration.
 
@@ -437,7 +465,12 @@ def declaring_bot_comment(comments, reviews, sha, login, head_pushed_at=None):
         if app.get("slug") != "coderabbitai":
             continue
         body = item.get("body") or ""
-        if marker not in body or not declares_processed_files(body):
+        if marker not in body:
+            continue
+        # The App can reuse one issue comment for multiple review rounds.
+        # Require the file list to belong to the exact candidate head SHA.
+        selected = processed_files_for_head(body, sha)
+        if selected is None:
             continue
         created = item.get("created_at") or ""
         updated = item.get("updated_at") or ""
@@ -449,16 +482,14 @@ def declaring_bot_comment(comments, reviews, sha, login, head_pushed_at=None):
             # this head — the PR #842 decision rejects it (CodeRabbit
             # round on #868, Minor finding).
             continue
-        candidates.append((effective, item, body))
+        candidates.append((effective, item, selected))
     if not candidates:
         return None, None
-    # Newest declaration wins; a MALFORMED declaration (header without a
-    # parseable list) still reaches processed_files and raises — never
-    # papered over by falling back to an older comment (same posture as
-    # declaring_review's tie handling, round 12).
+    # Newest declaration wins; malformed matching-head lists already raised
+    # in processed_files_for_head and cannot fall back to an older round.
     candidates.sort(key=lambda triple: (triple[0], triple[1].get("id") or 0))
-    _, comment, body = candidates[-1]
-    return comment, processed_files(body)
+    _, comment, selected = candidates[-1]
+    return comment, selected
 
 
 def exact_review(reviews, review_id, sha, login, states):

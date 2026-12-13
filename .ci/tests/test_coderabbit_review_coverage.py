@@ -438,6 +438,42 @@ class BranchPushActivityTests(unittest.TestCase):
             self.client.branch_push_time("review-candidate", head)
 
 
+class AppCommentHeadBindingTests(unittest.TestCase):
+    def test_selects_latest_file_list_for_exact_head_in_reused_comment(self):
+        old = (
+            "Reviewing files that changed from the base of the PR and between base-1 and head-OLD.\\n"
+            + shard_review_body(["src/old.java"])
+        )
+        current_first = (
+            "Reviewing files that changed from the base of the PR and between base-2 and head-A.\\n"
+            + shard_review_body(["src/first.java"])
+        )
+        current_latest = (
+            "Reviewing files that changed from the base of the PR and between base-3 and head-A.\\n"
+            + shard_review_body(["src/current.java"])
+        )
+        self.assertEqual(
+            gate.processed_files_for_head(old + current_first + current_latest, "head-A"),
+            ["src/current.java"],
+        )
+
+    def test_old_head_range_does_not_bind_to_current_head(self):
+        old = (
+            "Reviewing files that changed from the base of the PR and between base-1 and head-OLD.\\n"
+            + shard_review_body(["src/A.java"])
+        )
+        self.assertIsNone(gate.processed_files_for_head(old, "head-A"))
+
+    def test_malformed_current_head_declaration_fails_closed(self):
+        body = (
+            "Reviewing files that changed from the base of the PR and between base-A and head-A.\\n"
+            + "<details><summary>Files selected for processing: 2</summary>\\n"
+            + "* " + BT2 + "src/A.java" + BT2 + "\\n</details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "declared 2 files but listed 1"):
+            gate.processed_files_for_head(body, "head-A")
+
+
 class RunClient:
     """In-memory GitHub client for gate.run() integration tests."""
 
@@ -753,7 +789,8 @@ class RunPathTests(ManifestTests):
             "id": 77, "user": {"login": gate.BOT},
             "created_at": "2026-12-12T17:25:36Z",
             "updated_at": "2026-12-12T17:25:36Z",
-            "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
+            "body": ("<!-- coderabbit-ai-generated:v1 -->\n"                     "Reviewing files that changed from the base of the PR and between base-A and head-A.\n"
+
                      "<details><summary><strong>Files selected for processing: 2</strong></summary>\n"
                      "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n* " + BT2 + "src/B.java" + BT2 +
                      "\n</dd></dl></details>"),
@@ -816,10 +853,9 @@ class RunPathTests(ManifestTests):
     def test_previous_head_declaration_comment_rejected(self):
         """CodeRabbit review on #868, adopted: a bot declaration comment from
         a PREVIOUS head must not count for the current head even if the file
-        names match — the lower bound is GitHub's branch+SHA push activity, and the
-        binding uses max(created_at, updated_at) so a comment the app reused
-        and UPDATED inside this round still counts (measured on #868: the
-        summary comment is edited as the review lands)."""
+        names match. GitHub push activity establishes the lower time bound,
+        but the App review-range metadata must also end at the exact current
+        head SHA; changing only updated_at cannot rebind an old review."""
         small = ["src/A.java", "src/B.java"]
         approval = {
             "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
@@ -829,7 +865,8 @@ class RunPathTests(ManifestTests):
             "id": 76, "user": {"login": gate.BOT},
             "created_at": "2026-12-11T09:00:00Z",
             "updated_at": "2026-12-11T09:00:30Z",
-            "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
+            "body": ("<!-- coderabbit-ai-generated:v1 -->\n"                     "Reviewing files that changed from the base of the PR and between base-A and head-OLD.\n"
+
                      "<details><summary><strong>Files selected for processing: 2</strong></summary>\n"
                      "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n* " + BT2 + "src/B.java" + BT2 +
                      "\n</dd></dl></details>"),
@@ -860,8 +897,16 @@ class RunPathTests(ManifestTests):
             return client
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(make_client([stale_round_comment]))
-        # same comment, reused and UPDATED inside this head's round → accepted
-        self.assertIsNone(self.run_gate(make_client([reused_and_updated_comment])))
+        # Updating an old review summary does not rebind its old head metadata.
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(make_client([reused_and_updated_comment]))
+        fresh_updated_comment = dict(
+            reused_and_updated_comment,
+            body=("<!-- coderabbit-ai-generated:v1 -->\\n"
+                  "Reviewing files that changed from the base of the PR and between base-A and head-A.\\n"
+                  + shard_review_body(small)),
+        )
+        self.assertIsNone(self.run_gate(make_client([fresh_updated_comment])))
 
     def test_comment_declaration_predating_changes_requested_rejected(self):
         """CodeRabbit round on #868, Minor finding, adopted: the comment
@@ -886,7 +931,9 @@ class RunPathTests(ManifestTests):
         def bot_comment(updated):
             return {"id": 77, "user": {"login": gate.BOT},
                     "created_at": "2026-12-12T17:39:00Z", "updated_at": updated,
-                    "body": "<!-- coderabbit-ai-generated:v1 -->\n" + decl,
+                    "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
+                             + "Reviewing files that changed from the base of the PR and between base-A and head-A.\n"
+                             + decl),
                     "performed_via_github_app": {"slug": "coderabbitai"}}
         base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
         head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
