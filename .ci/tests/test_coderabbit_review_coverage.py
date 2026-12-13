@@ -557,7 +557,6 @@ class CommentEditorGraphQLTests(unittest.TestCase):
 
 
 class RunClient:
-    """In-memory GitHub client for gate.run() integration tests."""class RunClient:
     """In-memory GitHub client for gate.run() integration tests."""
 
     def __init__(self, pulls=None, files=None, reviews=None, trees=None, manifests=None, merge_bases=None, comments=None, push_times=None, comment_editors=None):
