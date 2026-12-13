@@ -91,7 +91,92 @@ class GitHub:
         except (urllib.error.URLError, TimeoutError) as exc:
             raise GateError(f"GitHub API {path}: {exc}") from exc
 
-    def pages(self, path):
+
+    def comment_editors(self, comments):
+        """Read the last editor of each issue comment from GitHub GraphQL.
+
+        REST preserves the original author and app attribution after an edit.
+        GraphQL IssueComment.editor and lastEditedAt expose who performed the
+        most recent edit. Missing nodes, partial responses, and errors fail
+        closed; a null editor is accepted by the caller only when the REST
+        created_at and updated_at timestamps are identical.
+        """
+        need(isinstance(comments, list), "issue comments must be a list")
+        node_ids = [item.get("node_id") for item in comments]
+        need(all(isinstance(node_id, str) and node_id for node_id in node_ids),
+             "CodeRabbit issue comment is missing its GraphQL node_id")
+        need(len(node_ids) == len(set(node_ids)),
+             "duplicate GraphQL node_id in CodeRabbit issue comments")
+        query = """
+        query CodeRabbitCommentEditors($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            __typename
+            ... on IssueComment {
+              id
+              editor {
+                __typename
+                login
+              }
+              lastEditedAt
+            }
+          }
+        }
+        """
+        result = {}
+        for offset in range(0, len(node_ids), 50):
+            batch = node_ids[offset:offset + 50]
+            payload = json.dumps({
+                "query": query,
+                "variables": {"ids": batch},
+            }).encode("utf-8")
+            request = urllib.request.Request(
+                "https://api.github.com/graphql",
+                data=payload,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {self.token}",
+                    "Content-Type": "application/json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "User-Agent": "saleor-review-coverage-gate",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    document = json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:800]
+                raise GateError(f"GitHub GraphQL comment-editor lookup: HTTP {exc.code}: {detail}") from exc
+            except (urllib.error.URLError, TimeoutError) as exc:
+                raise GateError(f"GitHub GraphQL comment-editor lookup: {exc}") from exc
+            need(isinstance(document, dict) and not document.get("errors"),
+                 f"GitHub GraphQL comment-editor lookup returned errors: {(document or {}).get('errors')}")
+            nodes = (document.get("data") or {}).get("nodes")
+            need(isinstance(nodes, list) and len(nodes) == len(batch),
+                 "GitHub GraphQL comment-editor lookup returned an incomplete nodes list")
+            for expected_id, node in zip(batch, nodes):
+                need(isinstance(node, dict)
+                     and node.get("__typename") == "IssueComment"
+                     and node.get("id") == expected_id,
+                     f"GitHub GraphQL did not return the expected IssueComment node {expected_id}")
+                editor = node.get("editor")
+                need(editor is None or (
+                    isinstance(editor, dict)
+                    and isinstance(editor.get("__typename"), str)
+                    and isinstance(editor.get("login"), str)
+                ), f"GitHub GraphQL returned malformed editor data for {expected_id}")
+                last_edited_at = node.get("lastEditedAt")
+                need(last_edited_at is None or isinstance(last_edited_at, str),
+                     f"GitHub GraphQL returned malformed lastEditedAt for {expected_id}")
+                result[expected_id] = {
+                    "editor": editor,
+                    "last_edited_at": last_edited_at,
+                }
+        need(set(result) == set(node_ids),
+             "GitHub GraphQL comment-editor lookup did not resolve every comment")
+        return result
+
+    def pages(self, path):    def pages(self, path):
         result, page = [], 1
         while True:
             separator = "&" if "?" in path else "?"
@@ -119,8 +204,8 @@ class GitHub:
         Commit author/committer timestamps are Git metadata and are not push
         timestamps. Use GitHub's repository-activity API and require a push
         event whose ref AND after SHA match the candidate PR's current head.
-        Normal and force pushes are queried separately; missing evidence fails
-        closed rather than falling back to commit metadata.
+        Normal pushes, force pushes, and branch creation are queried separately;
+        missing evidence fails closed rather than falling back to commit metadata.
         """
         need(isinstance(branch, str) and branch and not branch.startswith("refs/"),
              "candidate head branch name is unavailable")
@@ -129,7 +214,7 @@ class GitHub:
         root = self.repo_root(source_repo)
         ref = f"refs/heads/{branch}"
         matches = []
-        for activity_type in ("push", "force_push"):
+        for activity_type in ("push", "force_push", "branch_creation"):
             query = urllib.parse.urlencode({
                 "direction": "desc",
                 "per_page": 100,
@@ -150,7 +235,7 @@ class GitHub:
                 )
             )
         need(matches,
-             f"GitHub activity has no normal/force-push record for {ref} at head {head_sha}")
+             f"GitHub activity has no push/force-push/branch-creation record for {ref} at head {head_sha}")
         return max(matches, key=lambda event: event["pushed_at"])["pushed_at"]
 
     def files(self, number):
@@ -410,24 +495,22 @@ def declaring_bot_comment(comments, reviews, sha, login, head_pushed_at=None):
     2. The comment body must carry the auto-generated marker
        ``coderabbit-ai-generated`` — CodeRabbit documents its own comments
        with this marker, and it is absent from human-authored imitations.
-    3. The comment must be chronologically bound to the CURRENT head's
-       review round on BOTH sides. Upper bound: never newer than the newest
-       bot review on the head (a later bot comment describes a later
-       round). Lower bound: use GitHub's official repository-activity API
-       (API version 2026-03-10) to find a push/force-push event whose ref
-       is this PR branch and whose after SHA is this exact head SHA. Its
-       server-generated pushed_at is the lower bound; a comment predating
-       it belongs to an earlier head and is rejected. This avoids trusting
-       mutable Git author/committer timestamps. The lower bound uses
-       max(created_at, updated_at) because CodeRabbit reuses and updates
-       its summary comment per round (measured on #868). If GitHub cannot
-       return an exact branch+SHA push event, the function fails closed
-       and returns None.
-    4. The verdict itself still comes ONLY from the review objects — the
-       caller already enforces ``latest_review`` in GOOD_STATES before this
-       fallback runs. A CHANGES_REQUESTED or DISMISSED newest review on the
-       head keeps failing exactly as before; this function only supplies
-       the DECLARATION, never the verdict.
+    3. The comment must be bound to the CURRENT head's review round. Its
+       CodeRabbit review-range block must end at this exact head SHA; only
+       the matching block's file list is parsed. The lower time bound comes
+       from GitHub repository activity for this exact branch ref and after
+       SHA (push, force_push, or branch_creation). Missing evidence fails
+       closed; Git commit author/committer dates are not push timestamps.
+    4. REST preserves the original author and app attribution if another
+       repository writer edits a comment. Query GraphQL IssueComment.editor
+       and lastEditedAt: accept an untouched comment only when both GraphQL
+       edit fields are null and REST created_at equals updated_at; if edited,
+       the final editor must be this CodeRabbit Bot login and lastEditedAt
+       supplies the effective declaration time. Human/other editors and
+       ambiguous edit metadata are rejected.
+    5. The verdict itself still comes ONLY from review objects — the caller
+       enforces GOOD_STATES before this fallback runs. A CHANGES_REQUESTED
+       or DISMISSED newest review cannot be overridden by the declaration.
 
     Returns ``(comment, selected_paths)`` or ``(None, None)``; the caller
     fails closed on ``None``.
@@ -457,7 +540,7 @@ def declaring_bot_comment(comments, reviews, sha, login, head_pushed_at=None):
                       if item.get("state") not in GOOD_STATES]
     newest_blocking = max(blocking_times) if blocking_times else ""
     newest_review_time = max(item.get("submitted_at") or "" for item in head_reviews)
-    candidates = []
+    declarations = []
     for item in comments:
         if (item.get("user") or {}).get("login") != login:
             continue
@@ -470,23 +553,40 @@ def declaring_bot_comment(comments, reviews, sha, login, head_pushed_at=None):
         # The App can reuse one issue comment for multiple review rounds.
         # Require the file list to belong to the exact candidate head SHA.
         selected = processed_files_for_head(body, sha)
-        if selected is None:
+        if selected is not None:
+            declarations.append((item, selected))
+    if not declarations:
+        return None, None
+
+    # REST's author/app fields do not change when a human edits a bot comment.
+    # GraphQL editor/lastEditedAt are the authoritative last-writer evidence.
+    editor_metadata = client.comment_editors([item for item, _ in declarations])
+    candidates = []
+    for item, selected in declarations:
+        metadata = editor_metadata.get(item.get("node_id"))
+        if metadata is None:
             continue
+        editor = metadata.get("editor")
+        last_edited_at = metadata.get("last_edited_at")
         created = item.get("created_at") or ""
         updated = item.get("updated_at") or ""
-        effective = max(created, updated)
+        if editor is None:
+            if last_edited_at is not None or not created or updated != created:
+                continue
+            effective = created
+        elif editor.get("__typename") == "Bot" and editor.get("login") == login:
+            if not last_edited_at or last_edited_at < created or last_edited_at > updated:
+                continue
+            effective = last_edited_at
+        else:
+            continue
         if effective < head_pushed_at or effective > newest_review_time:
             continue
         if newest_blocking and effective < newest_blocking:
-            # The declaration predates the newest request-for-changes on
-            # this head — the PR #842 decision rejects it (CodeRabbit
-            # round on #868, Minor finding).
             continue
         candidates.append((effective, item, selected))
     if not candidates:
         return None, None
-    # Newest declaration wins; malformed matching-head lists already raised
-    # in processed_files_for_head and cannot fall back to an older round.
     candidates.sort(key=lambda triple: (triple[0], triple[1].get("id") or 0))
     _, comment, selected = candidates[-1]
     return comment, selected
