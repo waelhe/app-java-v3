@@ -134,12 +134,16 @@ jobs:
         # requests to Central (observed HTTP 429 on surefire-junit-platform:3.5.6).
         # dependency:get resolves the artifact transitively; setup-java's Maven
         # cache is saved at the end of this build job and restored by every shard.
-        run: >-
-          ./mvnw -UA
-          org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get
-          -Dartifact=org.apache.maven.surefire:surefire-junit-platform:3.5.6:jar
-          -Dtransitive=true
-          --batch-mode
+        run: |
+          ./mvnw -UA org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get \
+            -Dartifact=org.apache.maven.surefire:surefire-junit-platform:3.5.6:jar \
+            -Dtransitive=true --batch-mode
+          # Failsafe also resolves the launcher directly at the JUnit Platform
+          # version selected by the current dependency graph. Prefetch it
+          # explicitly so parallel shards do not race Maven Central for its POM.
+          ./mvnw -UA org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get \
+            -Dartifact=org.junit.platform:junit-platform-launcher:6.0.3:jar \
+            -Dtransitive=true --batch-mode
 
       # Per-file existence gate: upload-artifact's if-no-files-found: error
       # checks the UNION of path patterns — a partially generated SBOM (only

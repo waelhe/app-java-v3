@@ -84,6 +84,10 @@ git checkout -q "$LATEST_TAG"
 git show "$CURRENT_SHA:.mvn/wrapper/maven-wrapper.properties" > "$ROOT_DIR/.mvn/wrapper/maven-wrapper.properties"
 generate_spec "baseline" "$WORK_DIR/baseline-openapi.json"
 
+# Restore the candidate's tracked wrapper properties before switching back.
+# The baseline build temporarily borrows this file to use the cached Maven
+# distribution; leaving it modified makes the following checkout abort.
+git restore --source="$CURRENT_SHA" --staged --worktree .mvn/wrapper/maven-wrapper.properties
 cd "$ROOT_DIR"
 git checkout -q "$CURRENT_SHA"
 generate_spec "current" "$WORK_DIR/current-openapi.json"
