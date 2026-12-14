@@ -24,7 +24,7 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertIn("run_maven_with_central_429_retry", dockerfile)
         self.assertNotIn("maven-central-retry.sh", dockerignore)
 
-    def run_helper(self, fake_maven, max_attempts="3"):
+    def run_helper(self, fake_maven, max_attempts="3", delay_seconds="0", shell="sh"):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -34,11 +34,11 @@ class MavenCentralRetryTests(unittest.TestCase):
         env.update({
             "CALL_COUNT_FILE": str(counter),
             "MAVEN_CENTRAL_429_MAX_ATTEMPTS": max_attempts,
-            "MAVEN_CENTRAL_429_RETRY_DELAY_SECONDS": "0",
+            "MAVEN_CENTRAL_429_RETRY_DELAY_SECONDS": delay_seconds,
         })
         result = subprocess.run(
             [
-                "sh", "-c",
+                shell, "-e", "-c",
                 '. "$1"; shift; run_maven_with_central_429_retry "$1" "$2"',
                 "maven-retry-test", str(HELPER), str(log_file), str(fake_maven),
             ],
@@ -108,46 +108,42 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertIn("positive integer", result.stderr)
 
     def test_leading_zero_delay_survives_set_e(self):
-        """CodeRabbit round on 07da7e9c3e: a developer setting
-        MAVEN_CENTRAL_429_RETRY_DELAY_SECONDS=08 passes the digit guard, but
-        shells that read leading zeros as octal abort the sleep/backoff
-        arithmetic under set -e before the second attempt. The helper must
-        normalize leading-zero values to plain decimal first, so the retry
-        cycle still completes and succeeds."""
-        script = self.fake_maven_script(
-            'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
-            'echo "build succeeded"\n'
-        )
-        result, calls = self.run_helper(script, max_attempts="3")
-        # the helper function itself must not crash on the arithmetic:
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, 2)
-        # and with the leading-zero delay form of the same value:
-        env_delay = os.environ.copy()
-        env_delay["MAVEN_CENTRAL_429_RETRY_DELAY_SECONDS"] = "08"
-        counter = None
-        import subprocess as sp, tempfile as tf
-        with tf.TemporaryDirectory() as temp:
-            log = Path(temp) / "maven.log"
-            env_delay["CALL_COUNT_FILE"] = str(Path(temp) / "calls.txt")
-            res = sp.run(
-                ["sh", "-c",
-                 '. "$1"; shift; run_maven_with_central_429_retry "$1" "$2"',
-                 "maven-retry-octal-test", str(HELPER), str(log), str(script)],
-                check=False, capture_output=True, text=True, env=env_delay,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("retrying attempt 2/3 after 8s", res.stderr)
+        """A decimal retry delay such as 08 must work in both POSIX sh and Bash."""
+        for shell in ("sh", "bash"):
+            with self.subTest(shell=shell):
+                script = self.fake_maven_script(
+                    'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\\n'
+                    'echo "build succeeded"\\n'
+                )
+                result, calls = self.run_helper(
+                    script, delay_seconds="08", shell=shell
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, 2)
+                self.assertIn("retrying attempt 2/3 after 8s", result.stderr)
+                self.assertIn("build succeeded", result.stdout)
+
+    def test_zero_delay_retries_under_set_e(self):
+        """Zero and leading-zero zero delays remain valid under fail-fast shells."""
+        for shell in ("sh", "bash"):
+            for delay in ("0", "00", "000"):
+                with self.subTest(shell=shell, delay=delay):
+                    script = self.fake_maven_script(
+                        'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\\n'
+                        'echo "build succeeded"\\n'
+                    )
+                    result, calls = self.run_helper(
+                        script, delay_seconds=delay, shell=shell
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(calls, 2)
+                    self.assertIn("retrying attempt 2/3 after 0s", result.stderr)
+                    self.assertIn("build succeeded", result.stdout)
 
     def test_rejects_multi_digit_zero_retry_configuration(self):
-        """CodeRabbit round on c332abae: MAVEN_CENTRAL_429_MAX_ATTEMPTS="00"
-        passes the plain '0' pattern, the while-loop condition then fails
-        before the command runs, and the function's trailing `return 0`
-        reports success without Maven ever running. Every zero
-        representation — 0, 00, 000 — must be rejected with exit 2 before
-        the loop, while positive values (including leading-zero positives
-        like 007) stay valid."""
-        for zero in ("0", "00", "000"):
+        """Every zero spelling must be rejected after decimal normalization,
+        while positive leading-zero values such as 007 remain valid."""
+        for zero in ("0", "00", "000", "0000", "0000000000"):
             with self.subTest(max_attempts=zero):
                 script = self.fake_maven_script('echo "must not run"; exit 0\n')
                 result, calls = self.run_helper(script, max_attempts=zero)
