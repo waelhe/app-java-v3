@@ -112,8 +112,8 @@ class MavenCentralRetryTests(unittest.TestCase):
         for shell in ("sh", "bash"):
             with self.subTest(shell=shell):
                 script = self.fake_maven_script(
-                    'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\\n'
-                    'echo "build succeeded"\\n'
+                    'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+                    'echo "build succeeded"\n'
                 )
                 result, calls = self.run_helper(
                     script, delay_seconds="08", shell=shell
@@ -129,8 +129,8 @@ class MavenCentralRetryTests(unittest.TestCase):
             for delay in ("0", "00", "000"):
                 with self.subTest(shell=shell, delay=delay):
                     script = self.fake_maven_script(
-                        'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\\n'
-                        'echo "build succeeded"\\n'
+                        'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+                        'echo "build succeeded"\n'
                     )
                     result, calls = self.run_helper(
                         script, delay_seconds=delay, shell=shell
