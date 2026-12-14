@@ -28,6 +28,29 @@ run_maven_with_central_429_retry() {
       ;;
   esac
 
+  # Normalize both values to plain decimal before any arithmetic: Bash (and
+  # POSIX shells that treat leading zeros as octal) reject "08"/"09" in
+  # $((...)) — a developer setting RETRY_DELAY_SECONDS=08 passes the digit
+  # guard above, then the first sleep/backoff computation aborts the whole
+  # gate under set -e before the second attempt (CodeRabbit round on
+  # 07da7e9c3e, measured: [ 08 ] fails, [ 8 ] succeeds on Bash 5.2.15).
+  # Pure-POSIX zero-stripping via parameter expansion (no 10#, which dash
+  # rejects as a syntax error): keep plain values unchanged and make
+  # leading-zero forms (007, 08) behave as their decimal integers.
+  while :; do
+    case "$maven_retry_max_attempts" in
+      0*) maven_retry_max_attempts=${maven_retry_max_attempts#0} ;;
+      *) break ;;
+    esac
+  done
+  : "${maven_retry_max_attempts:=0}"
+  while :; do
+    case "$maven_retry_delay_seconds" in
+      0*) maven_retry_delay_seconds=${maven_retry_delay_seconds#0} ;;
+      *) break ;;
+    esac
+  done
+
   while [ "$maven_retry_attempt" -le "$maven_retry_max_attempts" ]; do
     if "$@" >"$maven_retry_log_file" 2>&1; then
       cat "$maven_retry_log_file"
