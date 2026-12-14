@@ -107,6 +107,27 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("positive integer", result.stderr)
 
+    def test_rejects_multi_digit_zero_retry_configuration(self):
+        """CodeRabbit round on c332abae: MAVEN_CENTRAL_429_MAX_ATTEMPTS="00"
+        passes the plain '0' pattern, the while-loop condition then fails
+        before the command runs, and the function's trailing `return 0`
+        reports success without Maven ever running. Every zero
+        representation — 0, 00, 000 — must be rejected with exit 2 before
+        the loop, while positive values (including leading-zero positives
+        like 007) stay valid."""
+        for zero in ("0", "00", "000"):
+            with self.subTest(max_attempts=zero):
+                script = self.fake_maven_script('echo "must not run"; exit 0\n')
+                result, calls = self.run_helper(script, max_attempts=zero)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("positive integer", result.stderr)
+                self.assertEqual(calls, 0, "Maven must not run for a zero attempt count")
+        # A leading-zero POSITIVE value stays valid (shell arithmetic reads it).
+        script = self.fake_maven_script('echo "build succeeded"\n')
+        result, calls = self.run_helper(script, max_attempts="007")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

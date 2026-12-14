@@ -11,7 +11,12 @@ run_maven_with_central_429_retry() {
   maven_retry_exit_code=0
 
   case "$maven_retry_max_attempts" in
-    ''|*[!0-9]*|0)
+    ''|*[!0-9]*|0|00|000)
+      # Reject every representation of zero, including multi-digit ones like
+      # "00": a leading-zero zero passes a plain '0' pattern, and the
+      # while-loop condition would then fail before running the command while
+      # the function still returns 0 — reporting success without Maven having
+      # run at all (CodeRabbit round on c332abae).
       echo "MAVEN_CENTRAL_429_MAX_ATTEMPTS must be a positive integer." >&2
       return 2
       ;;
