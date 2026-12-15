@@ -75,6 +75,24 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertIn("retrying attempt 2/3", result.stderr)
         self.assertIn("build succeeded", result.stdout)
 
+    def test_retries_status_code_429_phrase_form(self):
+        """CodeRabbit round on ec116b8a: an Apache HttpClient transport failure
+        surfaces in the Maven log as the literal line 'status code: 429,
+        reason phrase: Too Many Requests (429)'. The word 'code' between
+        'status' and '429' defeats the earlier patterns, so the helper
+        returned the Maven failure without a second attempt. The detection
+        regex now carries the 'status code: 429' form as well."""
+        script = self.fake_maven_script(
+            'if [[ "$count" -eq 1 ]]; then\n'
+            '  echo "status code: 429, reason phrase: Too Many Requests (429)" >&2; exit 1; fi\n'
+            'echo "build succeeded"\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 2)
+        self.assertIn("retrying attempt 2/3", result.stderr)
+        self.assertIn("build succeeded", result.stdout)
+
     def test_does_not_retry_non_429_build_failure(self):
         script = self.fake_maven_script(
             'echo "COMPILATION FAILURE" >&2; exit 7\n'
