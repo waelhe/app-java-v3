@@ -446,6 +446,31 @@ REVIEWED_HEAD_RANGE = re.compile(
 )
 
 
+def head_bound_block(body, head_sha):
+    """Select the declaration block bound to this exact head WITHOUT validating it.
+
+    Returns the (start, end) block bounds of the newest REVIEWED_HEAD_RANGE
+    match ending at ``head_sha`` (the raw material for later parsing), or
+    ``None`` when the comment carries no block for this head. This is the
+    pre-filter stage: it must NOT raise on a stale baseline start — the
+    published start SHA is only checked later, against the one comment that
+    survived the editor/time/blocking filters (CodeRabbit full-review round
+    on 21f7d85b, Major finding: an older same-head block whose start no
+    longer matches the derived baseline raised from inside the loop and
+    aborted the whole fallback before the newer valid comment was reached).
+    """
+    text = body or ""
+    ranges = list(REVIEWED_HEAD_RANGE.finditer(text))
+    matching = [match for match in ranges if match.group(2) == head_sha]
+    if not matching:
+        return None
+    selected_range = matching[-1]
+    next_range = next((match for match in ranges
+                       if match.start() > selected_range.start()), None)
+    section_end = next_range.start() if next_range else len(text)
+    return selected_range, section_end
+
+
 def processed_files_for_head(body, head_sha, expected_start_sha=None):
     """Parse only the CodeRabbit declaration block bound to this exact range.
 
@@ -458,21 +483,16 @@ def processed_files_for_head(body, head_sha, expected_start_sha=None):
     supplying the file declaration. A malformed matching declaration raises;
     an older-head declaration returns None.
     """
-    text = body or ""
-    ranges = list(REVIEWED_HEAD_RANGE.finditer(text))
-    matching = [match for match in ranges if match.group(2) == head_sha]
-    if not matching:
+    block = head_bound_block(body, head_sha)
+    if block is None:
         return None
-    selected_range = matching[-1]
+    selected_range, section_end = block
     if expected_start_sha is not None:
         need(selected_range.group(1) == expected_start_sha,
              "CodeRabbit review range starts at "
              f"{selected_range.group(1)!r}, expected the trusted review baseline "
              f"{expected_start_sha!r}")
-    next_range = next((match for match in ranges
-                       if match.start() > selected_range.start()), None)
-    section_end = next_range.start() if next_range else len(text)
-    return processed_files(text[selected_range.end():section_end])
+    return processed_files((body or "")[selected_range.end():section_end])
 
 
 def expected_review_range_start(client, reviews, head_sha, login,
@@ -608,6 +628,14 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
                       if item.get("state") not in GOOD_STATES]
     newest_blocking = max(blocking_times) if blocking_times else ""
     newest_review_time = max(item.get("submitted_at") or "" for item in head_reviews)
+    # Stage 1 — cheap pre-filter (author, app, marker, head-bound block
+    # selection). The block's raw text is kept unparsed: its start-SHA
+    # baseline check raises on mismatch and must NOT run here — an older
+    # same-head block whose start no longer matches the derived baseline
+    # would abort the whole fallback before the newer valid comment is
+    # evaluated (CodeRabbit full-review round on 21f7d85b, Major finding,
+    # measured sequence: old A..H comment + blocking review re-basing the
+    # expected start + fresh valid merge-base..H comment).
     declarations = []
     for item in comments:
         if (item.get("user") or {}).get("login") != login:
@@ -619,10 +647,10 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         if marker not in body:
             continue
         # The App can reuse one issue comment for multiple review rounds.
-        # Require the file list to belong to the exact candidate head SHA.
-        selected = processed_files_for_head(body, sha, expected_range_start_sha)
-        if selected is not None:
-            declarations.append((item, selected))
+        # Keep every comment whose body carries a block for this exact head.
+        block = head_bound_block(body, sha)
+        if block is not None:
+            declarations.append((item, block))
     if not declarations:
         return None, None
 
@@ -630,7 +658,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
     # GraphQL editor/lastEditedAt are the authoritative last-writer evidence.
     editor_metadata = client.comment_editors([item for item, _ in declarations])
     candidates = []
-    for item, selected in declarations:
+    for item, block in declarations:
         metadata = editor_metadata.get(item.get("node_id"))
         if metadata is None:
             continue
@@ -650,13 +678,32 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
             continue
         if effective < head_pushed_at or effective > newest_review_time:
             continue
-        if newest_blocking and effective < newest_blocking:
+        # A declaration that TIMESTAMPS equal to the newest blocking review
+        # carries no ordering evidence: "not before" must mean strictly
+        # after. An equal-second declaration could be the pre-blocking one
+        # published inside the same second (CodeRabbit full-review round on
+        # 21f7d85b, Minor finding, SMT-modeled); rejecting the tie fails
+        # closed — a genuinely later declaration lands a strictly greater
+        # second and stays acceptable.
+        if newest_blocking and effective <= newest_blocking:
             continue
-        candidates.append((effective, item, selected))
+        candidates.append((effective, item, block))
     if not candidates:
         return None, None
     candidates.sort(key=lambda triple: (triple[0], triple[1].get("id") or 0))
-    _, comment, selected = candidates[-1]
+    _, comment, block = candidates[-1]
+    selected_range, section_end = block
+    # Stage 2 — the fail-closed checks run only on the ONE newest surviving
+    # candidate: the derived-baseline start check (raises on mismatch, never
+    # falling back to an older comment) and the actual file-list parse.
+    if expected_range_start_sha is not None:
+        need(selected_range.group(1) == expected_range_start_sha,
+             "CodeRabbit review range starts at "
+             f"{selected_range.group(1)!r}, expected the trusted review baseline "
+             f"{expected_range_start_sha!r}")
+    body = comment.get("body") or ""
+    selected = processed_files(body[selected_range.end():section_end])
+    return comment, selected
     return comment, selected
 
 

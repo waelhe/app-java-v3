@@ -158,6 +158,29 @@ class MavenCentralRetryTests(unittest.TestCase):
                     self.assertIn("retrying attempt 2/3 after 0s", result.stderr)
                     self.assertIn("build succeeded", result.stdout)
 
+    def test_rejects_retry_settings_beyond_shell_numeric_domain(self):
+        """CodeRabbit full-review round on 21f7d85b, Minor finding, adopted:
+        MAVEN_CENTRAL_429_MAX_ATTEMPTS=9223372036854775808 (2^63) parses as a
+        digit string but [ -le ] and $((...)) treat it as unrepresentable —
+        the while-loop condition fails on the first evaluation and the
+        function's trailing `return 0` reported success with zero Maven
+        invocations (measured on Bash 5.2.15 under sh -e and bash -e).
+        Values of up to 18 decimal digits (< 2^63) stay valid; 19+ digits
+        are rejected with exit 2 before any comparison runs."""
+        for overflow in ("9223372036854775807", "9223372036854775808",
+                          "99999999999999999999"):
+            with self.subTest(max_attempts=overflow):
+                script = self.fake_maven_script('echo "must not run"; exit 0\n')
+                result, calls = self.run_helper(script, max_attempts=overflow)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("numeric range", result.stderr)
+                self.assertEqual(calls, 0, "Maven must not run for an out-of-range attempt count")
+        # 18 digits (just under 2^63) stay representable and valid.
+        script = self.fake_maven_script('echo "build succeeded"\n')
+        result, calls = self.run_helper(script, max_attempts="999999999999999999")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 1)
+
     def test_rejects_multi_digit_zero_retry_configuration(self):
         """Every zero spelling must be rejected after decimal normalization,
         while positive leading-zero values such as 007 remain valid."""
