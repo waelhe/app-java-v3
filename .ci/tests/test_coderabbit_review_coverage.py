@@ -1320,6 +1320,71 @@ class RunPathTests(ManifestTests):
         # raised from the pre-filter loop on the OLD comment. Now: PASS.
         self.assertIsNone(self.run_gate(client))
 
+    def client_with_ordered_app_comment_rounds(self, older_body, newer_body):
+        small = ["src/A.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:00Z", "body": "",
+        }
+
+        def app_comment(comment_id, node_id, timestamp, body):
+            return {
+                "id": comment_id, "node_id": node_id, "user": {"login": gate.BOT},
+                "created_at": timestamp, "updated_at": timestamp, "body": body,
+                "performed_via_github_app": {"slug": "coderabbitai"},
+            }
+
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        client = self.client(
+            pulls={50: self.candidate_pull},
+            reviews={50: [approval]},
+            files={50: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: dict(
+                    base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": head,
+            },
+            manifests={},
+            comments={50: [
+                app_comment(76, "IC_old_valid_76", "2026-12-12T17:45:00Z", older_body),
+                app_comment(77, "IC_new_candidate_77", "2026-12-12T17:50:00Z", newer_body),
+            ]},
+        )
+        # Both declarations are after the exact head push and before the
+        # latest APPROVED review, so both survive the freshness/editor filters.
+        client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+        return client
+
+    def app_declaration_body(self, range_start, declared_count, paths):
+        lines = "\\n".join("* " + BT2 + path + BT2 for path in paths)
+        return (
+            "<!-- coderabbit-ai-generated:v1 -->\\n"
+            "Reviewing files that changed from the base of the PR and between "
+            + range_start + " and head-A.\\n"
+            "<details><summary><strong>Files selected for processing: "
+            + str(declared_count) + "</strong></summary>\\n<dl><dd><br>\\n"
+            + lines + "\\n</dd></dl></details>"
+        )
+
+    def test_newest_app_declaration_with_wrong_range_does_not_fall_back(self):
+        older_valid = self.app_declaration_body("mb-1", 1, ["src/A.java"])
+        newer_wrong_range = self.app_declaration_body("wrong-base", 1, ["src/A.java"])
+        client = self.client_with_ordered_app_comment_rounds(older_valid, newer_wrong_range)
+
+        with self.assertRaisesRegex(gate.GateError, "starts at .* expected the trusted review baseline"):
+            self.run_gate(client)
+
+    def test_newest_app_declaration_with_malformed_file_list_does_not_fall_back(self):
+        older_valid = self.app_declaration_body("mb-1", 1, ["src/A.java"])
+        newer_malformed = self.app_declaration_body("mb-1", 2, ["src/A.java"])
+        client = self.client_with_ordered_app_comment_rounds(older_valid, newer_malformed)
+
+        with self.assertRaisesRegex(gate.GateError, "declared 2 files but listed 1"):
+            self.run_gate(client)
+
+
     def test_declaration_tie_with_blocking_review_rejected(self):
         """CodeRabbit full-review round on 21f7d85b, Minor finding, adopted:
         a declaration whose effective timestamp EQUALS the newest blocking
