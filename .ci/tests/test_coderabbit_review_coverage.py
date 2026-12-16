@@ -1208,10 +1208,14 @@ class RunPathTests(ManifestTests):
         """CodeRabbit round on #868, Minor finding, adopted: the comment
         declaration must not predate the newest CHANGES_REQUESTED/DISMISSED
         review on the head — the documented PR #842 decision extends to
-        comment declarations. A comment the app UPDATED after the blocking
-        review (between it and the newest review) is this round's fresh
-        declaration and stays acceptable; one updated after the newest
-        review describes a later, unfinished round and is rejected."""
+        comment declarations. The full-review round on e4b29b24 (Major
+        finding) tightened the same rule: an EDITED comment born before the
+        blocking review cannot prove its same-head block is fresh (no
+        GitHub field timestamps an individual block inside a reused body),
+        so only a comment CREATED after the blocking review — or one whose
+        whole comment timeline never crossed a blocking review — is this
+        round's fresh declaration. One updated after the newest review
+        describes a later, unfinished round and is rejected."""
         small = ["src/A.java"]
         blocking = {
             "id": 8, "user": {"login": gate.BOT}, "commit_id": "head-A",
@@ -1224,10 +1228,10 @@ class RunPathTests(ManifestTests):
         }
         decl = ("<details><summary><strong>Files selected for processing: 1</strong></summary>\n"
                 "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n</dd></dl></details>")
-        def bot_comment(updated):
+        def bot_comment(created, updated):
             return {"id": 77, "node_id": "IC_blocking_round_77",
                     "user": {"login": gate.BOT},
-                    "created_at": "2026-12-12T17:39:00Z", "updated_at": updated,
+                    "created_at": created, "updated_at": updated,
                     "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
                              + "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
                              + decl),
@@ -1253,12 +1257,18 @@ class RunPathTests(ManifestTests):
             return client
         # A: comment predates the blocking review → rejected (PR-842 decision)
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
-            self.run_gate(make_client(bot_comment("2026-12-12T17:39:00Z")))
-        # B: comment updated between the blocking review and the newest review → accepted
-        self.assertIsNone(self.run_gate(make_client(bot_comment("2026-12-12T17:50:00Z"))))
-        # C: comment updated after the newest review (later round) → rejected
+            self.run_gate(make_client(bot_comment("2026-12-12T17:39:00Z", "2026-12-12T17:39:00Z")))
+        # B (Major e4b29b24 rule): comment BORN before the blocking review and
+        # edited after it → the edit cannot prove the same-head block is fresh;
+        # rejected fail-closed instead of resurrecting the pre-blocking block.
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
-            self.run_gate(make_client(bot_comment("2026-12-12T18:16:30Z")))
+            self.run_gate(make_client(bot_comment("2026-12-12T17:39:00Z", "2026-12-12T17:50:00Z")))
+        # C: comment CREATED after the blocking review (edited or not) is this
+        # round's fresh declaration → accepted.
+        self.assertIsNone(self.run_gate(make_client(bot_comment("2026-12-12T17:41:00Z", "2026-12-12T17:50:00Z"))))
+        # D: comment updated after the newest review (later round) → rejected
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(make_client(bot_comment("2026-12-12T17:41:00Z", "2026-12-12T18:16:30Z")))
 
 
     def test_stale_block_no_longer_aborts_before_valid_comment(self):
@@ -1291,10 +1301,12 @@ class RunPathTests(ManifestTests):
             "performed_via_github_app": {"slug": "coderabbitai"},
         }
         # NEW valid comment: same head, range starts at the CURRENT derived
-        # baseline (mb-1 after the blocking review), updated after blocking.
+        # baseline (mb-1 after the blocking review), and — per the Major
+        # e4b29b24 rule — CREATED after the blocking review, so its
+        # same-head block is fresh by construction.
         new_comment = {
             "id": 77, "node_id": "IC_new_block_77", "user": {"login": gate.BOT},
-            "created_at": "2026-12-12T17:39:00Z", "updated_at": "2026-12-12T17:50:00Z",
+            "created_at": "2026-12-12T17:41:00Z", "updated_at": "2026-12-12T17:50:00Z",
             "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
                      "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
                      "<details><summary><strong>Files selected for processing: 1</strong></summary>\n"
@@ -1406,7 +1418,7 @@ class RunPathTests(ManifestTests):
                 "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n</dd></dl></details>")
         def bot_comment(effective):
             return {"id": 77, "node_id": "IC_tie_77", "user": {"login": gate.BOT},
-                    "created_at": "2026-12-12T17:39:00Z", "updated_at": effective,
+                    "created_at": "2026-12-12T17:41:00Z", "updated_at": effective,
                     "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
                              "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
                              + decl),
@@ -1434,8 +1446,99 @@ class RunPathTests(ManifestTests):
         # TIE with the blocking review second → rejected (fail closed)
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(make_client("2026-12-12T17:40:00Z"))
-        # One second strictly after the blocking review → accepted
-        self.assertIsNone(self.run_gate(make_client("2026-12-12T17:40:01Z")))
+        # One second strictly after the blocking review (and after the
+        # comment's own creation) → accepted
+        self.assertIsNone(self.run_gate(make_client("2026-12-12T17:41:01Z")))
+
+
+    def test_edited_comment_born_before_blocking_not_resurrected(self):
+        """CodeRabbit full-review round on e4b29b24, Major finding, adopted:
+        freshness is proven for the BLOCK, not the reused comment. An edited
+        comment BORN before the newest blocking review cannot prove its
+        same-head block is fresh — lastEditedAt timestamps the comment's
+        latest edit, and no GitHub field timestamps an individual block
+        inside a reused body. Fail closed in exactly that shape; a comment
+        CREATED after the blocking review stays acceptable."""
+        small = ["src/A.java"]
+        blocking = {
+            "id": 8, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T17:40:00Z",
+            "body": "changes",
+        }
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:00Z", "body": "",
+        }
+        decl = ("<details><summary><strong>Files selected for processing: 1</strong></summary>\n"
+                "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n</dd></dl></details>")
+        def bot_comment(created):
+            return {"id": 78, "node_id": "IC_major_78", "user": {"login": gate.BOT},
+                    "created_at": created, "updated_at": "2026-12-12T17:50:00Z",
+                    "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
+                             "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
+                             + decl),
+                    "performed_via_github_app": {"slug": "coderabbitai"}}
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        trees = {"mb-1": base, self.trusted_base: dict(base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                 "head-A": head, "shard-head-A": head}
+        files = {50: [{"filename": "src/A.java"}], 51: [{"filename": "src/A.java"}]}
+        def make_client(comment):
+            client = self.client(
+                pulls={50: self.candidate_pull, 51: self.shard_pull},
+                reviews={50: [blocking, approval], 51: [self.shard_review]},
+                files=files, trees=trees, manifests={}, comments={50: [comment]},
+                comment_editors={"IC_major_78": {
+                    "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                    "last_edited_at": "2026-12-12T17:50:00Z",
+                }})
+            client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+            return client
+        # The exploit shape: comment born BEFORE the blocking review, edited
+        # after it, carrying a same-head block whose start matches the
+        # merge-base the verifier itself demands after a same-head blocker
+        # — accepted before the fix, must now fail closed.
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(make_client(bot_comment("2026-12-12T17:39:00Z")))
+        # The legitimate shape: comment CREATED after the blocking review
+        # (edited only for formatting) — fresh by construction.
+        self.assertIsNone(self.run_gate(make_client(bot_comment("2026-12-12T17:41:00Z"))))
+
+    def test_effective_tie_between_candidates_fails_closed(self):
+        """CodeRabbit full-review round on e4b29b24, Minor finding, adopted:
+        an effective-second TIE between two surviving declaration candidates
+        carries no ordering evidence — resolving it by comment id could
+        select the older-typed candidate and skip parsing the actually-newer
+        malformed one. The tie fails closed, mirroring the tie rule that
+        governs blocking reviews."""
+        small = ["src/A.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:00Z", "body": "",
+        }
+        decl = ("<details><summary><strong>Files selected for processing: 1</strong></summary>\n"
+                "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n</dd></dl></details>")
+        def bot_comment(cid, node):
+            return {"id": cid, "node_id": node, "user": {"login": gate.BOT},
+                    "created_at": "2026-12-12T17:45:00Z", "updated_at": "2026-12-12T17:45:00Z",
+                    "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
+                             "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
+                             + decl),
+                    "performed_via_github_app": {"slug": "coderabbitai"}}
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        trees = {"mb-1": base, self.trusted_base: dict(base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                 "head-A": head, "shard-head-A": head}
+        files = {50: [{"filename": "src/A.java"}], 51: [{"filename": "src/A.java"}]}
+        client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files=files, trees=trees, manifests={},
+            comments={50: [bot_comment(76, "IC_tie_a_76"), bot_comment(77, "IC_tie_b_77")]},
+            comment_editors={})
+        client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+        with self.assertRaisesRegex(gate.GateError, "share the same effective second"):
+            self.run_gate(client)
 
     def test_human_comment_mimicking_declaration_still_fails(self):
         """A human comment quoting the declaration header must never pass —

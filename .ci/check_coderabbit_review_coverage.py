@@ -687,10 +687,39 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         # second and stays acceptable.
         if newest_blocking and effective <= newest_blocking:
             continue
+        # CodeRabbit full-review round on e4b29b24 (Major finding, adopted):
+        # freshness must be proven for the BLOCK this head is bound to, not
+        # for the reused comment as a whole. lastEditedAt timestamps the
+        # comment's latest edit; it cannot distinguish a fresh same-head
+        # block from a pre-blocking one that the App preserved while updating
+        # something else in the same reused comment. When a blocking review
+        # on this head is NEWER than the comment's own creation, an edit
+        # cannot resurrect the old block: the block predates the blocking
+        # review whenever the comment itself does, and no GitHub field
+        # timestamps an individual block inside a reused body. Fail closed
+        # in exactly that shape: an edited comment born before the newest
+        # blocking review is not coverage evidence for this head. A comment
+        # CREATED after the blocking review carries a fresh block by
+        # construction and stays acceptable either way.
+        if newest_blocking and editor is not None and created < newest_blocking:
+            continue
         candidates.append((effective, item, block))
     if not candidates:
         return None, None
+    # CodeRabbit full-review round on e4b29b24 (Minor finding, adopted):
+    # an effective-second TIE between two surviving candidates carries no
+    # ordering evidence — resolving it by comment id (the previous sort
+    # key) could select the older-typed candidate and skip parsing the
+    # actually-newer malformed one, passing coverage it must reject. The
+    # same fail-closed rule that governs ties with blocking reviews governs
+    # ties between declarations: reject the tied group unless exactly one
+    # candidate shares the newest effective second.
     candidates.sort(key=lambda triple: (triple[0], triple[1].get("id") or 0))
+    newest_effective = candidates[-1][0]
+    tied = [c for c in candidates if c[0] == newest_effective]
+    need(len(tied) == 1,
+         f"{len(tied)} CodeRabbit declarations share the same effective second "
+         f"{newest_effective}; coverage cannot order them — fresh evidence required")
     _, comment, block = candidates[-1]
     selected_range, section_end = block
     # Stage 2 — the fail-closed checks run only on the ONE newest surviving
@@ -703,7 +732,6 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
              f"{expected_range_start_sha!r}")
     body = comment.get("body") or ""
     selected = processed_files(body[selected_range.end():section_end])
-    return comment, selected
     return comment, selected
 
 
