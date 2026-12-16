@@ -1358,14 +1358,14 @@ class RunPathTests(ManifestTests):
         return client
 
     def app_declaration_body(self, range_start, declared_count, paths):
-        lines = "\\n".join("* " + BT2 + path + BT2 for path in paths)
+        lines = "\n".join("* " + BT2 + path + BT2 for path in paths)
         return (
-            "<!-- coderabbit-ai-generated:v1 -->\\n"
+            "<!-- coderabbit-ai-generated:v1 -->\n"
             "Reviewing files that changed from the base of the PR and between "
-            + range_start + " and head-A.\\n"
+            + range_start + " and head-A.\n"
             "<details><summary><strong>Files selected for processing: "
-            + str(declared_count) + "</strong></summary>\\n<dl><dd><br>\\n"
-            + lines + "\\n</dd></dl></details>"
+            + str(declared_count) + "</strong></summary>\n<dl><dd><br>\n"
+            + lines + "\n</dd></dl></details>"
         )
 
     def test_newest_app_declaration_with_wrong_range_does_not_fall_back(self):
