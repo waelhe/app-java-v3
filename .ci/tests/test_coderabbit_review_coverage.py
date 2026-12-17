@@ -1300,13 +1300,26 @@ class RunPathTests(ManifestTests):
         # reachable path this integration test pins.
 
         with self.subTest(label="GraphQL timestamp reveals a newer unseen update"):
-            surviving_newer = app_comment(82, "2026-12-12T18:05:00Z", "2026-12-12T18:05:00Z")
-            unreadable_older = app_comment(81, "2026-12-12T17:25:36Z", "2026-12-12T17:25:36Z")
-            client = build(
-                [surviving_newer, unreadable_older],
-                {
-                    "IC_tie_82": {"editor": None, "last_edited_at": None},
-                    "IC_tie_81": {
+            surviving_newer = dict(
+                newer_drifting,
+                id=83, node_id="IC_newer_valid_83",
+            )
+            unreadable_older = dict(older_valid)
+            drift_client = self.client(
+                pulls={50: self.candidate_pull, 51: self.shard_pull},
+                reviews={50: [approval], 51: [self.shard_review]},
+                files={50: [{"filename": "src/A.java"}],
+                       51: [{"filename": "src/A.java"}]},
+                trees={
+                    "mb-1": base,
+                    self.trusted_base: dict(
+                        base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                    "head-A": head, "shard-head-A": head,
+                },
+                comments={50: [unreadable_older, surviving_newer]},
+                comment_editors={
+                    "IC_newer_valid_83": {"editor": None, "last_edited_at": None},
+                    "IC_older_valid_81": {
                         "editor": {"__typename": "Bot", "login": "coderabbitai"},
                         "last_edited_at": "2026-12-12T18:06:00Z",
                         "updated_at": "2026-12-12T18:06:00Z",
@@ -1317,7 +1330,7 @@ class RunPathTests(ManifestTests):
             with self.assertRaisesRegex(
                     gate.GateError,
                     "shares the effective second"):
-                self.run_gate(client)
+                self.run_gate(drift_client)
 
         # Control: with BOTH snapshots consistent the older valid
         # declaration still cannot pass — the newest comment verifies and
