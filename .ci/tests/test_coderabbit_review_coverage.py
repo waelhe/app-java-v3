@@ -403,7 +403,7 @@ class BranchPushActivityTests(unittest.TestCase):
                     {"ref": "refs/heads/main", "after": head,
                      "timestamp": "2026-12-12T18:00:00Z"},
                     {"ref": expected_ref, "after": head,
-                     "timestamp": "2026-12-12T17:24:53Z"},
+                     "pushed_at": "2026-12-12T17:24:53Z"},
                 ]
             if query.get("activity_type") == ["force_push"]:
                 return [
@@ -449,6 +449,15 @@ class BranchPushActivityTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "no push/force-push/branch-creation record"):
             self.client.branch_push_time("review-candidate", head)
 
+    def test_malformed_pushed_at_fails_closed(self):
+        head = "a" * 40
+        self.client.get_from = lambda root, path, api_version="2022-11-28": [
+            {"ref": "refs/heads/review-candidate", "after": head,
+             "pushed_at": "not-a-timestamp"},
+        ]
+        with self.assertRaisesRegex(gate.GateError, "no push/force-push/branch-creation record"):
+            self.client.branch_push_time("review-candidate", head)
+
     def test_branch_creation_alone_binds_the_final_head(self):
         head = "a" * 40
         expected_ref = "refs/heads/review-candidate"
@@ -462,7 +471,7 @@ class BranchPushActivityTests(unittest.TestCase):
                 return [{
                     "ref": expected_ref,
                     "after": head,
-                    "timestamp": "2026-12-13T07:05:00Z",
+                    "pushed_at": "2026-12-13T07:05:00Z",
                 }]
             return []
 

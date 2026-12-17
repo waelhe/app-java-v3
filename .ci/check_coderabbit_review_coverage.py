@@ -221,7 +221,7 @@ class GitHub:
              "candidate head SHA is invalid")
         root = self.repo_root(source_repo)
         ref = f"refs/heads/{branch}"
-        matches = []
+        timestamps = []
         for activity_type in ("push", "force_push", "branch_creation"):
             query = urllib.parse.urlencode({
                 "direction": "desc",
@@ -232,19 +232,23 @@ class GitHub:
             events = self.get_from(root, f"/activity?{query}", api_version="2026-03-10")
             need(isinstance(events, list),
                  f"invalid GitHub repository-activity response for {ref}")
-            matches.extend(
-                event for event in events
-                if event.get("ref") == ref
-                and event.get("after") == head_sha
-                and isinstance(event.get("timestamp"), str)
-                and re.fullmatch(
-                    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",
-                    event["timestamp"],
-                )
-            )
-        need(matches,
+            for event in events:
+                # The current official REST example documents pushed_at;
+                # a live provider response observed during this review used
+                # timestamp. Accept either server field, but never commit
+                # author/committer dates or a timestamp for another ref/SHA.
+                activity_timestamp = event.get("timestamp") or event.get("pushed_at")
+                if (event.get("ref") == ref
+                        and event.get("after") == head_sha
+                        and isinstance(activity_timestamp, str)
+                        and re.fullmatch(
+                            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",
+                            activity_timestamp,
+                        )):
+                    timestamps.append(activity_timestamp)
+        need(timestamps,
              f"GitHub activity has no push/force-push/branch-creation record for {ref} at head {head_sha}")
-        return max(matches, key=lambda event: event["timestamp"])["timestamp"]
+        return max(timestamps)
 
     def files(self, number):
         return self.pages(f"/pulls/{number}/files")
