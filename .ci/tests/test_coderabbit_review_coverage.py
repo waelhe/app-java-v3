@@ -1698,12 +1698,21 @@ class RunPathTests(ManifestTests):
         # C: comment CREATED after the blocking review (edited or not) is this
         # round's fresh declaration → accepted.
         self.assertIsNone(self.run_gate(make_client(bot_comment("2026-12-12T17:41:00Z", "2026-12-12T17:50:00Z"))))
-        # D: CodeRabbit updates the same verified current-head declaration
-        # after approval. It remains valid only because the declaration is
-        # re-read and its exact selected paths must remain unchanged before PASS.
-        self.assertIsNone(
+        # D: a bot edit after the latest formal review is an unreviewed
+        # declaration mutation; without per-block edit history, fail closed.
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(make_client(bot_comment(
-                "2026-12-12T17:41:00Z", "2026-12-12T18:16:30Z"))))
+                "2026-12-12T17:41:00Z", "2026-12-12T18:16:30Z")))
+
+        # E: the edited declaration becomes eligible only after a new formal
+        # review on this exact head follows the edit.
+        reviewed_after_edit = make_client(bot_comment(
+            "2026-12-12T17:41:00Z", "2026-12-12T18:16:30Z"))
+        reviewed_after_edit._reviews[50].append({
+            "id": 10, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:17:00Z", "body": "",
+        })
+        self.assertIsNone(self.run_gate(reviewed_after_edit))
 
 
     def test_stale_block_no_longer_aborts_before_valid_comment(self):

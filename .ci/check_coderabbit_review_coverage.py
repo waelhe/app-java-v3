@@ -384,8 +384,14 @@ def candidate_review_snapshot(reviews, sha, login):
 
 
 def verify_final_candidate_state(client, number, candidate, initial_reviews,
-                                require_head_review):
-    """Make verdict/history validation the last remote read before PASS."""
+                                require_head_review, app_declaration=None):
+    """Make verdict/history validation the last remote read before PASS.
+
+    The current PR ref/base is checked first. If the direct declaration came
+    from an App comment, re-read its REST and GraphQL snapshots next. Review
+    history is fetched last; no GitHub request may follow this read before
+    the caller prints PASS.
+    """
     current = client.pull(number)
     need(current.get("state") == "open",
          "candidate PR closed while verifying coverage; re-run this gate")
@@ -397,6 +403,23 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
          and (current.get("head", {}).get("repo") or {}).get("full_name")
              == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
          "candidate PR head changed while verifying coverage; re-run this gate")
+
+    if app_declaration is not None:
+        refreshed_comment, refreshed_selected = declaring_bot_comment(
+            client,
+            client.issue_comments(number),
+            initial_reviews,
+            candidate["head"]["sha"],
+            BOT,
+            head_pushed_at=app_declaration["head_pushed_at"],
+            expected_range_start_sha=app_declaration["expected_range_start_sha"],
+        )
+        need(
+            refreshed_comment is not None
+            and refreshed_comment.get("id") == app_declaration["comment_id"]
+            and refreshed_selected == app_declaration["selected"],
+            "CodeRabbit App declaration changed while verifying coverage; re-run this gate",
+        )
 
     # This is deliberately the final network request before PASS.
     final_reviews = client.reviews(number)
@@ -848,13 +871,13 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
             effective = last_edited_at
         else:
             continue
-        # A bot may update the same current-head declaration after its final
-        # review (for example, to publish a corrected summary). That edit is
-        # accepted only after the REST/GraphQL snapshot is verified here and
-        # the caller re-reads the exact declaration before PASS. The comment's
-        # creation time remains bounded by the current review round above;
-        # lastEditedAt alone is never treated as proof of a fresh review block.
-        if effective < head_pushed_at:
+        # GitHub exposes lastEditedAt for the whole comment, not for each
+        # declaration block. If an App edit is later than the latest formal
+        # review, we cannot prove that the file-list block remained unchanged
+        # after that verdict. Fail closed; a new formal review on this exact
+        # head must follow the edit before the declaration can be accepted.
+        if (effective < head_pushed_at
+                or (newest_review_time and effective > newest_review_time)):
             continue
         # A declaration that TIMESTAMPS equal to the newest blocking review
         # carries no ordering evidence: "not before" must mean strictly
@@ -1139,29 +1162,26 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         need(direct <= set(candidate_changes),
              f"candidate CodeRabbit review lists paths outside its diff: {sorted(direct-set(candidate_changes))}")
         if direct == set(candidate_changes):
+            app_declaration = None
             if declaration_source == "CodeRabbit app comment":
-                # REST and GraphQL are separate reads. Re-fetch the App
-                # declaration and require the same comment and same parsed
-                # file list immediately before the final verdict read.
-                refreshed_comment, refreshed_selected = declaring_bot_comment(
-                    client, client.issue_comments(number), candidate_reviews, head_sha, BOT,
-                    head_pushed_at=candidate_head_pushed_at,
-                    expected_range_start_sha=expected_start_sha)
-                need(
-                    refreshed_comment is not None
-                    and refreshed_comment.get("id") == review.get("id")
-                    and refreshed_selected == selected,
-                    "CodeRabbit App declaration changed while verifying coverage; re-run this gate",
-                )
-                # Complete all baseline API work before the final review read.
+                # Complete all baseline API work before the final content and
+                # verdict reads. The helper re-fetches REST + GraphQL comment
+                # state, then reads Reviews as its final remote request.
                 refreshed_start_sha = expected_review_range_start(
                     client, candidate_reviews, head_sha, BOT,
                     candidate_merge_base, candidate_head_repo)
                 need(refreshed_start_sha == expected_start_sha,
                      "the CodeRabbit review-range baseline changed while verifying the App-comment declaration; re-run this gate")
+                app_declaration = {
+                    "head_pushed_at": candidate_head_pushed_at,
+                    "expected_range_start_sha": expected_start_sha,
+                    "comment_id": review.get("id"),
+                    "selected": selected,
+                }
             verify_final_candidate_state(
                 client, number, candidate, candidate_reviews,
-                require_head_review=True)
+                require_head_review=True,
+                app_declaration=app_declaration)
             print(f"PASS — all {len(candidate_changes)} changed paths are listed in CodeRabbit review "
                   f"{review['id']} (declaration source: {declaration_source}).")
             return
