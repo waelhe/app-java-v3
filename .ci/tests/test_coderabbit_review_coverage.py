@@ -1125,8 +1125,8 @@ class RunPathTests(ManifestTests):
             "id": 81, "node_id": "IC_snapshot_race_81", "user": {"login": gate.BOT},
             "created_at": "2026-12-12T17:25:36Z",
             "updated_at": "2026-12-12T18:00:00Z",
-            "body": ("<!-- coderabbit-ai-generated:v1 -->\\n"
-                     "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\\n"
+            "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
+                     "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
                      + shard_review_body(small)),
             "performed_via_github_app": {"slug": "coderabbitai"},
         }
@@ -1134,7 +1134,7 @@ class RunPathTests(ManifestTests):
         head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
         for label, snapshot in (
             ("same-second body edit", {
-                "body": app_comment["body"] + "\\nupdated after REST read",
+                "body": app_comment["body"] + "\nupdated after REST read",
                 "updated_at": "2026-12-12T18:00:00Z",
             }),
             ("updatedAt mismatch", {
