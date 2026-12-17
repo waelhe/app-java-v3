@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK_DIR="$ROOT_DIR/.ci/openapi-compat"
+WRAPPER_PROPERTIES=".mvn/wrapper/maven-wrapper.properties"
 mkdir -p "$WORK_DIR"
 
 # Retry only transient Maven Central HTTP 429 responses; fail immediately for

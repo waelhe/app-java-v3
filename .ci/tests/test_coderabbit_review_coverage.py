@@ -900,7 +900,7 @@ class RunPathTests(ManifestTests):
         client.reviews = reviews_with_late_blocker
         with self.assertRaisesRegex(
                 gate.GateError,
-                "latest CodeRabbit review changed or is no longer acceptable"):
+                "blocking CodeRabbit verdict arrived while verifying candidate coverage"):
             self.run_gate(client)
         self.assertEqual(candidate_reads, 2)
 

@@ -23,7 +23,9 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertIn('git -C "$ROOT_DIR" worktree add --detach', script)
         self.assertIn('git -C "$ROOT_DIR" worktree remove --force', script)
         self.assertIn('generate_spec "$BASELINE_WORKTREE"', script)
-        self.assertIn('generate_spec "$ROOT_DIR" current', script)
+        self.assertIn('WRAPPER_PROPERTIES=".mvn/wrapper/maven-wrapper.properties"', script)
+        self.assertIn('git -C "$ROOT_DIR" show "$CURRENT_SHA:$WRAPPER_PROPERTIES"', script)
+        self.assertIn('generate_spec "$ROOT_DIR" "current" "$WORK_DIR/current-openapi.json"', script)
         self.assertNotIn('git checkout -q "$LATEST_TAG"', script)
         self.assertNotIn('git restore --source="$CURRENT_SHA" --staged --worktree', script)
 
