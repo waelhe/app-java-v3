@@ -46,7 +46,8 @@
     "OpenAPI compatibility compares the release tag in a detached temporary Git worktree; it never checks out a historical tag or restores tracked files/index entries in the caller's worktree.",
     "The OpenAPI compatibility script declares its Maven wrapper-properties path explicitly before set -u-sensitive baseline handling and verifies the detached baseline invocation through CI regression tests.",
     "Historical CodeRabbit blocker heads are skipped only when GitHub GET /commits/<sha> returns HTTP 422 with the exact message 'No commit found for SHA: <sha>'; generic 404/422, authentication, permission, rate-limit, network, malformed-response and Compare failures remain fatal. A surviving historical commit is passed to the Compare API to establish ancestry.",
-    "An edited CodeRabbit App declaration is eligible only when its lastEditedAt is strictly earlier than the latest formal review on the exact candidate head. Equal timestamp seconds are rejected because GitHub's timestamp precision cannot prove which event occurred first."
+    "An edited CodeRabbit App declaration is eligible only when its lastEditedAt is strictly earlier than the latest formal review on the exact candidate head. Equal timestamp seconds are rejected because GitHub's timestamp precision cannot prove which event occurred first.",
+    "The integration-test GitHub client implements the same commit-resolvability preflight as production so range-start selection tests cover both available and removed historical review heads."
   ],
   "doors": [
     ".ci/check_coderabbit_review_coverage.py GitHub.branch_push_time — exact branch/ref/after-SHA activity evidence",

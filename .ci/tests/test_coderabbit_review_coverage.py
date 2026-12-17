@@ -1,7 +1,9 @@
 import importlib.util
+import io
 import json
 import sys
 import unittest
+import urllib.error
 import urllib.parse
 from pathlib import Path
 from unittest.mock import patch
@@ -394,6 +396,16 @@ class MissingReviewCommitTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "did not return the exact review head"):
             self.client.commit_is_resolvable(self.sha)
 
+    def test_real_http_error_body_is_preserved_for_exact_classification(self):
+        payload = json.dumps({
+            "message": f"No commit found for SHA: {self.sha}",
+        }).encode("utf-8")
+        error = urllib.error.HTTPError(
+            "https://api.github.com/repos/example/repo/commits/" + self.sha,
+            422, "Unprocessable Entity", {}, io.BytesIO(payload))
+        with patch("urllib.request.urlopen", side_effect=error):
+            self.assertFalse(self.client.commit_is_resolvable(self.sha))
+
 
 class MergeBaseTests(unittest.TestCase):
     def test_uses_compare_endpoint_and_returns_merge_base(self):
@@ -784,7 +796,7 @@ class CommentEditorGraphQLTests(unittest.TestCase):
 class RunClient:
     """In-memory GitHub client for gate.run() integration tests."""
 
-    def __init__(self, pulls=None, files=None, reviews=None, trees=None, manifests=None, merge_bases=None, comments=None, push_times=None, comment_editors=None):
+    def __init__(self, pulls=None, files=None, reviews=None, trees=None, manifests=None, merge_bases=None, comments=None, push_times=None, comment_editors=None, missing_commits=None):
         self._pulls = pulls or {}
         self._files = files or {}
         self._reviews = reviews or {}
@@ -794,6 +806,7 @@ class RunClient:
         self._comments = comments or {}
         self._push_times = push_times or {}
         self._comment_editors = comment_editors or {}
+        self._missing_commits = set(missing_commits or ())
         self.calls = []
 
     def pull(self, number):
@@ -844,6 +857,10 @@ class RunClient:
             return self._manifests[(path, ref)]
         except KeyError:
             raise gate.GateError(f"manifest path is not a file: {path}")
+
+    def commit_is_resolvable(self, sha, source_repo=None):
+        self.calls.append(("commit_is_resolvable", sha, source_repo))
+        return sha not in self._missing_commits
 
     def merge_base(self, base_sha, head_sha, source_repo=None):
         self.calls.append(("merge_base", base_sha, head_sha))
