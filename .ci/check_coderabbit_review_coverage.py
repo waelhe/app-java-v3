@@ -360,6 +360,25 @@ def latest_review(reviews, sha, login):
     return None
 
 
+def candidate_review_snapshot(reviews, sha, login):
+    """Stable evidence fingerprint for the current verdict and review baseline.
+
+    Include every completed CodeRabbit review on this head plus all blocking
+    reviews that can select the incremental review-range start. If any of
+    these records changes while an App-comment declaration is being checked,
+    the verifier must restart rather than report PASS from a stale snapshot.
+    """
+    blocking_states = {"CHANGES_REQUESTED", "DISMISSED"}
+    return tuple(
+        (item.get("id"), item.get("commit_id"), item.get("state"),
+         item.get("submitted_at"), item.get("body") or "")
+        for item in reviews
+        if (item.get("user") or {}).get("login") == login
+        and item.get("state") != "PENDING"
+        and (item.get("commit_id") == sha or item.get("state") in blocking_states)
+    )
+
+
 # The header is matched WITHOUT requiring a numeric count: a body whose
 # header carries an unparseable count (e.g. "Files selected for processing:
 # unknown") is a malformed declaration and must reach ``processed_files``,
@@ -479,6 +498,22 @@ def head_bound_block(body, head_sha):
     return selected_range, section_end
 
 
+def processed_files_from_head_bound_block(body, block, expected_start_sha=None):
+    """Parse one already-selected head-bound declaration block.
+
+    The caller selects the block before parsing so stale declarations never
+    become a fallback source. Both review-body and App-comment paths share
+    this exact baseline and file-list validation.
+    """
+    selected_range, section_end = block
+    if expected_start_sha is not None:
+        need(selected_range.group(1) == expected_start_sha,
+             "CodeRabbit review range starts at "
+             f"{selected_range.group(1)!r}, expected the trusted review baseline "
+             f"{expected_start_sha!r}")
+    return processed_files((body or "")[selected_range.end():section_end])
+
+
 def processed_files_for_head(body, head_sha, expected_start_sha=None):
     """Parse only the CodeRabbit declaration block bound to this exact range.
 
@@ -494,13 +529,7 @@ def processed_files_for_head(body, head_sha, expected_start_sha=None):
     block = head_bound_block(body, head_sha)
     if block is None:
         return None
-    selected_range, section_end = block
-    if expected_start_sha is not None:
-        need(selected_range.group(1) == expected_start_sha,
-             "CodeRabbit review range starts at "
-             f"{selected_range.group(1)!r}, expected the trusted review baseline "
-             f"{expected_start_sha!r}")
-    return processed_files((body or "")[selected_range.end():section_end])
+    return processed_files_from_head_bound_block(body, block, expected_start_sha)
 
 
 def expected_review_range_start(client, reviews, head_sha, login,
@@ -668,8 +697,24 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         # The App can reuse one issue comment for multiple review rounds.
         # Keep every comment whose body carries a block for this exact head.
         block = head_bound_block(body, sha)
-        if block is not None:
-            declarations.append((item, block))
+        if block is None:
+            continue
+
+        # Discard declarations that cannot qualify even if their GraphQL
+        # editor snapshot were available. In particular, a comment born at
+        # or before the newest blocking review is never fresh evidence: the
+        # rule below rejects a reused pre-blocking comment even if CodeRabbit
+        # edited it afterwards. Filtering it here prevents an already deleted
+        # stale comment from aborting the editor lookup for a newer valid one.
+        created = item.get("created_at") or ""
+        updated = item.get("updated_at") or ""
+        if newest_blocking and created and created <= newest_blocking:
+            continue
+        if newest_review_time and created and created > newest_review_time:
+            continue
+        if head_pushed_at and updated and updated < head_pushed_at:
+            continue
+        declarations.append((item, block))
     if not declarations:
         return None, None
 
@@ -699,27 +744,32 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
                                          pair[0].get("id") or 0))
     candidates = []
 
-    def skip_unreadable(item, why):
-        """Skip an unreadable declaration, or reject the round on a hidden tie.
+    def skip_unreadable(item, why, observed_updated_at=None):
+        """Skip only when the newest observed timestamp proves the entry older.
 
-        Called only when at least one candidate has already verified and
-        survived: the newest surviving candidate's effective time is the bar,
-        and the skipped entry must be provably older on the trusted REST
-        updated_at clock (the same clock `effective` is read from — equal in
-        the unedited and bot-edited cases alike) before it may be walked
-        past. A same-second entry could be the round's real newest
-        declaration with the higher comment id; skipping it silently would
-        let coverage pass on a possibly-superseded declaration while the
-        final tie-check never sees the skipped one.
+        For a missing GraphQL node, REST's timestamp is the only available
+        server timestamp. For a REST/GraphQL snapshot drift, however, the
+        GraphQL updatedAt value is the newer observation and must control the
+        ordering decision; the stale REST value cannot prove that the changed
+        declaration is older than an already-verified candidate.
         """
-        skipped_updated = item.get("updated_at") or ""
+        skipped_updated = (
+            item.get("updated_at") or ""
+            if observed_updated_at is None
+            else observed_updated_at
+        )
         newest_effective = max(c[0] for c in candidates)
+        if not isinstance(skipped_updated, str) or not skipped_updated:
+            raise GateError(
+                f"an unreadable CodeRabbit declaration ({why}) has no trustworthy "
+                "update timestamp; coverage cannot prove it is older — re-run "
+                "this gate run once the round's evidence is stable")
         if skipped_updated >= newest_effective:
             raise GateError(
                 f"an unreadable CodeRabbit declaration ({why}) shares the "
                 f"effective second {newest_effective} of the newest verifiable "
-                "declaration; coverage cannot order them — re-run this gate "
-                "run once the round's evidence is stable")
+                "declaration or is newer; coverage cannot order them — re-run "
+                "this gate run once the round's evidence is stable")
 
     for item, block in reversed(declarations):
         metadata = editor_metadata.get(item.get("node_id"))
@@ -749,7 +799,9 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
                     "REST and GraphQL reads; coverage cannot fall back to an older "
                     "declaration — re-run this gate run once the round's evidence "
                     "is stable")
-            skip_unreadable(item, "snapshot drift between the REST and GraphQL reads")
+            skip_unreadable(
+                item, "snapshot drift between the REST and GraphQL reads",
+                observed_updated_at=metadata.get("updated_at"))
             continue
         if editor is None:
             if last_edited_at is not None or not created or updated != created:
@@ -816,7 +868,8 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
              f"{selected_range.group(1)!r}, expected the trusted review baseline "
              f"{expected_range_start_sha!r}")
     body = comment.get("body") or ""
-    selected = processed_files(body[selected_range.end():section_end])
+    selected = processed_files_from_head_bound_block(
+        body, block, expected_range_start_sha)
     return comment, selected
 
 
@@ -1044,6 +1097,30 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         need(direct <= set(candidate_changes),
              f"candidate CodeRabbit review lists paths outside its diff: {sorted(direct-set(candidate_changes))}")
         if direct == set(candidate_changes):
+            if declaration_source == "CodeRabbit app comment":
+                # The review verdict and range baseline are separate reads
+                # from the App declaration. Re-fetch the review set just
+                # before PASS so a same-head CHANGES_REQUESTED/DISMISSED
+                # review or a changed range-defining blocker cannot race
+                # past the earlier verdict check.
+                refreshed_reviews = client.reviews(number)
+                refreshed_latest = latest_review(refreshed_reviews, head_sha, BOT)
+                need(refreshed_latest is not None
+                     and refreshed_latest.get("state") in GOOD_STATES,
+                     "the latest CodeRabbit review changed or is no longer "
+                     "acceptable while verifying the App-comment declaration; "
+                     "re-run this gate")
+                need(
+                    candidate_review_snapshot(refreshed_reviews, head_sha, BOT)
+                    == candidate_review_snapshot(candidate_reviews, head_sha, BOT),
+                    "CodeRabbit review evidence changed while verifying the "
+                    "App-comment declaration; re-run this gate")
+                refreshed_start_sha = expected_review_range_start(
+                    client, refreshed_reviews, head_sha, BOT,
+                    candidate_merge_base, candidate_head_repo)
+                need(refreshed_start_sha == expected_start_sha,
+                     "the CodeRabbit review-range baseline changed while "
+                     "verifying the App-comment declaration; re-run this gate")
             print(f"PASS — all {len(candidate_changes)} changed paths are listed in CodeRabbit review "
                   f"{review['id']} (declaration source: {declaration_source}).")
             return

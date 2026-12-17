@@ -1108,6 +1108,60 @@ class RunPathTests(ManifestTests):
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(edited_client)
 
+    def test_app_comment_path_rechecks_review_verdict_before_pass(self):
+        """A blocking review arriving during App-comment verification must
+        invalidate the earlier approval snapshot."""
+        small = ["src/A.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z", "body": "",
+        }
+        blocking = {
+            "id": 10, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T18:16:00Z",
+            "body": "new blocking review",
+        }
+        comment = {
+            "id": 77, "node_id": "IC_review_race_77", "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T17:45:00Z",
+            "updated_at": "2026-12-12T17:45:00Z",
+            "body": self.app_declaration_body("mb-1", 1, small),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": "src/A.java"}],
+                   51: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: dict(
+                    base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": head, "shard-head-A": head,
+            },
+            manifests={},
+            comments={50: [comment]},
+        )
+        original_reviews = client.reviews
+        candidate_review_reads = 0
+
+        def reviews_with_late_blocker(number):
+            nonlocal candidate_review_reads
+            if number == 50:
+                candidate_review_reads += 1
+                return [approval] if candidate_review_reads == 1 else [approval, blocking]
+            return original_reviews(number)
+
+        client.reviews = reviews_with_late_blocker
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "latest CodeRabbit review changed or is no longer acceptable"):
+            self.run_gate(client)
+        self.assertEqual(candidate_review_reads, 2)
+
+
     def test_app_comment_requires_consistent_rest_graphql_snapshot(self):
         """A REST body and GraphQL editor metadata must describe one version.
 
@@ -1244,6 +1298,26 @@ class RunPathTests(ManifestTests):
         # no-fallback stop for any future sparse client; the RunClient here
         # always materializes every requested node, so the drift race is the
         # reachable path this integration test pins.
+
+        with self.subTest(label="GraphQL timestamp reveals a newer unseen update"):
+            surviving_newer = app_comment(82, "2026-12-12T18:05:00Z", "2026-12-12T18:05:00Z")
+            unreadable_older = app_comment(81, "2026-12-12T17:25:36Z", "2026-12-12T17:25:36Z")
+            client = build(
+                [surviving_newer, unreadable_older],
+                {
+                    "IC_tie_82": {"editor": None, "last_edited_at": None},
+                    "IC_tie_81": {
+                        "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                        "last_edited_at": "2026-12-12T18:06:00Z",
+                        "updated_at": "2026-12-12T18:06:00Z",
+                        "body": unreadable_older["body"] + "\nupdated after the REST read",
+                    },
+                },
+            )
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "shares the effective second"):
+                self.run_gate(client)
 
         # Control: with BOTH snapshots consistent the older valid
         # declaration still cannot pass — the newest comment verifies and
@@ -1764,6 +1838,61 @@ class RunPathTests(ManifestTests):
         # (edited only for formatting) — fresh by construction.
         self.assertIsNone(self.run_gate(make_client(bot_comment("2026-12-12T17:41:00Z"))))
 
+    def test_pre_blocking_app_comment_is_filtered_before_editor_lookup(self):
+        """An old App declaration that can never qualify must not poison the
+        GraphQL lookup for the newer valid declaration if the old node vanished."""
+        small = ["src/A.java"]
+        blocking = {
+            "id": 8, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T17:40:00Z",
+            "body": "changes",
+        }
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:00Z", "body": "",
+        }
+        def app_comment(cid, node, created, updated):
+            return {
+                "id": cid, "node_id": node, "user": {"login": gate.BOT},
+                "created_at": created, "updated_at": updated,
+                "body": self.app_declaration_body("mb-1", 1, small),
+                "performed_via_github_app": {"slug": "coderabbitai"},
+            }
+        old = app_comment(
+            76, "IC_pre_blocking", "2026-12-12T17:39:00Z",
+            "2026-12-12T17:39:00Z")
+        current = app_comment(
+            77, "IC_current_after_blocking", "2026-12-12T17:41:00Z",
+            "2026-12-12T17:50:00Z")
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [blocking, approval], 51: [self.shard_review]},
+            files={50: [{"filename": "src/A.java"}],
+                   51: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: dict(
+                    base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": head, "shard-head-A": head,
+            },
+            manifests={},
+            comments={50: [old, current]},
+            comment_editors={"IC_current_after_blocking": {
+                "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                "last_edited_at": "2026-12-12T17:50:00Z",
+            }},
+        )
+        client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+        self.assertIsNone(self.run_gate(client))
+        self.assertIn(
+            ("comment_editors", ("IC_current_after_blocking",)), client.calls)
+        self.assertNotIn(
+            ("comment_editors", ("IC_pre_blocking", "IC_current_after_blocking")),
+            client.calls)
+
+
     def test_effective_tie_between_candidates_fails_closed(self):
         """CodeRabbit full-review round on e4b29b24, Minor finding, adopted:
         an effective-second TIE between two surviving declaration candidates
@@ -1801,37 +1930,62 @@ class RunPathTests(ManifestTests):
             self.run_gate(client)
 
     def test_human_comment_mimicking_declaration_still_fails(self):
-        """A human comment quoting the declaration header must never pass —
-        measured on #860 (status comment 18:16:30Z embeds the phrase)."""
+        """The accepted App declaration is the positive control. Each negative
+        case changes exactly one identity dimension, proving that a human
+        author or a different publisher cannot borrow the valid file list."""
         small = ["src/A.java", "src/B.java"]
         approval = {
             "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
             "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z", "body": "",
         }
-        human_mimic = {
-            "id": 78, "user": {"login": "waelhe"},
-            "created_at": "2026-12-12T18:16:30Z",
-            "body": ("Files selected for processing: 2</strong></summary>\n<dl><dd>\n"
-                     "* " + BT2 + "src/A.java" + BT2 + "\n* " + BT2 + "src/B.java" + BT2 +
-                     "\n</dd></dl></details>"),
-            "performed_via_github_app": None,
+        body = (
+            "<!-- coderabbit-ai-generated:v1 -->\n"
+            "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
+            "<details><summary><strong>Files selected for processing: 2</strong></summary>\n"
+            "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n* "
+            + BT2 + "src/B.java" + BT2 + "\n</dd></dl></details>"
+        )
+        valid_app_comment = {
+            "id": 78, "node_id": "IC_valid_app_comment",
+            "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T17:45:00Z",
+            "updated_at": "2026-12-12T17:45:00Z",
+            "body": body,
+            "performed_via_github_app": {"slug": "coderabbitai"},
         }
         base = {path: (path + "-base", "100644", "blob") for path in small}
         head = {path: (path + "-head", "100644", "blob") for path in small}
-        client = self.client(
-            pulls={50: self.candidate_pull, 51: self.shard_pull},
-            reviews={50: [approval], 51: [self.shard_review]},
-            files={50: [{"filename": path} for path in small],
-                   51: [{"filename": path} for path in small]},
-            trees={
-                "mb-1": base, self.trusted_base: dict(base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
-                "head-A": head, "shard-head-A": head,
-            },
-            manifests={},
-            comments={50: [human_mimic]},
-        )
+
+        def client_for(comment):
+            return self.client(
+                pulls={50: self.candidate_pull, 51: self.shard_pull},
+                reviews={50: [approval], 51: [self.shard_review]},
+                files={50: [{"filename": path} for path in small],
+                       51: [{"filename": path} for path in small]},
+                trees={
+                    "mb-1": base,
+                    self.trusted_base: dict(
+                        base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                    "head-A": head, "shard-head-A": head,
+                },
+                manifests={},
+                comments={50: [comment]},
+            )
+
+        # A fully valid declaration must pass before identity is varied.
+        self.assertIsNone(self.run_gate(client_for(valid_app_comment)))
+
+        human_author = dict(
+            valid_app_comment, id=79, node_id="IC_human_author",
+            user={"login": "waelhe"})
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
-            self.run_gate(client)
+            self.run_gate(client_for(human_author))
+
+        other_publisher = dict(
+            valid_app_comment, id=80, node_id="IC_other_publisher",
+            performed_via_github_app={"slug": "another-app"})
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(client_for(other_publisher))
 
 
     def test_declaration_on_another_head_is_not_evidence(self):
