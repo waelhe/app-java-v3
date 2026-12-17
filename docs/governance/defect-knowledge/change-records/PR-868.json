@@ -44,7 +44,9 @@
     "Before either direct or manifest PASS, the verifier re-reads the live PR head/base and obtains the final CodeRabbit review history as its last remote request; the final review snapshot must match the initial verdict and every range-defining blocking review.",
     "A direct App-comment PASS re-reads the REST comment and GraphQL editor/body/update snapshot after validating the exact PR head and before the final review-history query; it requires the exact same comment identity and parsed current-head file list. Because GitHub exposes a comment-wide lastEditedAt rather than a per-declaration-block edit time, any edit after the latest formal review is ineligible until a subsequent formal review on that exact head follows the edit.",
     "OpenAPI compatibility compares the release tag in a detached temporary Git worktree; it never checks out a historical tag or restores tracked files/index entries in the caller's worktree.",
-    "The OpenAPI compatibility script declares its Maven wrapper-properties path explicitly before set -u-sensitive baseline handling and verifies the detached baseline invocation through CI regression tests."
+    "The OpenAPI compatibility script declares its Maven wrapper-properties path explicitly before set -u-sensitive baseline handling and verifies the detached baseline invocation through CI regression tests.",
+    "Historical CodeRabbit blocker heads are skipped only when GitHub GET /commits/<sha> returns HTTP 422 with the exact message 'No commit found for SHA: <sha>'; generic 404/422, authentication, permission, rate-limit, network, malformed-response and Compare failures remain fatal. A surviving historical commit is passed to the Compare API to establish ancestry.",
+    "An edited CodeRabbit App declaration is eligible only when its lastEditedAt is strictly earlier than the latest formal review on the exact candidate head. Equal timestamp seconds are rejected because GitHub's timestamp precision cannot prove which event occurred first."
   ],
   "doors": [
     ".ci/check_coderabbit_review_coverage.py GitHub.branch_push_time — exact branch/ref/after-SHA activity evidence",

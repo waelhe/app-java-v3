@@ -353,6 +353,48 @@ class CoverageObligationTests(unittest.TestCase):
         self.assertEqual(excluded, [])
 
 
+class MissingReviewCommitTests(unittest.TestCase):
+    def setUp(self):
+        self.client = gate.GitHub("example/repo", "token")
+        self.sha = "a" * 40
+
+    def test_only_exact_no_commit_for_sha_422_is_skippable(self):
+        def missing(root, path):
+            self.assertEqual(path, f"/commits/{self.sha}")
+            raise gate.GitHubAPIError(
+                path, 422, f"No commit found for SHA: {self.sha}",
+                json.dumps({"message": f"No commit found for SHA: {self.sha}"}))
+
+        self.client.get_from = missing
+        self.assertFalse(self.client.commit_is_resolvable(self.sha))
+
+    def test_generic_404_is_not_treated_as_an_unresolvable_review_head(self):
+        self.client.get_from = lambda root, path: (_ for _ in ()).throw(
+            gate.GitHubAPIError(path, 404, "Not Found",
+                                json.dumps({"message": "Not Found"})))
+        with self.assertRaisesRegex(gate.GitHubAPIError, "HTTP 404"):
+            self.client.commit_is_resolvable(self.sha)
+
+    def test_unrelated_422_is_not_treated_as_an_unresolvable_review_head(self):
+        self.client.get_from = lambda root, path: (_ for _ in ()).throw(
+            gate.GitHubAPIError(path, 422, "Validation Failed",
+                                json.dumps({"message": "Validation Failed"})))
+        with self.assertRaisesRegex(gate.GitHubAPIError, "HTTP 422"):
+            self.client.commit_is_resolvable(self.sha)
+
+    def test_permission_failure_is_not_treated_as_an_unresolvable_review_head(self):
+        self.client.get_from = lambda root, path: (_ for _ in ()).throw(
+            gate.GitHubAPIError(path, 403, "Resource not accessible by integration",
+                                json.dumps({"message": "Resource not accessible by integration"})))
+        with self.assertRaisesRegex(gate.GitHubAPIError, "HTTP 403"):
+            self.client.commit_is_resolvable(self.sha)
+
+    def test_exact_commit_response_must_match_requested_sha(self):
+        self.client.get_from = lambda root, path: {"sha": "b" * 40}
+        with self.assertRaisesRegex(gate.GateError, "did not return the exact review head"):
+            self.client.commit_is_resolvable(self.sha)
+
+
 class MergeBaseTests(unittest.TestCase):
     def test_uses_compare_endpoint_and_returns_merge_base(self):
         client = gate.GitHub("example/repo", "token")
@@ -485,9 +527,15 @@ class BranchPushActivityTests(unittest.TestCase):
 
 class ExpectedReviewRangeStartTests(unittest.TestCase):
     class Client:
-        def __init__(self, merge_bases):
+        def __init__(self, merge_bases, missing_commits=None):
             self.merge_bases = merge_bases
+            self.missing_commits = set(missing_commits or ())
             self.calls = []
+            self.resolution_calls = []
+
+        def commit_is_resolvable(self, sha, source_repo=None):
+            self.resolution_calls.append((sha, source_repo))
+            return sha not in self.missing_commits
 
         def merge_base(self, base_sha, head_sha, source_repo=None):
             self.calls.append((base_sha, head_sha, source_repo))
@@ -537,6 +585,32 @@ class ExpectedReviewRangeStartTests(unittest.TestCase):
                 self.current_head, gate.BOT, self.merge_base),
             self.merge_base,
         )
+
+    def test_unresolvable_newest_blocker_falls_back_to_older_review_or_merge_base(self):
+        older = {
+            "id": 1, "user": {"login": gate.BOT}, "commit_id": self.older_head,
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T10:00:00Z",
+        }
+        newest_but_missing = {
+            "id": 2, "user": {"login": gate.BOT}, "commit_id": self.previous_head,
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T12:00:00Z",
+        }
+        client = self.Client(
+            {(self.older_head, self.current_head): self.older_head},
+            missing_commits={self.previous_head},
+        )
+        self.assertEqual(
+            gate.expected_review_range_start(
+                client, [older, newest_but_missing, self.current_approval],
+                self.current_head, gate.BOT, self.merge_base),
+            self.older_head,
+        )
+        self.assertEqual(
+            client.resolution_calls,
+            [(self.previous_head, None), (self.older_head, None)],
+        )
+        self.assertEqual(
+            client.calls, [(self.older_head, self.current_head, None)])
 
     def test_same_head_blocking_review_requires_full_pr_range(self):
         same_head_blocker = {
@@ -1714,6 +1788,12 @@ class RunPathTests(ManifestTests):
         })
         self.assertIsNone(self.run_gate(reviewed_after_edit))
 
+        # F: the App edit and formal approval can share one timestamp second.
+        # At second-level precision their order is unknowable, so equality
+        # must be rejected just like an edit strictly after the review.
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(make_client(bot_comment(
+                "2026-12-12T17:41:00Z", "2026-12-12T18:15:00Z")))
 
     def test_stale_block_no_longer_aborts_before_valid_comment(self):
         """CodeRabbit full-review round on 21f7d85b, Major finding, adopted:

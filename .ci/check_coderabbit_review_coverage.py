@@ -28,6 +28,17 @@ class GateError(RuntimeError):
     pass
 
 
+class GitHubAPIError(GateError):
+    """Structured REST error; callers may classify only exact documented failures."""
+
+    def __init__(self, path, status_code, api_message, detail):
+        self.path = path
+        self.status_code = status_code
+        self.api_message = api_message
+        self.detail = detail
+        super().__init__(f"GitHub API {path}: HTTP {status_code}: {detail}")
+
+
 def need(condition, message):
     if not condition:
         raise GateError(message)
@@ -87,7 +98,12 @@ class GitHub:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:800]
-            raise GateError(f"GitHub API {path}: HTTP {exc.code}: {detail}") from exc
+            try:
+                payload = json.loads(detail)
+            except (TypeError, ValueError):
+                payload = {}
+            api_message = payload.get("message") if isinstance(payload, dict) else None
+            raise GitHubAPIError(path, exc.code, api_message, detail) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             raise GateError(f"GitHub API {path}: {exc}") from exc
 
@@ -287,6 +303,31 @@ class GitHub:
         need(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None,
              "compare did not return a usable merge-base SHA")
         return value
+
+    def commit_is_resolvable(self, sha, source_repo=None):
+        """Return False only for GitHub's exact missing-commit response.
+
+        The Compare endpoint documents 404 as generic "Resource not found" and
+        422 as generic validation/spam failure. Neither status alone proves an
+        old review head was garbage-collected. A separate Get-a-commit lookup
+        provides the specific 422 message "No commit found for SHA: <sha>".
+        Only that exact status+message pair is treated as an unavailable old
+        review head. Permission, repository, rate-limit, network, malformed
+        response, generic 404/422, and all Compare errors remain fail-closed.
+        """
+        need(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) is not None,
+             "review head SHA is invalid")
+        root = self.repo_root(source_repo)
+        try:
+            response = self.get_from(root, f"/commits/{sha}")
+        except GitHubAPIError as exc:
+            if (exc.status_code == 422
+                    and exc.api_message == f"No commit found for SHA: {sha}"):
+                return False
+            raise
+        need(isinstance(response, dict) and response.get("sha") == sha,
+             f"GitHub commit lookup did not return the exact review head {sha}")
+        return True
 
     def checks(self, sha, source_repo=None):
         root = self.repo_root(source_repo)
@@ -645,6 +686,12 @@ def expected_review_range_start(client, reviews, head_sha, login,
         previous_head = review.get("commit_id")
         if not isinstance(previous_head, str) or not re.fullmatch(r"[0-9a-f]{40}", previous_head):
             continue
+        # A force-push/rebase can make an old review commit unavailable. Skip
+        # only when GitHub's Get-a-commit endpoint returns its exact
+        # "No commit found for SHA: <sha>" 422 response. Generic 404/422,
+        # permission failures, rate limits and Compare errors remain fatal.
+        if not client.commit_is_resolvable(previous_head, source_repo):
+            continue
         if client.merge_base(previous_head, head_sha, source_repo) == previous_head:
             return previous_head
     return merge_base_sha
@@ -872,12 +919,13 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         else:
             continue
         # GitHub exposes lastEditedAt for the whole comment, not for each
-        # declaration block. If an App edit is later than the latest formal
-        # review, we cannot prove that the file-list block remained unchanged
-        # after that verdict. Fail closed; a new formal review on this exact
-        # head must follow the edit before the declaration can be accepted.
+        # declaration block. We accept an edited declaration only when the
+        # latest formal review is strictly later than lastEditedAt. A later or
+        # same-second review does not prove event ordering at GitHub's
+        # timestamp precision; a new formal review on this exact head must
+        # strictly follow the edit before the declaration can be accepted.
         if (effective < head_pushed_at
-                or (newest_review_time and effective > newest_review_time)):
+                or (newest_review_time and effective >= newest_review_time)):
             continue
         # A declaration that TIMESTAMPS equal to the newest blocking review
         # carries no ordering evidence: "not before" must mean strictly
