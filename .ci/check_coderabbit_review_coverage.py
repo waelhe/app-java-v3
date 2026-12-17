@@ -611,7 +611,11 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
        stops the coverage decision instead of falling back to an older one
        (CodeRabbit round on d1c7dfb0, Minor finding). Only an unreadable
        declaration older than an already-verified candidate is skipped — it
-       is superseded in the same total order the tie-check enforces.
+       is superseded in the same total order the tie-check enforces — and
+       only when its trusted REST updated_at is provably older than the
+       newest surviving candidate's effective second; a same-second
+       unreadable entry is a hidden tie and rejects the round (CodeRabbit
+       round on 7a7493c8, Minor finding).
     5. The verdict itself still comes ONLY from review objects — the caller
        enforces GOOD_STATES before this fallback runs. A CHANGES_REQUESTED
        or DISMISSED newest review cannot be overridden by the declaration.
@@ -686,10 +690,37 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
     # coverage decision (fail closed; the operator re-runs the gate once the
     # round's evidence is stable). Only an unverifiable declaration OLDER
     # than an already-verified surviving candidate is safely skipped — it is
-    # superseded in the same total order the final tie-check enforces.
+    # superseded in the same total order the final tie-check enforces — UNLESS
+    # its trusted REST updated_at TIES the newest surviving candidate's
+    # effective second: the skipped entry never reaches the tie-check, so an
+    # equal second cannot be proven older and the round is rejected instead
+    # (CodeRabbit round on 7a7493c8, Minor finding, adopted).
     declarations.sort(key=lambda pair: ((pair[0].get("updated_at") or ""),
                                          pair[0].get("id") or 0))
     candidates = []
+
+    def skip_unreadable(item, why):
+        """Skip an unreadable declaration, or reject the round on a hidden tie.
+
+        Called only when at least one candidate has already verified and
+        survived: the newest surviving candidate's effective time is the bar,
+        and the skipped entry must be provably older on the trusted REST
+        updated_at clock (the same clock `effective` is read from — equal in
+        the unedited and bot-edited cases alike) before it may be walked
+        past. A same-second entry could be the round's real newest
+        declaration with the higher comment id; skipping it silently would
+        let coverage pass on a possibly-superseded declaration while the
+        final tie-check never sees the skipped one.
+        """
+        skipped_updated = item.get("updated_at") or ""
+        newest_effective = max(c[0] for c in candidates)
+        if skipped_updated >= newest_effective:
+            raise GateError(
+                f"an unreadable CodeRabbit declaration ({why}) shares the "
+                f"effective second {newest_effective} of the newest verifiable "
+                "declaration; coverage cannot order them — re-run this gate "
+                "run once the round's evidence is stable")
+
     for item, block in reversed(declarations):
         metadata = editor_metadata.get(item.get("node_id"))
         if metadata is None:
@@ -699,6 +730,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
                     "through GraphQL; coverage cannot fall back to an older "
                     "declaration — re-run this gate run once the round's evidence "
                     "is stable")
+            skip_unreadable(item, "missing from the GraphQL response")
             continue
         # REST and GraphQL are separate API reads. Do not combine a REST body
         # from one version with editor/timestamp metadata from another: an
@@ -717,6 +749,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
                     "REST and GraphQL reads; coverage cannot fall back to an older "
                     "declaration — re-run this gate run once the round's evidence "
                     "is stable")
+            skip_unreadable(item, "snapshot drift between the REST and GraphQL reads")
             continue
         if editor is None:
             if last_edited_at is not None or not created or updated != created:

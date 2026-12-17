@@ -1259,6 +1259,94 @@ class RunPathTests(ManifestTests):
         )
         self.assertIsNone(self.run_gate(both_valid_client))
 
+    def test_skipped_unreadable_declaration_cannot_hide_a_tie(self):
+        """A skipped unreadable declaration must be provably older, never tied.
+
+        When a declaration has already verified and survived, an unreadable
+        entry OLDER in the total order is skipped as superseded — but only
+        when its trusted REST updated_at is strictly older than the chosen
+        candidate's effective second. A same-second unreadable entry could
+        be the round's real newest declaration (the higher comment id inside
+        that second), and the final tie-check never sees skipped entries, so
+        the skip would hide the tie and let coverage pass on a possibly
+        superseded declaration. The round is rejected instead (CodeRabbit
+        round on 7a7493c8, Minor finding).
+        """
+        small = ["src/A.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z", "body": "",
+        }
+        def app_comment(cid, created, updated):
+            return {
+                "id": cid, "node_id": f"IC_tie_{cid}", "user": {"login": gate.BOT},
+                "created_at": created, "updated_at": updated,
+                "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
+                         "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
+                         + shard_review_body(small)),
+                "performed_via_github_app": {"slug": "coderabbitai"},
+            }
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+
+        def build(comments, editors):
+            return self.client(
+                pulls={50: self.candidate_pull, 51: self.shard_pull},
+                reviews={50: [approval], 51: [self.shard_review]},
+                files={50: [{"filename": "src/A.java"}],
+                       51: [{"filename": "src/A.java"}]},
+                trees={
+                    "mb-1": base,
+                    self.trusted_base: dict(
+                        base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                    "head-A": head, "shard-head-A": head,
+                },
+                comments={50: comments},
+                comment_editors=editors,
+            )
+
+        # Tie shape: the surviving candidate (id 81) and the unreadable
+        # skipped entry (id 80) share the effective second 17:25:36 — the
+        # skip cannot prove the unreadable one older, so the round fails.
+        with self.subTest(label="unreadable skipped entry ties the chosen candidate's second"):
+            surviving = app_comment(81, "2026-12-12T17:25:36Z", "2026-12-12T17:25:36Z")
+            unreadable_tie = app_comment(80, "2026-12-12T17:25:36Z", "2026-12-12T17:25:36Z")
+            client = build(
+                [surviving, unreadable_tie],
+                {
+                    f"IC_tie_81": {"editor": None, "last_edited_at": None},
+                    f"IC_tie_80": {
+                        "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                        "last_edited_at": "2026-12-12T17:25:36Z",
+                        "body": unreadable_tie["body"] + "\nfixed after the REST read",
+                    },
+                },
+            )
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "shares the effective second"):
+                self.run_gate(client)
+
+        # Provably-older shape: the surviving candidate is the newer comment
+        # (18:05:00) and the unreadable skipped entry is strictly older
+        # (17:25:36) on the trusted clock — the skip is safe and coverage
+        # passes through the verified candidate.
+        with self.subTest(label="unreadable skipped entry provably older than the candidate"):
+            surviving_newer = app_comment(82, "2026-12-12T18:05:00Z", "2026-12-12T18:05:00Z")
+            unreadable_older = app_comment(81, "2026-12-12T17:25:36Z", "2026-12-12T17:25:36Z")
+            client = build(
+                [surviving_newer, unreadable_older],
+                {
+                    f"IC_tie_82": {"editor": None, "last_edited_at": None},
+                    f"IC_tie_81": {
+                        "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                        "last_edited_at": "2026-12-12T17:25:36Z",
+                        "body": unreadable_older["body"] + "\nfixed after the REST read",
+                    },
+                },
+            )
+            self.assertIsNone(self.run_gate(client))
+
     def test_app_comment_declaration_fails_closed_without_exact_push_activity(self):
         small = ["src/A.java"]
         approval = {
