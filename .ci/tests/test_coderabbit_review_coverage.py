@@ -1161,8 +1161,103 @@ class RunPathTests(ManifestTests):
                         **snapshot,
                     }},
                 )
-                with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+                # The drift race on the round's only (and therefore newest)
+                # declaration stops the coverage decision with the specific
+                # no-fallback message (CodeRabbit round on d1c7dfb0, Minor
+                # finding) rather than the generic absent-declaration one.
+                with self.assertRaisesRegex(
+                        gate.GateError,
+                        "drifted between the REST and GraphQL reads"):
                     self.run_gate(client)
+
+    def test_unreadable_newest_declaration_blocks_older_fallback(self):
+        """An unreadable NEWEST declaration must stop coverage, not fall back.
+
+        REST can return two App declarations for one head: an older valid
+        comment and the round's newer comment. When the newer comment's
+        snapshot is unverifiable (GraphQL returns no metadata, or its
+        body/updated_at drift from the REST read because the App edited the
+        comment between the two calls), selecting the older declaration
+        would pass coverage on stale evidence while the round's actual
+        newest declaration — possibly the malformed one the drift hides —
+        sits unread. The fail-closed rule stops the decision instead of
+        falling back (CodeRabbit round on d1c7dfb0, Minor finding). Only an
+        unreadable declaration OLDER than an already-verified candidate is
+        safely skipped — it is superseded.
+        """
+        small = ["src/A.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z", "body": "",
+        }
+        older_valid = {
+            "id": 81, "node_id": "IC_older_valid_81", "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T17:25:36Z",
+            "updated_at": "2026-12-12T17:25:36Z",
+            "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
+                     "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
+                     + shard_review_body(small)),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        newer_drifting = dict(
+            older_valid,
+            id=82, node_id="IC_newer_drift_82",
+            created_at="2026-12-12T18:05:00Z",
+            updated_at="2026-12-12T18:05:00Z",
+        )
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        common = dict(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": "src/A.java"}],
+                   51: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: dict(
+                    base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": head, "shard-head-A": head,
+            },
+            comments={50: [older_valid, newer_drifting]},
+        )
+        for label, editors in (
+            ("newest comment edited between the REST and GraphQL reads",
+             {"IC_older_valid_81": {"editor": None, "last_edited_at": None},
+              "IC_newer_drift_82": {
+                  "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                  "last_edited_at": "2026-12-12T18:05:00Z",
+                  "body": newer_drifting["body"] + "\nfixed after the REST read",
+              }}),
+        ):
+            with self.subTest(label=label):
+                client = self.client(comment_editors=editors, **common)
+                with self.assertRaisesRegex(
+                        gate.GateError,
+                        r"drifted between the REST and GraphQL reads"):
+                    self.run_gate(client)
+        # The sibling failure mode — GraphQL metadata MISSING for the newest
+        # comment — is unreachable through the production client: its
+        # comment_editors() fails closed inside itself on incomplete node
+        # lists (nodes length mismatch, wrong typename, missing snapshot
+        # fields), so a sparse result never reaches this fallback. The
+        # declaring_bot_comment metadata-None branch carries the same
+        # no-fallback stop for any future sparse client; the RunClient here
+        # always materializes every requested node, so the drift race is the
+        # reachable path this integration test pins.
+
+        # Control: with BOTH snapshots consistent the older valid
+        # declaration still cannot pass — the newest comment verifies and
+        # the total order selects it; its block parses to the same file, so
+        # coverage passes only through the NEWEST evidence, never a
+        # fallback below an unreadable one.
+        both_valid_client = self.client(
+            comment_editors={
+                "IC_older_valid_81": {"editor": None, "last_edited_at": None},
+                "IC_newer_drift_82": {"editor": None, "last_edited_at": None},
+            },
+            **common,
+        )
+        self.assertIsNone(self.run_gate(both_valid_client))
 
     def test_app_comment_declaration_fails_closed_without_exact_push_activity(self):
         small = ["src/A.java"]

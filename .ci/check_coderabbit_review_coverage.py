@@ -604,7 +604,14 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
        edit fields are null and REST created_at equals updated_at; if edited,
        the final editor must be this CodeRabbit Bot login and lastEditedAt
        supplies the effective declaration time. Human/other editors and
-       ambiguous edit metadata are rejected.
+       ambiguous edit metadata are rejected. A snapshot that CANNOT be
+       verified (GraphQL metadata missing, or its body/updated_at drifting
+       from the REST read) is not a rejection: the declaration is UNREADABLE,
+       and an unreadable declaration NEWER than every surviving candidate
+       stops the coverage decision instead of falling back to an older one
+       (CodeRabbit round on d1c7dfb0, Minor finding). Only an unreadable
+       declaration older than an already-verified candidate is skipped — it
+       is superseded in the same total order the tie-check enforces.
     5. The verdict itself still comes ONLY from review objects — the caller
        enforces GOOD_STATES before this fallback runs. A CHANGES_REQUESTED
        or DISMISSED newest review cannot be overridden by the declaration.
@@ -665,10 +672,33 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
     # REST's author/app fields do not change when a human edits a bot comment.
     # GraphQL editor/lastEditedAt are the authoritative last-writer evidence.
     editor_metadata = client.comment_editors([item for item, _ in declarations])
+    # CodeRabbit round on d1c7dfb0 (Minor finding, adopted): snapshot
+    # verification failure is NOT a semantic rejection. When GraphQL returns
+    # no metadata for the comment, or its body/updated_at drift from the REST
+    # read (the App edited the comment between the two calls), the round's
+    # freshest declaration is UNREADABLE — it may be the malformed one the
+    # drift is hiding, and skipping it silently falls back to an OLDER
+    # declaration that then passes coverage with an empty approval. Walk the
+    # declarations NEWEST-first (REST updated_at is the effective declaration
+    # time in both the unedited and the bot-edited case, and the comment id
+    # orders same-second creations): the first snapshot-unverifiable
+    # declaration reached while NO candidate has yet verified stops the
+    # coverage decision (fail closed; the operator re-runs the gate once the
+    # round's evidence is stable). Only an unverifiable declaration OLDER
+    # than an already-verified surviving candidate is safely skipped — it is
+    # superseded in the same total order the final tie-check enforces.
+    declarations.sort(key=lambda pair: ((pair[0].get("updated_at") or ""),
+                                         pair[0].get("id") or 0))
     candidates = []
-    for item, block in declarations:
+    for item, block in reversed(declarations):
         metadata = editor_metadata.get(item.get("node_id"))
         if metadata is None:
+            if not candidates:
+                raise GateError(
+                    "the newest CodeRabbit declaration comment could not be read "
+                    "through GraphQL; coverage cannot fall back to an older "
+                    "declaration — re-run this gate run once the round's evidence "
+                    "is stable")
             continue
         # REST and GraphQL are separate API reads. Do not combine a REST body
         # from one version with editor/timestamp metadata from another: an
@@ -681,6 +711,12 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         updated = item.get("updated_at") or ""
         if (metadata.get("body") != (item.get("body") or "")
                 or metadata.get("updated_at") != updated):
+            if not candidates:
+                raise GateError(
+                    "the newest CodeRabbit declaration comment drifted between the "
+                    "REST and GraphQL reads; coverage cannot fall back to an older "
+                    "declaration — re-run this gate run once the round's evidence "
+                    "is stable")
             continue
         if editor is None:
             if last_edited_at is not None or not created or updated != created:
