@@ -236,15 +236,15 @@ class GitHub:
                 event for event in events
                 if event.get("ref") == ref
                 and event.get("after") == head_sha
-                and isinstance(event.get("pushed_at"), str)
+                and isinstance(event.get("timestamp"), str)
                 and re.fullmatch(
                     r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",
-                    event["pushed_at"],
+                    event["timestamp"],
                 )
             )
         need(matches,
              f"GitHub activity has no push/force-push/branch-creation record for {ref} at head {head_sha}")
-        return max(matches, key=lambda event: event["pushed_at"])["pushed_at"]
+        return max(matches, key=lambda event: event["timestamp"])["timestamp"]
 
     def files(self, number):
         return self.pages(f"/pulls/{number}/files")
@@ -379,6 +379,37 @@ def candidate_review_snapshot(reviews, sha, login):
     )
 
 
+def verify_final_candidate_state(client, number, candidate, initial_reviews,
+                                require_head_review):
+    """Make verdict/history validation the last remote read before PASS."""
+    current = client.pull(number)
+    need(current.get("state") == "open",
+         "candidate PR closed while verifying coverage; re-run this gate")
+    need(current.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
+         and current.get("base", {}).get("sha") == candidate["base"]["sha"],
+         "candidate PR base changed while verifying coverage; re-run this gate")
+    need(current.get("head", {}).get("sha") == candidate["head"]["sha"]
+         and current.get("head", {}).get("ref") == candidate["head"].get("ref")
+         and (current.get("head", {}).get("repo") or {}).get("full_name")
+             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
+         "candidate PR head changed while verifying coverage; re-run this gate")
+
+    # This is deliberately the final network request before PASS.
+    final_reviews = client.reviews(number)
+    final_latest = latest_review(final_reviews, candidate["head"]["sha"], BOT)
+    if require_head_review:
+        need(final_latest is not None and final_latest.get("state") in GOOD_STATES,
+             "the latest CodeRabbit review changed or is no longer acceptable while verifying candidate coverage; re-run this gate")
+    else:
+        need(final_latest is None or final_latest.get("state") in GOOD_STATES,
+             "a blocking CodeRabbit verdict arrived while verifying candidate coverage; re-run this gate")
+    need(
+        candidate_review_snapshot(final_reviews, candidate["head"]["sha"], BOT)
+        == candidate_review_snapshot(initial_reviews, candidate["head"]["sha"], BOT),
+        "CodeRabbit review evidence changed while verifying candidate coverage; re-run this gate",
+    )
+
+
 # The header is matched WITHOUT requiring a numeric count: a body whose
 # header carries an unparseable count (e.g. "Files selected for processing:
 # unknown") is a malformed declaration and must reach ``processed_files``,
@@ -451,7 +482,7 @@ def declaring_review(reviews, sha, login, states):
 def _head_pushed_at(client, head_sha, candidate):
     """The GitHub-recorded push time for the exact candidate branch and SHA.
 
-    GitHub's repository-activity endpoint supplies a server-side pushed_at
+    GitHub's repository-activity endpoint supplies a server-side activity timestamp
     together with the branch ref and resulting after SHA. Requiring both
     values binds the lower bound to the exact PR head; Git author/committer
     dates are deliberately not used because they are commit metadata, not
@@ -813,7 +844,13 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
             effective = last_edited_at
         else:
             continue
-        if effective < head_pushed_at or effective > newest_review_time:
+        # A bot may update the same current-head declaration after its final
+        # review (for example, to publish a corrected summary). That edit is
+        # accepted only after the REST/GraphQL snapshot is verified here and
+        # the caller re-reads the exact declaration before PASS. The comment's
+        # creation time remains bounded by the current review round above;
+        # lastEditedAt alone is never treated as proof of a fresh review block.
+        if effective < head_pushed_at:
             continue
         # A declaration that TIMESTAMPS equal to the newest blocking review
         # carries no ordering evidence: "not before" must mean strictly
@@ -1079,9 +1116,10 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             expected_start_sha = expected_review_range_start(
                 client, candidate_reviews, head_sha, BOT,
                 candidate_merge_base, candidate_head_repo)
+            candidate_head_pushed_at = _head_pushed_at(client, head_sha, candidate)
             comment, selected = declaring_bot_comment(
                 client, client.issue_comments(number), candidate_reviews, head_sha, BOT,
-                head_pushed_at=_head_pushed_at(client, head_sha, candidate),
+                head_pushed_at=candidate_head_pushed_at,
                 expected_range_start_sha=expected_start_sha)
             if comment is not None:
                 review, declaration_source = comment, "CodeRabbit app comment"
@@ -1098,29 +1136,28 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
              f"candidate CodeRabbit review lists paths outside its diff: {sorted(direct-set(candidate_changes))}")
         if direct == set(candidate_changes):
             if declaration_source == "CodeRabbit app comment":
-                # The review verdict and range baseline are separate reads
-                # from the App declaration. Re-fetch the review set just
-                # before PASS so a same-head CHANGES_REQUESTED/DISMISSED
-                # review or a changed range-defining blocker cannot race
-                # past the earlier verdict check.
-                refreshed_reviews = client.reviews(number)
-                refreshed_latest = latest_review(refreshed_reviews, head_sha, BOT)
-                need(refreshed_latest is not None
-                     and refreshed_latest.get("state") in GOOD_STATES,
-                     "the latest CodeRabbit review changed or is no longer "
-                     "acceptable while verifying the App-comment declaration; "
-                     "re-run this gate")
+                # REST and GraphQL are separate reads. Re-fetch the App
+                # declaration and require the same comment and same parsed
+                # file list immediately before the final verdict read.
+                refreshed_comment, refreshed_selected = declaring_bot_comment(
+                    client, client.issue_comments(number), candidate_reviews, head_sha, BOT,
+                    head_pushed_at=candidate_head_pushed_at,
+                    expected_range_start_sha=expected_start_sha)
                 need(
-                    candidate_review_snapshot(refreshed_reviews, head_sha, BOT)
-                    == candidate_review_snapshot(candidate_reviews, head_sha, BOT),
-                    "CodeRabbit review evidence changed while verifying the "
-                    "App-comment declaration; re-run this gate")
+                    refreshed_comment is not None
+                    and refreshed_comment.get("id") == review.get("id")
+                    and refreshed_selected == selected,
+                    "CodeRabbit App declaration changed while verifying coverage; re-run this gate",
+                )
+                # Complete all baseline API work before the final review read.
                 refreshed_start_sha = expected_review_range_start(
-                    client, refreshed_reviews, head_sha, BOT,
+                    client, candidate_reviews, head_sha, BOT,
                     candidate_merge_base, candidate_head_repo)
                 need(refreshed_start_sha == expected_start_sha,
-                     "the CodeRabbit review-range baseline changed while "
-                     "verifying the App-comment declaration; re-run this gate")
+                     "the CodeRabbit review-range baseline changed while verifying the App-comment declaration; re-run this gate")
+            verify_final_candidate_state(
+                client, number, candidate, candidate_reviews,
+                require_head_review=True)
             print(f"PASS — all {len(candidate_changes)} changed paths are listed in CodeRabbit review "
                   f"{review['id']} (declaration source: {declaration_source}).")
             return
@@ -1194,6 +1231,12 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         alternatives.update(paths)
 
     ensure_exact_coverage(obligation, reviewed, alternatives)
+    # The manifest route may follow a partial direct declaration or an
+    # oversized diff. Revalidate the live PR and review verdict only after
+    # every shard/check read, with reviews as the final remote request.
+    verify_final_candidate_state(
+        client, number, candidate, candidate_reviews,
+        require_head_review=(len(candidate_by_name) <= MAX_FILES))
     print(f"PASS — candidate {head_sha}; paths={len(candidate_changes)} "
           f"(coverage obligation {len(obligation)} + gate metadata {len(gate_metadata)}), "
           f"CodeRabbit={len(reviewed)}, alternatives={len(alternatives)}, "

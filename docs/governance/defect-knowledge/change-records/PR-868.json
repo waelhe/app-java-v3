@@ -39,7 +39,11 @@
     "A malformed declaration for the matching head cannot fall back to an older declaration. Missing GraphQL nodes/errors and ambiguous edit metadata fail closed.",
     "The expired Trivy ignore for CVE-2026-102554 is removed only after the GraphQL Java 25.2 artifact replaces shaded Guava 32.1.2-jre with 33.8.0-jre.",
     "The Failsafe JUnit Platform provider graph is resolved once in the Build (JDK 25) job before the eight app integration shards fan out. The existing setup-java cache:maven is saved after build and restored by each shard; app shards retain Maven 3.10.0 -UA. No test is skipped and no Surefire/Failsafe or dependency version is altered.",
-    "For the CI Maven dependency cache, Build is the sole cache writer and all other Maven jobs are read-only consumers on an identical dependency/cache key. The key hashes all POMs, Maven wrapper properties, Maven extensions, and the CI workflow itself so the prefetch step invalidates a stale cache exactly once."
+    "For the CI Maven dependency cache, Build is the sole cache writer and all other Maven jobs are read-only consumers on an identical dependency/cache key. The key hashes all POMs, Maven wrapper properties, Maven extensions, and the CI workflow itself so the prefetch step invalidates a stale cache exactly once.",
+    "GitHub repository-activity events are ordered by the API's server timestamp field and accepted only when both the exact refs/heads/<branch> and resulting after SHA match the candidate head.",
+    "Before either direct or manifest PASS, the verifier re-reads the live PR head/base and obtains the final CodeRabbit review history as its last remote request; the final review snapshot must match the initial verdict and every range-defining blocking review.",
+    "A direct App-comment PASS re-reads the REST comment and GraphQL editor/body/update snapshot, then requires the exact same comment identity and parsed current-head file list. Bot edits after approval are accepted only when the declaration is revalidated and unchanged.",
+    "OpenAPI compatibility compares the release tag in a detached temporary Git worktree; it never checks out a historical tag or restores tracked files/index entries in the caller's worktree."
   ],
   "doors": [
     ".ci/check_coderabbit_review_coverage.py GitHub.branch_push_time — exact branch/ref/after-SHA activity evidence",

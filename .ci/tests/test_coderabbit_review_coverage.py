@@ -399,16 +399,16 @@ class BranchPushActivityTests(unittest.TestCase):
             if query.get("activity_type") == ["push"]:
                 return [
                     {"ref": expected_ref, "after": "b" * 40,
-                     "pushed_at": "2026-12-12T17:00:00Z"},
+                     "timestamp": "2026-12-12T17:00:00Z"},
                     {"ref": "refs/heads/main", "after": head,
-                     "pushed_at": "2026-12-12T18:00:00Z"},
+                     "timestamp": "2026-12-12T18:00:00Z"},
                     {"ref": expected_ref, "after": head,
-                     "pushed_at": "2026-12-12T17:24:53Z"},
+                     "timestamp": "2026-12-12T17:24:53Z"},
                 ]
             if query.get("activity_type") == ["force_push"]:
                 return [
                     {"ref": expected_ref, "after": head,
-                     "pushed_at": "2026-12-12T17:25:00Z"},
+                     "timestamp": "2026-12-12T17:25:00Z"},
                 ]
             if query.get("activity_type") == ["branch_creation"]:
                 return []
@@ -425,9 +425,9 @@ class BranchPushActivityTests(unittest.TestCase):
         head = "a" * 40
         self.client.get_from = lambda root, path, api_version="2022-11-28": [
             {"ref": "refs/heads/another-branch", "after": head,
-             "pushed_at": "2026-12-12T17:24:53Z"},
+             "timestamp": "2026-12-12T17:24:53Z"},
             {"ref": "refs/heads/review-candidate", "after": "b" * 40,
-             "pushed_at": "2026-12-12T17:24:53Z"},
+             "timestamp": "2026-12-12T17:24:53Z"},
         ]
         with self.assertRaisesRegex(gate.GateError, "no push/force-push/branch-creation record"):
             self.client.branch_push_time("review-candidate", head)
@@ -436,7 +436,15 @@ class BranchPushActivityTests(unittest.TestCase):
         head = "a" * 40
         self.client.get_from = lambda root, path, api_version="2022-11-28": [
             {"ref": "refs/heads/review-candidate", "after": head,
-             "pushed_at": "not-a-timestamp"},
+             "timestamp": "not-a-timestamp"},
+        ]
+        with self.assertRaisesRegex(gate.GateError, "no push/force-push/branch-creation record"):
+            self.client.branch_push_time("review-candidate", head)
+
+    def test_missing_push_timestamp_fails_closed(self):
+        head = "a" * 40
+        self.client.get_from = lambda root, path, api_version="2022-11-28": [
+            {"ref": "refs/heads/review-candidate", "after": head},
         ]
         with self.assertRaisesRegex(gate.GateError, "no push/force-push/branch-creation record"):
             self.client.branch_push_time("review-candidate", head)
@@ -454,7 +462,7 @@ class BranchPushActivityTests(unittest.TestCase):
                 return [{
                     "ref": expected_ref,
                     "after": head,
-                    "pushed_at": "2026-12-13T07:05:00Z",
+                    "timestamp": "2026-12-13T07:05:00Z",
                 }]
             return []
 
@@ -713,6 +721,7 @@ class RunClient:
         return self._files[number]
 
     def reviews(self, number):
+        self.calls.append(("reviews", number))
         return self._reviews[number]
 
     def issue_comments(self, number):
@@ -861,6 +870,30 @@ class RunPathTests(ManifestTests):
         self.assertIn(("merge_base", self.trusted_base, "shard-head-A"), client.calls)
         self.assertLess(client.calls.index(("merge_base", self.trusted_base, "shard-head-A")),
                         client.calls.index(("tree", self.trusted_base)))
+
+    def test_oversized_manifest_path_rechecks_late_blocking_review(self):
+        client = self.client()
+        original_reviews = client.reviews
+        candidate_reads = 0
+        blocking = {
+            "id": 18, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T19:00:00Z",
+            "body": "late blocking verdict",
+        }
+
+        def reviews_with_late_blocker(number):
+            nonlocal candidate_reads
+            if number == 50:
+                candidate_reads += 1
+                return [] if candidate_reads == 1 else [blocking]
+            return original_reviews(number)
+
+        client.reviews = reviews_with_late_blocker
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "latest CodeRabbit review changed or is no longer acceptable"):
+            self.run_gate(client)
+        self.assertEqual(candidate_reads, 2)
 
     def test_oversized_without_manifest_fails_closed(self):
         client = self.client(manifests={})
@@ -1161,6 +1194,55 @@ class RunPathTests(ManifestTests):
             self.run_gate(client)
         self.assertEqual(candidate_review_reads, 2)
 
+
+    def test_app_comment_declaration_is_rechecked_before_pass(self):
+        small = ["src/A.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z", "body": "",
+        }
+        comment = {
+            "id": 77, "node_id": "IC_comment_changes_77", "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T17:45:00Z",
+            "updated_at": "2026-12-12T17:45:00Z",
+            "body": self.app_declaration_body("mb-1", 1, small),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": "src/A.java"}],
+                   51: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: dict(
+                    base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": head, "shard-head-A": head,
+            },
+            manifests={}, comments={50: [comment]},
+        )
+        original_comments = client.issue_comments
+        comment_reads = 0
+
+        def comments_changed_after_first_read(number):
+            nonlocal comment_reads
+            comment_reads += 1
+            if comment_reads == 1:
+                return original_comments(number)
+            changed = dict(
+                comment,
+                body=comment["body"].replace(
+                    "Files selected for processing: 1",
+                    "Files selected for processing: 2"),
+            )
+            return [changed]
+
+        client.issue_comments = comments_changed_after_first_read
+        with self.assertRaisesRegex(gate.GateError, "declared 2 files but listed 1"):
+            self.run_gate(client)
+        self.assertEqual(comment_reads, 2)
 
     def test_app_comment_requires_consistent_rest_graphql_snapshot(self):
         """A REST body and GraphQL editor metadata must describe one version.
@@ -1607,9 +1689,12 @@ class RunPathTests(ManifestTests):
         # C: comment CREATED after the blocking review (edited or not) is this
         # round's fresh declaration → accepted.
         self.assertIsNone(self.run_gate(make_client(bot_comment("2026-12-12T17:41:00Z", "2026-12-12T17:50:00Z"))))
-        # D: comment updated after the newest review (later round) → rejected
-        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
-            self.run_gate(make_client(bot_comment("2026-12-12T17:41:00Z", "2026-12-12T18:16:30Z")))
+        # D: CodeRabbit updates the same verified current-head declaration
+        # after approval. It remains valid only because the declaration is
+        # re-read and its exact selected paths must remain unchanged before PASS.
+        self.assertIsNone(
+            self.run_gate(make_client(bot_comment(
+                "2026-12-12T17:41:00Z", "2026-12-12T18:16:30Z"))))
 
 
     def test_stale_block_no_longer_aborts_before_valid_comment(self):
@@ -1630,11 +1715,11 @@ class RunPathTests(ManifestTests):
             "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
             "state": "APPROVED", "submitted_at": "2026-12-12T18:15:00Z", "body": "",
         }
-        # OLD comment: same head, but its range starts at the OLD baseline
-        # (stale after the blocking review re-based the expected start).
+        # OLD comment: created after the exact head push and blocking review, so it
+        # survives chronology/editor filtering, but its range start is stale.
         old_comment = {
             "id": 76, "node_id": "IC_old_block_76", "user": {"login": gate.BOT},
-            "created_at": "2026-12-12T17:20:00Z", "updated_at": "2026-12-12T17:20:00Z",
+            "created_at": "2026-12-12T17:42:00Z", "updated_at": "2026-12-12T17:42:00Z",
             "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
                      "Reviewing files that changed from the base of the PR and between old-base and head-A.\n"
                      "<details><summary><strong>Files selected for processing: 1</strong></summary>\n"
@@ -1672,7 +1757,6 @@ class RunPathTests(ManifestTests):
         # Before the fix: GateError("expected the trusted review baseline") was
         # raised from the pre-filter loop on the OLD comment. Now: PASS.
         self.assertIsNone(self.run_gate(client))
-
     def client_with_ordered_app_comment_rounds(self, older_body, newer_body):
         small = ["src/A.java"]
         approval = {

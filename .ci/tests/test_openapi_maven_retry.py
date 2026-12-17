@@ -17,6 +17,16 @@ class MavenCentralRetryTests(unittest.TestCase):
             "check-openapi-compat.sh must retain its executable Git mode",
         )
 
+    def test_openapi_compat_uses_isolated_baseline_worktree(self):
+        script = (Path(__file__).resolve().parents[1] / "check-openapi-compat.sh").read_text(
+            encoding="utf-8")
+        self.assertIn('git -C "$ROOT_DIR" worktree add --detach', script)
+        self.assertIn('git -C "$ROOT_DIR" worktree remove --force', script)
+        self.assertIn('generate_spec "$BASELINE_WORKTREE"', script)
+        self.assertIn('generate_spec "$ROOT_DIR" current', script)
+        self.assertNotIn('git checkout -q "$LATEST_TAG"', script)
+        self.assertNotIn('git restore --source="$CURRENT_SHA" --staged --worktree', script)
+
     def test_dockerfile_uses_the_same_retry_helper(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
