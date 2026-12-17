@@ -113,6 +113,8 @@ class GitHub:
             __typename
             ... on IssueComment {
               id
+              body
+              updatedAt
               editor {
                 __typename
                 login
@@ -159,6 +161,10 @@ class GitHub:
                      and node.get("__typename") == "IssueComment"
                      and node.get("id") == expected_id,
                      f"GitHub GraphQL did not return the expected IssueComment node {expected_id}")
+                body = node.get("body")
+                updated_at = node.get("updatedAt")
+                need(isinstance(body, str) and isinstance(updated_at, str),
+                     f"GitHub GraphQL returned an incomplete comment snapshot for {expected_id}")
                 editor = node.get("editor")
                 need(editor is None or (
                     isinstance(editor, dict)
@@ -169,6 +175,8 @@ class GitHub:
                 need(last_edited_at is None or isinstance(last_edited_at, str),
                      f"GitHub GraphQL returned malformed lastEditedAt for {expected_id}")
                 result[expected_id] = {
+                    "body": body,
+                    "updated_at": updated_at,
                     "editor": editor,
                     "last_edited_at": last_edited_at,
                 }
@@ -662,10 +670,18 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         metadata = editor_metadata.get(item.get("node_id"))
         if metadata is None:
             continue
+        # REST and GraphQL are separate API reads. Do not combine a REST body
+        # from one version with editor/timestamp metadata from another: an
+        # App edit can land between the calls, even inside the same timestamp
+        # second. GraphQL's body + updatedAt must identify the exact REST
+        # snapshot whose declaration will be parsed below.
         editor = metadata.get("editor")
         last_edited_at = metadata.get("last_edited_at")
         created = item.get("created_at") or ""
         updated = item.get("updated_at") or ""
+        if (metadata.get("body") != (item.get("body") or "")
+                or metadata.get("updated_at") != updated):
+            continue
         if editor is None:
             if last_edited_at is not None or not created or updated != created:
                 continue
@@ -701,7 +717,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         # blocking review is not coverage evidence for this head. A comment
         # CREATED after the blocking review carries a fresh block by
         # construction and stays acceptable either way.
-        if newest_blocking and editor is not None and created < newest_blocking:
+        if newest_blocking and editor is not None and created <= newest_blocking:
             continue
         candidates.append((effective, item, block))
     if not candidates:
