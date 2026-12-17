@@ -648,17 +648,25 @@ class CommentEditorGraphQLTests(unittest.TestCase):
                 "nodes": [{
                     "__typename": "IssueComment",
                     "id": node_id,
+                    "body": "snapshot body",
+                    "updatedAt": "2026-12-13T07:10:00Z",
                     "editor": {"__typename": "Bot", "login": "coderabbitai"},
                     "lastEditedAt": "2026-12-13T07:10:00Z",
                 }]
             }
         }
-        comment = {"node_id": node_id}
+        comment = {
+            "node_id": node_id,
+            "body": "snapshot body",
+            "updated_at": "2026-12-13T07:10:00Z",
+        }
         with patch("urllib.request.urlopen", return_value=self.Response(response)) as opened:
             result = self.client.comment_editors([comment])
         self.assertEqual(result[node_id]["editor"]["__typename"], "Bot")
         self.assertEqual(result[node_id]["editor"]["login"], "coderabbitai")
         self.assertEqual(result[node_id]["last_edited_at"], "2026-12-13T07:10:00Z")
+        self.assertEqual(result[node_id]["body"], "snapshot body")
+        self.assertEqual(result[node_id]["updated_at"], "2026-12-13T07:10:00Z")
         request = opened.call_args.args[0]
         self.assertEqual(request.full_url, "https://api.github.com/graphql")
         self.assertEqual(request.get_method(), "POST")
@@ -666,6 +674,8 @@ class CommentEditorGraphQLTests(unittest.TestCase):
         self.assertEqual(payload["variables"]["ids"], [node_id])
         self.assertIn("lastEditedAt", payload["query"])
         self.assertIn("editor", payload["query"])
+        self.assertIn("body", payload["query"])
+        self.assertIn("updatedAt", payload["query"])
 
     def test_graphql_errors_fail_closed(self):
         response = {"errors": [{"message": "Resource not accessible by integration"}]}
@@ -718,9 +728,14 @@ class RunClient:
         self.calls.append(("comment_editors", tuple(node_ids)))
         gate.need(all(isinstance(node_id, str) and node_id for node_id in node_ids),
                   "test fixture comment is missing node_id")
+        comments_by_node_id = {item["node_id"]: item for item in comments}
         return {
-            node_id: self._comment_editors.get(
-                node_id, {"editor": None, "last_edited_at": None})
+            node_id: {
+                "body": comments_by_node_id[node_id].get("body") or "",
+                "updated_at": comments_by_node_id[node_id].get("updated_at") or "",
+                **self._comment_editors.get(
+                    node_id, {"editor": None, "last_edited_at": None}),
+            }
             for node_id in node_ids
         }
 
@@ -1093,6 +1108,62 @@ class RunPathTests(ManifestTests):
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(edited_client)
 
+    def test_app_comment_requires_consistent_rest_graphql_snapshot(self):
+        """A REST body and GraphQL editor metadata must describe one version.
+
+        GitHub's timestamps have one-second precision. An App edit between
+        the REST and GraphQL reads can therefore change the body while leaving
+        updated_at equal, or can produce two metadata snapshots whose
+        timestamps differ. Neither mixed snapshot may be used for coverage.
+        """
+        small = ["src/A.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z", "body": "",
+        }
+        app_comment = {
+            "id": 81, "node_id": "IC_snapshot_race_81", "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T17:25:36Z",
+            "updated_at": "2026-12-12T18:00:00Z",
+            "body": ("<!-- coderabbit-ai-generated:v1 -->\\n"
+                     "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\\n"
+                     + shard_review_body(small)),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        for label, snapshot in (
+            ("same-second body edit", {
+                "body": app_comment["body"] + "\\nupdated after REST read",
+                "updated_at": "2026-12-12T18:00:00Z",
+            }),
+            ("updatedAt mismatch", {
+                "body": app_comment["body"],
+                "updated_at": "2026-12-12T18:00:01Z",
+            }),
+        ):
+            with self.subTest(label=label):
+                client = self.client(
+                    pulls={50: self.candidate_pull, 51: self.shard_pull},
+                    reviews={50: [approval], 51: [self.shard_review]},
+                    files={50: [{"filename": "src/A.java"}],
+                           51: [{"filename": "src/A.java"}]},
+                    trees={
+                        "mb-1": base,
+                        self.trusted_base: dict(
+                            base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                        "head-A": head, "shard-head-A": head,
+                    },
+                    comments={50: [app_comment]},
+                    comment_editors={"IC_snapshot_race_81": {
+                        "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                        "last_edited_at": "2026-12-12T18:00:00Z",
+                        **snapshot,
+                    }},
+                )
+                with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+                    self.run_gate(client)
+
     def test_app_comment_declaration_fails_closed_without_exact_push_activity(self):
         small = ["src/A.java"]
         approval = {
@@ -1416,9 +1487,10 @@ class RunPathTests(ManifestTests):
         }
         decl = ("<details><summary><strong>Files selected for processing: 1</strong></summary>\n"
                 "<dl><dd><br>\n* " + BT2 + "src/A.java" + BT2 + "\n</dd></dl></details>")
-        def bot_comment(effective):
+        def bot_comment(created, updated=None):
+            updated = created if updated is None else updated
             return {"id": 77, "node_id": "IC_tie_77", "user": {"login": gate.BOT},
-                    "created_at": "2026-12-12T17:41:00Z", "updated_at": effective,
+                    "created_at": created, "updated_at": updated,
                     "body": ("<!-- coderabbit-ai-generated:v1 -->\n"
                              "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\n"
                              + decl),
@@ -1428,13 +1500,13 @@ class RunPathTests(ManifestTests):
         trees = {"mb-1": base, self.trusted_base: dict(base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
                  "head-A": head, "shard-head-A": head}
         files = {50: [{"filename": "src/A.java"}], 51: [{"filename": "src/A.java"}]}
-        def make_client(effective):
-            comment = bot_comment(effective)
+        def make_client(created, updated=None):
+            comment = bot_comment(created, updated)
             editors = {}
             if comment["updated_at"] != comment["created_at"]:
                 editors["IC_tie_77"] = {
                     "editor": {"__typename": "Bot", "login": "coderabbitai"},
-                    "last_edited_at": effective,
+                    "last_edited_at": comment["updated_at"],
                 }
             client = self.client(
                 pulls={50: self.candidate_pull, 51: self.shard_pull},
@@ -1443,12 +1515,12 @@ class RunPathTests(ManifestTests):
                 comment_editors=editors)
             client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
             return client
-        # TIE with the blocking review second → rejected (fail closed)
+        # An untouched comment created in the exact blocking-review second
+        # has no ordering evidence and must be rejected.
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(make_client("2026-12-12T17:40:00Z"))
-        # One second strictly after the blocking review (and after the
-        # comment's own creation) → accepted
-        self.assertIsNone(self.run_gate(make_client("2026-12-12T17:41:01Z")))
+        # An untouched comment created in the following second is acceptable.
+        self.assertIsNone(self.run_gate(make_client("2026-12-12T17:41:00Z")))
 
 
     def test_edited_comment_born_before_blocking_not_resurrected(self):
@@ -1500,6 +1572,11 @@ class RunPathTests(ManifestTests):
         # — accepted before the fix, must now fail closed.
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(make_client(bot_comment("2026-12-12T17:39:00Z")))
+        # Creation in the same timestamp second as the blocker is also
+        # ambiguous. A later App edit cannot prove that the declaration block
+        # itself was created after the blocker.
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(make_client(bot_comment("2026-12-12T17:40:00Z")))
         # The legitimate shape: comment CREATED after the blocking review
         # (edited only for formatting) — fresh by construction.
         self.assertIsNone(self.run_gate(make_client(bot_comment("2026-12-12T17:41:00Z"))))
