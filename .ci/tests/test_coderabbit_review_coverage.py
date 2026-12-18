@@ -398,6 +398,7 @@ class MissingReviewCommitTests(unittest.TestCase):
 
     def test_real_http_error_body_is_preserved_for_exact_classification(self):
         payload = json.dumps({
+            "large_context": "x" * 900,
             "message": f"No commit found for SHA: {self.sha}",
         }).encode("utf-8")
         error = urllib.error.HTTPError(
@@ -791,6 +792,120 @@ class CommentEditorGraphQLTests(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=self.Response(response)):
             with self.assertRaisesRegex(gate.GateError, "expected IssueComment"):
                 self.client.comment_editors([{"node_id": "IC_test_comment"}])
+
+    def test_non_object_graphql_response_fails_closed(self):
+        with patch("urllib.request.urlopen", return_value=self.Response(["not", "an", "object"])):
+            with self.assertRaisesRegex(gate.GateError, "non-object response"):
+                self.client.comment_editors([{"node_id": "IC_test_comment"}])
+
+    def test_non_object_graphql_data_fails_closed(self):
+        response = {"data": []}
+        with patch("urllib.request.urlopen", return_value=self.Response(response)):
+            with self.assertRaisesRegex(gate.GateError, "non-object data payload"):
+                self.client.comment_editors([{"node_id": "IC_test_comment"}])
+
+    def test_graphql_must_include_nullable_editor_fields(self):
+        response = {"data": {"nodes": [{
+            "__typename": "IssueComment",
+            "id": "IC_test_comment",
+            "body": "snapshot body",
+            "updatedAt": "2026-12-13T07:10:00Z",
+        }]}}
+        with patch("urllib.request.urlopen", return_value=self.Response(response)):
+            with self.assertRaisesRegex(gate.GateError, "omitted nullable editor fields"):
+                self.client.comment_editors([{"node_id": "IC_test_comment"}])
+
+    def test_explicit_null_graphql_editor_fields_are_valid(self):
+        response = {"data": {"nodes": [{
+            "__typename": "IssueComment",
+            "id": "IC_test_comment",
+            "body": "snapshot body",
+            "updatedAt": "2026-12-13T07:10:00Z",
+            "editor": None,
+            "lastEditedAt": None,
+        }]}}
+        with patch("urllib.request.urlopen", return_value=self.Response(response)):
+            result = self.client.comment_editors([{"node_id": "IC_test_comment"}])
+        self.assertIsNone(result["IC_test_comment"]["editor"])
+        self.assertIsNone(result["IC_test_comment"]["last_edited_at"])
+
+
+class FinalCandidateStateTests(unittest.TestCase):
+    def candidate(self):
+        return {
+            "state": "open",
+            "base": {"ref": "main", "sha": "base-A"},
+            "head": {"sha": "head-A", "ref": "feature",
+                     "repo": {"full_name": "example/repo"}},
+            "user": {"login": "pull-author"},
+        }
+
+    def bot_review(self):
+        return {"id": 92, "user": {"login": gate.BOT}, "commit_id": "head-A",
+                "state": "APPROVED", "submitted_at": "2026-12-12T18:20:00Z",
+                "body": ""}
+
+    def manual_review(self, state="APPROVED"):
+        return {"id": 91, "user": {"login": "independent-reviewer"},
+                "commit_id": "head-A", "state": state,
+                "submitted_at": "2026-12-12T18:00:00Z",
+                "author_association": "COLLABORATOR",
+                "html_url": "https://github.com/example/repo/pull/50#pullrequestreview-91"}
+
+    def manual_item(self):
+        return {"kind": "manual-review", "paths": ["generated.graphqls"],
+                "reason": "independent contract review",
+                "evidenceUrl": self.manual_review()["html_url"],
+                "reviewerLogin": "independent-reviewer", "reviewId": 91}
+
+    def test_dismissed_manual_approval_is_rejected_from_final_review_snapshot(self):
+        candidate = self.candidate()
+        initial = [self.bot_review(), self.manual_review("APPROVED")]
+        final = [self.bot_review(), self.manual_review("DISMISSED")]
+
+        class Client:
+            def pull(self, number):
+                return candidate
+
+            def reviews(self, number):
+                return final
+
+        with self.assertRaises(gate.GateError):
+            gate.verify_final_candidate_state(
+                Client(), 50, candidate, initial, True,
+                manual_review_items=[self.manual_item()])
+
+    def test_pr_is_rechecked_after_app_comment_and_before_final_reviews(self):
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        comment = {"id": 77}
+        calls = []
+
+        class Client:
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def pull(self, number):
+                calls.append(("pull", number))
+                return dict(candidate, state="closed")
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [bot_review]
+
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 77,
+            "selected": ["src/A.java"],
+        }
+        with patch.object(gate, "declaring_bot_comment", return_value=(comment, ["src/A.java"])):
+            with self.assertRaisesRegex(gate.GateError, "closed while verifying coverage"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [bot_review], True,
+                    app_declaration=app_declaration)
+        self.assertEqual(calls, [("issue_comments", 50), ("pull", 50)])
 
 
 class RunClient:
@@ -1988,8 +2103,8 @@ class RunPathTests(ManifestTests):
         # has no ordering evidence and must be rejected.
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(make_client("2026-12-12T17:40:00Z"))
-        # An untouched comment created in the following second is acceptable.
-        self.assertIsNone(self.run_gate(make_client("2026-12-12T17:41:00Z")))
+        # An untouched comment created in the very next second is acceptable.
+        self.assertIsNone(self.run_gate(make_client("2026-12-12T17:40:01Z")))
 
 
     def test_edited_comment_born_before_blocking_not_resurrected(self):
@@ -2104,6 +2219,40 @@ class RunPathTests(ManifestTests):
             ("comment_editors", ("IC_pre_blocking", "IC_current_after_blocking")),
             client.calls)
 
+
+    def test_reused_app_comment_created_before_current_push_is_not_fresh_evidence(self):
+        """A new push to a previously reviewed SHA cannot reuse an old App
+        comment merely because the App edits it after the push. lastEditedAt
+        dates the whole comment, not the current-head declaration block."""
+        body = self.app_declaration_body("mb-1", 1, ["src/A.java"])
+        client = self.client_with_ordered_app_comment_rounds(body, body)
+        old = client._comments[50][0]
+        old["created_at"] = "2026-12-12T17:30:00Z"
+        old["updated_at"] = "2026-12-12T17:50:00Z"
+        client._comments[50] = [old]
+        client._comment_editors["IC_old_valid_76"] = {
+            "editor": {"__typename": "Bot", "login": "coderabbitai"},
+            "last_edited_at": "2026-12-12T17:50:00Z",
+        }
+        client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(client)
+        self.assertNotIn(
+            ("comment_editors", ("IC_old_valid_76",)), client.calls)
+
+    def test_newer_code_rabbit_comment_with_missing_last_edited_at_blocks_older_fallback(self):
+        """A CodeRabbit editor with lastEditedAt=null is contradictory edit
+        evidence when the comment is not demonstrably untouched. It must not
+        silently fall back to an older declaration that happens to be valid."""
+        body = self.app_declaration_body("mb-1", 1, ["src/A.java"])
+        client = self.client_with_ordered_app_comment_rounds(body, body)
+        client._comment_editors["IC_new_candidate_77"] = {
+            "editor": {"__typename": "Bot", "login": "coderabbitai"},
+            "last_edited_at": None,
+        }
+        client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+        with self.assertRaisesRegex(gate.GateError, "cannot order"):
+            self.run_gate(client)
 
     def test_effective_tie_between_candidates_fails_closed(self):
         """CodeRabbit full-review round on e4b29b24, Minor finding, adopted:

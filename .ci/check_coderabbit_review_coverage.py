@@ -97,13 +97,13 @@ class GitHub:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:800]
+            raw_detail = exc.read().decode("utf-8", "replace")
             try:
-                payload = json.loads(detail)
+                payload = json.loads(raw_detail)
             except (TypeError, ValueError):
                 payload = {}
             api_message = payload.get("message") if isinstance(payload, dict) else None
-            raise GitHubAPIError(path, exc.code, api_message, detail) from exc
+            raise GitHubAPIError(path, exc.code, api_message, raw_detail[:800]) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             raise GateError(f"GitHub API {path}: {exc}") from exc
 
@@ -167,9 +167,14 @@ class GitHub:
                 raise GateError(f"GitHub GraphQL comment-editor lookup: HTTP {exc.code}: {detail}") from exc
             except (urllib.error.URLError, TimeoutError) as exc:
                 raise GateError(f"GitHub GraphQL comment-editor lookup: {exc}") from exc
-            need(isinstance(document, dict) and not document.get("errors"),
-                 f"GitHub GraphQL comment-editor lookup returned errors: {(document or {}).get('errors')}")
-            nodes = (document.get("data") or {}).get("nodes")
+            need(isinstance(document, dict),
+                 "GitHub GraphQL comment-editor lookup returned a non-object response")
+            need(not document.get("errors"),
+                 f"GitHub GraphQL comment-editor lookup returned errors: {document.get('errors')}")
+            data = document.get("data")
+            need(isinstance(data, dict),
+                 "GitHub GraphQL comment-editor lookup returned a non-object data payload")
+            nodes = data.get("nodes")
             need(isinstance(nodes, list) and len(nodes) == len(batch),
                  "GitHub GraphQL comment-editor lookup returned an incomplete nodes list")
             for expected_id, node in zip(batch, nodes):
@@ -177,6 +182,8 @@ class GitHub:
                      and node.get("__typename") == "IssueComment"
                      and node.get("id") == expected_id,
                      f"GitHub GraphQL did not return the expected IssueComment node {expected_id}")
+                need("editor" in node and "lastEditedAt" in node,
+                     f"GitHub GraphQL omitted nullable editor fields for {expected_id}")
                 body = node.get("body")
                 updated_at = node.get("updatedAt")
                 need(isinstance(body, str) and isinstance(updated_at, str),
@@ -425,26 +432,15 @@ def candidate_review_snapshot(reviews, sha, login):
 
 
 def verify_final_candidate_state(client, number, candidate, initial_reviews,
-                                require_head_review, app_declaration=None):
-    """Make verdict/history validation the last remote read before PASS.
+                                require_head_review, app_declaration=None,
+                                manual_review_items=None):
+    """Make live PR state and review-history validation the last remote reads.
 
-    The current PR ref/base is checked first. If the direct declaration came
-    from an App comment, re-read its REST and GraphQL snapshots next. Review
-    history is fetched last; no GitHub request may follow this read before
-    the caller prints PASS.
+    If the direct declaration came from an App comment, re-read its REST and
+    GraphQL snapshots first. Then re-read the live PR state, and fetch review
+    history last. Any manual approvals used by the manifest are revalidated
+    from that same final review snapshot; no later network request follows.
     """
-    current = client.pull(number)
-    need(current.get("state") == "open",
-         "candidate PR closed while verifying coverage; re-run this gate")
-    need(current.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
-         and current.get("base", {}).get("sha") == candidate["base"]["sha"],
-         "candidate PR base changed while verifying coverage; re-run this gate")
-    need(current.get("head", {}).get("sha") == candidate["head"]["sha"]
-         and current.get("head", {}).get("ref") == candidate["head"].get("ref")
-         and (current.get("head", {}).get("repo") or {}).get("full_name")
-             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
-         "candidate PR head changed while verifying coverage; re-run this gate")
-
     if app_declaration is not None:
         refreshed_comment, refreshed_selected = declaring_bot_comment(
             client,
@@ -462,7 +458,21 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             "CodeRabbit App declaration changed while verifying coverage; re-run this gate",
         )
 
-    # This is deliberately the final network request before PASS.
+    # The PR can be closed or retargeted while the App comment is being read.
+    # Check its live state after that read and before the final review snapshot.
+    current = client.pull(number)
+    need(current.get("state") == "open",
+         "candidate PR closed while verifying coverage; re-run this gate")
+    need(current.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
+         and current.get("base", {}).get("sha") == candidate["base"]["sha"],
+         "candidate PR base changed while verifying coverage; re-run this gate")
+    need(current.get("head", {}).get("sha") == candidate["head"]["sha"]
+         and current.get("head", {}).get("ref") == candidate["head"].get("ref")
+         and (current.get("head", {}).get("repo") or {}).get("full_name")
+             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
+         "candidate PR head changed while verifying coverage")
+
+    # This is deliberately the final remote request before PASS.
     final_reviews = client.reviews(number)
     final_latest = latest_review(final_reviews, candidate["head"]["sha"], BOT)
     if require_head_review:
@@ -477,6 +487,24 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         "CodeRabbit review evidence changed while verifying candidate coverage; re-run this gate",
     )
 
+    # A manual approval may be dismissed after the manifest's first review read.
+    # Revalidate it against the same final snapshot already used for the verdict.
+    for item in manual_review_items or []:
+        if item.get("kind") != "manual-review":
+            continue
+        reviewer = item["reviewerLogin"]
+        author = (candidate.get("user") or {}).get("login", "")
+        need(reviewer not in {author, BOT}, "manual reviewer must be independent")
+        review = exact_review(
+            final_reviews, item["reviewId"], candidate["head"]["sha"],
+            reviewer, {"APPROVED"})
+        need(review.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"},
+             "manual reviewer must be a repository owner, member, or collaborator")
+        latest = latest_review(final_reviews, candidate["head"]["sha"], reviewer)
+        need(latest and latest.get("id") == review["id"],
+             "manual review is not latest on candidate head")
+        need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
+             "manual review evidence URL does not identify the recorded review")
 
 # The header is matched WITHOUT requiring a numeric count: a body whose
 # header carries an unparseable count (e.g. "Files selected for processing:
@@ -813,11 +841,17 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         # stale comment from aborting the editor lookup for a newer valid one.
         created = item.get("created_at") or ""
         updated = item.get("updated_at") or ""
-        if newest_blocking and created and created <= newest_blocking:
+        # GitHub exposes lastEditedAt for the whole comment, not for each
+        # declaration block. A comment created before this exact branch push
+        # can retain an old block when the branch is pushed back to a previously
+        # reviewed SHA. A later edit cannot date that block. Require the comment
+        # itself to be created strictly after the server-recorded push timestamp;
+        # equal-second timestamps are ambiguous and fail closed.
+        if not created or created <= head_pushed_at:
             continue
-        if newest_review_time and created and created > newest_review_time:
+        if newest_blocking and created <= newest_blocking:
             continue
-        if head_pushed_at and updated and updated < head_pushed_at:
+        if newest_review_time and created > newest_review_time:
             continue
         declarations.append((item, block))
     if not declarations:
@@ -910,13 +944,17 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
             continue
         if editor is None:
             if last_edited_at is not None or not created or updated != created:
+                skip_unreadable(item, "missing or contradictory GraphQL editor metadata")
                 continue
             effective = created
         elif editor.get("__typename") == "Bot" and editor.get("login") == login.removesuffix("[bot]"):
-            if not last_edited_at or last_edited_at < created or last_edited_at > updated:
+            if (not created or not last_edited_at
+                    or last_edited_at < created or last_edited_at > updated):
+                skip_unreadable(item, "CodeRabbit editor has missing or contradictory lastEditedAt metadata")
                 continue
             effective = last_edited_at
         else:
+            # A positively identified human or other App editor is not CodeRabbit evidence.
             continue
         # GitHub exposes lastEditedAt for the whole comment, not for each
         # declaration block. We accept an edited declaration only when the
@@ -1308,7 +1346,8 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     # every shard/check read, with reviews as the final remote request.
     verify_final_candidate_state(
         client, number, candidate, candidate_reviews,
-        require_head_review=(len(candidate_by_name) <= MAX_FILES))
+        require_head_review=(len(candidate_by_name) <= MAX_FILES),
+        manual_review_items=manifest.get("alternativeCoverage", []))
     print(f"PASS — candidate {head_sha}; paths={len(candidate_changes)} "
           f"(coverage obligation {len(obligation)} + gate metadata {len(gate_metadata)}), "
           f"CodeRabbit={len(reviewed)}, alternatives={len(alternatives)}, "
