@@ -76,7 +76,7 @@ generate_spec() {
   )
 }
 
-git -C "$ROOT_DIR" worktree add --detach "$BASELINE_WORKTREE" "$LATEST_TAG"
+env -u GIT_INDEX_FILE git -C "$ROOT_DIR" worktree add --detach "$BASELINE_WORKTREE" "$LATEST_TAG"
 BASELINE_WORKTREE_ADDED=1
 # The baseline tag may pin an older Maven Wrapper distribution not present in
 # setup-java's wrapper cache. Borrow the candidate wrapper only in this worktree.

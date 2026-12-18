@@ -484,7 +484,57 @@ class BranchPushActivityTests(unittest.TestCase):
             {"ref": "refs/heads/review-candidate", "after": "b" * 40,
              "timestamp": "2026-12-12T17:24:53Z"},
         ]
-        with self.assertRaisesRegex(gate.GateError, "no push/force-push/branch-creation record"):
+        with self.assertRaisesRegex(gate.GateError, "latest GitHub activity"):
+            self.client.branch_push_time("review-candidate", head)
+
+    def test_accepts_short_branch_name_starting_with_refs(self):
+        head = "a" * 40
+        expected_ref = "refs/heads/refs/topic"
+        calls = []
+
+        def fake_get_from(root, path, api_version="2022-11-28"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            calls.append(query)
+            if query.get("activity_type") == ["push"]:
+                return [{
+                    "ref": expected_ref,
+                    "after": head,
+                    "timestamp": "2026-12-13T07:05:00Z",
+                }]
+            return []
+
+        self.client.get_from = fake_get_from
+        self.assertEqual(
+            self.client.branch_push_time("refs/topic", head),
+            "2026-12-13T07:05:00Z",
+        )
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(call["ref"] == [expected_ref] for call in calls))
+
+    def test_latest_activity_for_branch_must_still_point_to_candidate_head(self):
+        head = "a" * 40
+        moved_head = "b" * 40
+        expected_ref = "refs/heads/review-candidate"
+
+        def fake_get_from(root, path, api_version="2022-11-28"):
+            activity_type = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(path).query).get("activity_type", [None])[0]
+            if activity_type == "push":
+                return [{
+                    "ref": expected_ref,
+                    "after": head,
+                    "timestamp": "2026-12-13T07:05:00Z",
+                }]
+            if activity_type == "force_push":
+                return [{
+                    "ref": expected_ref,
+                    "after": moved_head,
+                    "timestamp": "2026-12-13T07:06:00Z",
+                }]
+            return []
+
+        self.client.get_from = fake_get_from
+        with self.assertRaisesRegex(gate.GateError, "latest GitHub activity"):
             self.client.branch_push_time("review-candidate", head)
 
     def test_missing_or_malformed_push_timestamp_fails_closed(self):
@@ -787,8 +837,43 @@ class CommentEditorGraphQLTests(unittest.TestCase):
             with self.assertRaisesRegex(gate.GateError, "returned errors"):
                 self.client.comment_editors([{"node_id": "IC_test_comment"}])
 
-    def test_missing_issue_comment_node_fails_closed(self):
+    def test_missing_issue_comment_node_is_preserved_as_unreadable(self):
         response = {"data": {"nodes": [None]}}
+        with patch("urllib.request.urlopen", return_value=self.Response(response)):
+            result = self.client.comment_editors([{"node_id": "IC_test_comment"}])
+        self.assertEqual(result, {"IC_test_comment": None})
+
+    def test_missing_node_does_not_discard_a_valid_sibling_snapshot(self):
+        good_id = "IC_good_comment"
+        response = {"data": {"nodes": [
+            None,
+            {
+                "__typename": "IssueComment",
+                "id": good_id,
+                "body": "good snapshot",
+                "updatedAt": "2026-12-13T07:10:00Z",
+                "editor": None,
+                "lastEditedAt": None,
+            },
+        ]}}
+        with patch("urllib.request.urlopen", return_value=self.Response(response)):
+            result = self.client.comment_editors([
+                {"node_id": "IC_missing_comment"},
+                {"node_id": good_id},
+            ])
+        self.assertIsNone(result["IC_missing_comment"])
+        self.assertEqual(result[good_id]["body"], "good snapshot")
+        self.assertEqual(result[good_id]["updated_at"], "2026-12-13T07:10:00Z")
+
+    def test_non_issue_comment_graphql_node_fails_closed(self):
+        response = {"data": {"nodes": [{
+            "__typename": "PullRequest",
+            "id": "IC_test_comment",
+            "body": "unexpected node",
+            "updatedAt": "2026-12-13T07:10:00Z",
+            "editor": None,
+            "lastEditedAt": None,
+        }]}}
         with patch("urllib.request.urlopen", return_value=self.Response(response)):
             with self.assertRaisesRegex(gate.GateError, "expected IssueComment"):
                 self.client.comment_editors([{"node_id": "IC_test_comment"}])
@@ -875,6 +960,48 @@ class FinalCandidateStateTests(unittest.TestCase):
                 Client(), 50, candidate, initial, True,
                 manual_review_items=[self.manual_item()])
 
+    def test_app_declaration_rejects_a_new_branch_push_round(self):
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        calls = []
+
+        class Client:
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [{"id": 77}]
+
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return "2026-12-12T18:21:00Z"
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [bot_review]
+
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 77,
+            "selected": ["src/A.java"],
+        }
+        with patch.object(
+                gate, "declaring_bot_comment",
+                return_value=({"id": 77}, ["src/A.java"])):
+            with self.assertRaisesRegex(
+                    gate.GateError, "branch push activity changed"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [bot_review], True,
+                    app_declaration=app_declaration)
+        self.assertEqual(calls, [
+            ("issue_comments", 50),
+            ("pull", 50),
+            ("branch_push_time", "feature", "head-A", "example/repo"),
+        ])
+
     def test_pr_is_rechecked_after_app_comment_and_before_final_reviews(self):
         candidate = self.candidate()
         bot_review = self.bot_review()
@@ -949,15 +1076,19 @@ class RunClient:
         gate.need(all(isinstance(node_id, str) and node_id for node_id in node_ids),
                   "test fixture comment is missing node_id")
         comments_by_node_id = {item["node_id"]: item for item in comments}
-        return {
-            node_id: {
+        result = {}
+        for node_id in node_ids:
+            editor_snapshot = self._comment_editors.get(
+                node_id, {"editor": None, "last_edited_at": None})
+            if editor_snapshot is None:
+                result[node_id] = None
+                continue
+            result[node_id] = {
                 "body": comments_by_node_id[node_id].get("body") or "",
                 "updated_at": comments_by_node_id[node_id].get("updated_at") or "",
-                **self._comment_editors.get(
-                    node_id, {"editor": None, "last_edited_at": None}),
+                **editor_snapshot,
             }
-            for node_id in node_ids
-        }
+        return result
 
     def tree(self, sha, source_repo=None):
         self.calls.append(("tree", sha))
@@ -1586,15 +1717,55 @@ class RunPathTests(ManifestTests):
                         gate.GateError,
                         r"drifted between the REST and GraphQL reads"):
                     self.run_gate(client)
-        # The sibling failure mode — GraphQL metadata MISSING for the newest
-        # comment — is unreachable through the production client: its
-        # comment_editors() fails closed inside itself on incomplete node
-        # lists (nodes length mismatch, wrong typename, missing snapshot
-        # fields), so a sparse result never reaches this fallback. The
-        # declaring_bot_comment metadata-None branch carries the same
-        # no-fallback stop for any future sparse client; the RunClient here
-        # always materializes every requested node, so the drift race is the
-        # reachable path this integration test pins.
+        # GraphQL nodes(ids:) can return a null entry when one comment
+        # disappears between the REST and GraphQL reads. The production client
+        # now preserves that per-ID absence; the cases below and above exercise
+        # fail-closed handling for a missing newest node and safe skipping of
+        # a missing older node. Request errors, malformed arrays, and mismatched
+        # non-null nodes remain fail-closed in the GraphQL client unit tests.
+
+        # A null node for the newest declaration must block fallback because
+        # no newer declaration has yet been verified.
+        missing_newest = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": "src/A.java"}],
+                   51: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: dict(
+                    base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": head, "shard-head-A": head,
+            },
+            comments={50: [older_valid, newer_drifting]},
+            comment_editors={
+                "IC_older_valid_81": {"editor": None, "last_edited_at": None},
+                "IC_newer_drift_82": None,
+            },
+        )
+        with self.assertRaisesRegex(gate.GateError, "could not be read through GraphQL"):
+            self.run_gate(missing_newest)
+
+        # A vanished older declaration is safe to skip once the newer
+        # declaration has been positively verified and strictly ordered later.
+        missing_older = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": "src/A.java"}],
+                   51: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: dict(
+                    base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": head, "shard-head-A": head,
+            },
+            comments={50: [older_valid, newer_drifting]},
+            comment_editors={
+                "IC_older_valid_81": None,
+                "IC_newer_drift_82": {"editor": None, "last_edited_at": None},
+            },
+        )
+        self.assertIsNone(self.run_gate(missing_older))
 
         with self.subTest(label="GraphQL timestamp reveals a newer unseen update"):
             surviving_newer = dict(
@@ -2056,6 +2227,23 @@ class RunPathTests(ManifestTests):
         with self.assertRaisesRegex(gate.GateError, "declared 2 files but listed 1"):
             self.run_gate(client)
 
+    def test_app_comment_created_in_newest_review_second_is_filtered_before_graphql(self):
+        body = self.app_declaration_body("mb-1", 1, ["src/A.java"])
+        client = self.client_with_ordered_app_comment_rounds(body, body)
+        older, same_second = client._comments[50]
+        same_second["created_at"] = "2026-12-12T18:15:00Z"
+        same_second["updated_at"] = "2026-12-12T18:15:00Z"
+        client._comment_editors["IC_new_candidate_77"] = {
+            "editor": {"__typename": "Bot", "login": "coderabbitai"},
+            "last_edited_at": "2026-12-12T18:15:00Z",
+            "body": same_second["body"] + "\\nraced GraphQL snapshot",
+            "updated_at": same_second["updated_at"],
+        }
+
+        self.assertIsNone(self.run_gate(client))
+        self.assertIn(("comment_editors", ("IC_old_valid_76",)), client.calls)
+        self.assertNotIn(("comment_editors", (
+            "IC_old_valid_76", "IC_new_candidate_77")), client.calls)
 
     def test_declaration_tie_with_blocking_review_rejected(self):
         """CodeRabbit full-review round on 21f7d85b, Minor finding, adopted:

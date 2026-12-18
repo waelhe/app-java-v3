@@ -113,9 +113,10 @@ class GitHub:
 
         REST preserves the original author and app attribution after an edit.
         GraphQL IssueComment.editor and lastEditedAt expose who performed the
-        most recent edit. Missing nodes, partial responses, and errors fail
-        closed; a null editor is accepted by the caller only when the REST
-        created_at and updated_at timestamps are identical.
+        most recent edit. A null node can mean that one comment disappeared
+        between the REST and GraphQL reads; preserve that per-node absence so
+        the caller can order it against other declarations. Request errors,
+        partial node arrays, and mismatched non-null nodes still fail closed.
         """
         need(isinstance(comments, list), "issue comments must be a list")
         node_ids = [item.get("node_id") for item in comments]
@@ -178,6 +179,13 @@ class GitHub:
             need(isinstance(nodes, list) and len(nodes) == len(batch),
                  "GitHub GraphQL comment-editor lookup returned an incomplete nodes list")
             for expected_id, node in zip(batch, nodes):
+                if node is None:
+                    # GraphQL nodes(ids:) preserves input order and represents
+                    # an object deleted between reads as null. Keep the missing
+                    # snapshot local to this ID so a verified newer declaration
+                    # can supersede an older vanished comment safely.
+                    result[expected_id] = None
+                    continue
                 need(isinstance(node, dict)
                      and node.get("__typename") == "IssueComment"
                      and node.get("id") == expected_id,
@@ -233,18 +241,22 @@ class GitHub:
         """Return the server-recorded push time for this exact branch head.
 
         Commit author/committer timestamps are Git metadata and are not push
-        timestamps. Use GitHub's repository-activity API and require a push
-        event whose ref AND after SHA match the candidate PR's current head.
-        Normal pushes, force pushes, and branch creation are queried separately;
-        missing evidence fails closed rather than falling back to commit metadata.
+        timestamps. Use GitHub's repository-activity API and require the latest
+        server-recorded activity for this exact ref to identify the candidate
+        head SHA. Normal pushes, force pushes, and branch creation are queried
+        separately; missing or ambiguous evidence fails closed rather than
+        falling back to commit metadata.
         """
-        need(isinstance(branch, str) and branch and not branch.startswith("refs/"),
+        need(isinstance(branch, str) and branch,
              "candidate head branch name is unavailable")
         need(re.fullmatch(r"[0-9a-f]{40}", head_sha) is not None,
              "candidate head SHA is invalid")
         root = self.repo_root(source_repo)
+        # GitHub's PR head.ref is already the short branch name. A short name
+        # may itself begin with "refs/" (for example "refs/topic"); prepend
+        # refs/heads/ exactly once rather than rejecting that valid name.
         ref = f"refs/heads/{branch}"
-        timestamps = []
+        branch_events = []
         for activity_type in ("push", "force_push", "branch_creation"):
             query = urllib.parse.urlencode({
                 "direction": "desc",
@@ -256,22 +268,33 @@ class GitHub:
             need(isinstance(events, list),
                  f"invalid GitHub repository-activity response for {ref}")
             for event in events:
-                # The current official REST example documents pushed_at;
-                # a live provider response observed during this review used
-                # timestamp. Accept either server field, but never commit
-                # author/committer dates or a timestamp for another ref/SHA.
+                if event.get("ref") != ref:
+                    continue
+                # The current REST example documents pushed_at; a live provider
+                # response also used timestamp. Only GitHub server activity time
+                # and the resulting after-SHA can establish branch chronology.
                 activity_timestamp = event.get("timestamp") or event.get("pushed_at")
-                if (event.get("ref") == ref
-                        and event.get("after") == head_sha
-                        and isinstance(activity_timestamp, str)
-                        and re.fullmatch(
-                            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",
-                            activity_timestamp,
-                        )):
-                    timestamps.append(activity_timestamp)
-        need(timestamps,
-             f"GitHub activity has no push/force-push/branch-creation record for {ref} at head {head_sha}")
-        return max(timestamps)
+                need(isinstance(activity_timestamp, str)
+                     and re.fullmatch(
+                         r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",
+                         activity_timestamp,
+                     ),
+                     f"GitHub activity has no push/force-push/branch-creation record with a valid server timestamp for {ref}")
+                after = event.get("after")
+                need(isinstance(after, str)
+                     and re.fullmatch(r"[0-9a-f]{40}", after) is not None,
+                     f"GitHub activity has no push/force-push/branch-creation record with a valid resulting commit SHA for {ref}")
+                branch_events.append((activity_timestamp, after))
+        need(branch_events,
+             f"GitHub activity has no push/force-push/branch-creation record for {ref}")
+        latest_timestamp = max(timestamp for timestamp, _ in branch_events)
+        latest_heads = {
+            after for timestamp, after in branch_events
+            if timestamp == latest_timestamp
+        }
+        need(latest_heads == {head_sha},
+             f"latest GitHub activity for {ref} does not identify candidate head {head_sha}")
+        return latest_timestamp
 
     def files(self, number):
         return self.pages(f"/pulls/{number}/files")
@@ -437,9 +460,10 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
     """Make live PR state and review-history validation the last remote reads.
 
     If the direct declaration came from an App comment, re-read its REST and
-    GraphQL snapshots first. Then re-read the live PR state, and fetch review
-    history last. Any manual approvals used by the manifest are revalidated
-    from that same final review snapshot; no later network request follows.
+    GraphQL snapshots, then re-read the live PR and the exact branch's latest
+    activity. Fetch review history last. Any manual approvals used by the
+    manifest are revalidated from that same final review snapshot; no later
+    network request follows.
     """
     if app_declaration is not None:
         refreshed_comment, refreshed_selected = declaring_bot_comment(
@@ -471,6 +495,16 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
          and (current.get("head", {}).get("repo") or {}).get("full_name")
              == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
          "candidate PR head changed while verifying coverage")
+
+    # A branch can move away from this SHA and back while the PR snapshot still
+    # looks identical. Re-read GitHub's latest exact-ref activity immediately
+    # before the final review snapshot so a newer push round cannot reuse the
+    # earlier declaration's lower-bound timestamp.
+    if app_declaration is not None:
+        latest_head_pushed_at = _head_pushed_at(
+            client, current["head"]["sha"], current)
+        need(latest_head_pushed_at == app_declaration["head_pushed_at"],
+             "candidate branch push activity changed while verifying the CodeRabbit App declaration; re-run this gate")
 
     # This is deliberately the final remote request before PASS.
     final_reviews = client.reviews(number)
@@ -851,7 +885,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
             continue
         if newest_blocking and created <= newest_blocking:
             continue
-        if newest_review_time and created > newest_review_time:
+        if newest_review_time and created >= newest_review_time:
             continue
         declarations.append((item, block))
     if not declarations:
