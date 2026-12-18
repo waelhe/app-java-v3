@@ -1828,15 +1828,20 @@ class RunPathTests(ManifestTests):
         # Updating an old review summary does not rebind its old head metadata.
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(make_client([reused_and_updated_comment]))
+        # A genuinely new comment, created after the exact branch push, can
+        # supply the current-head declaration after a subsequent bot edit.
         fresh_updated_comment = dict(
             reused_and_updated_comment,
+            id=78,
+            node_id="IC_fresh_round_78",
+            created_at="2026-12-12T17:25:00Z",
             body=("<!-- coderabbit-ai-generated:v1 -->\\n"
                   "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\\n"
                   + shard_review_body(small)),
         )
         self.assertIsNone(self.run_gate(make_client(
             [fresh_updated_comment],
-            {"IC_reused_round_77": {
+            {"IC_fresh_round_78": {
                 "editor": {"__typename": "Bot", "login": "coderabbitai"},
                 "last_edited_at": "2026-12-12T17:30:00Z",
             }},

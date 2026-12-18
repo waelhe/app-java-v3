@@ -897,6 +897,11 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
             if observed_updated_at is None
             else observed_updated_at
         )
+        if not candidates:
+            raise GateError(
+                f"an unreadable CodeRabbit declaration ({why}) has no older verified "
+                "declaration to fall back to; coverage cannot order this entry — re-run "
+                "this gate run once the round's evidence is stable")
         newest_effective = max(c[0] for c in candidates)
         if not isinstance(skipped_updated, str) or not skipped_updated:
             raise GateError(
