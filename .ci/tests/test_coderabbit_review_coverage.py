@@ -1312,8 +1312,10 @@ class FinalCandidateStateTests(unittest.TestCase):
                     app_declaration=app_declaration)
 
         self.assertEqual(review_reads, 2)
+        comment_reads = [i for i, call in enumerate(calls) if call == ("issue_comments", 50)]
+        self.assertEqual(len(comment_reads), 2)
         self.assertLess(
-            calls.index(("issue_comments", 50), 1),
+            comment_reads[-1],
             calls.index(("reviews", 2)),
             "the final CodeRabbit verdict must be fetched after the last App declaration read",
         )
