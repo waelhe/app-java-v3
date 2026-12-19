@@ -1019,10 +1019,13 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
     if unreadable_declarations:
         if not candidates:
             _, why, _ = unreadable_declarations[0]
+            if why == "missing from the GraphQL response":
+                raise GateError(
+                    "the newest CodeRabbit declaration comment could not be read through GraphQL; "
+                    "there is no verified declaration to establish a safe ordering")
             raise GateError(
-                f"unreadable CodeRabbit declaration ({why}) has no verified "
-                "declaration to establish a safe ordering — re-run this gate run "
-                "once the round's evidence is stable")
+                "the newest CodeRabbit declaration comment drifted between the REST and GraphQL reads; "
+                "there is no verified declaration to establish a safe ordering")
         newest_effective = max(candidate[0] for candidate in candidates)
         for item, why, observed_updated_at in unreadable_declarations:
             skipped_updated = (
@@ -1035,11 +1038,16 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
                     f"unreadable CodeRabbit declaration ({why}) has no trustworthy "
                     "update timestamp; coverage cannot prove it is older")
             if skipped_updated >= newest_effective:
+                if why == "snapshot drift between the REST and GraphQL reads":
+                    prefix = "the CodeRabbit declaration drifted between the REST and GraphQL reads"
+                elif why == "missing from the GraphQL response":
+                    prefix = "the CodeRabbit declaration could not be read through GraphQL"
+                else:
+                    prefix = f"the CodeRabbit declaration is unreadable ({why})"
                 raise GateError(
-                    f"unreadable CodeRabbit declaration ({why}) shares the "
-                    f"effective second {newest_effective} of the newest verifiable "
-                    "declaration or is newer; coverage cannot order them — re-run "
-                    "this gate run once the round's evidence is stable")
+                    f"{prefix} and shares the effective second {newest_effective} "
+                    "of the newest verifiable declaration or is newer; coverage "
+                    "cannot order them — re-run this gate run once the round's evidence is stable")
     if not candidates:
         return None, None
     # CodeRabbit full-review round on e4b29b24 (Minor finding, adopted):
