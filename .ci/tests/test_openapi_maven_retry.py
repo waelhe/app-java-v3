@@ -79,6 +79,16 @@ class MavenCentralRetryTests(unittest.TestCase):
             self.assertNotIn(f"worktree {worktree}", worktrees)
             self.assertFalse(worktree.exists())
 
+    def test_ci_reactor_install_uses_the_shared_429_retry_helper(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8")
+        start = workflow.index("      - name: Install reactor (compile once, tests skipped)")
+        end = workflow.index("\n      - name:", start + 1)
+        step = workflow[start:end]
+        self.assertIn(". ./maven-central-retry.sh", step)
+        self.assertIn("run_maven_with_central_429_retry /tmp/install-reactor.log", step)
+        self.assertIn("./mvnw install -DskipTests --batch-mode", step)
+
     def test_dockerfile_uses_the_same_retry_helper(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")

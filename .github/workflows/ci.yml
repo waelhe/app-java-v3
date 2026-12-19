@@ -124,8 +124,16 @@ jobs:
       # test COMPILATION (a broken test source still fails here, exactly as
       # the old single job's first phase did) while skipping execution —
       # the documented surefire/failsafe skipTests semantics.
+      # Apply the shared retry helper to this initial build as well as to the
+      # provider prefetch below: Central has returned HTTP 429 for the Boot
+      # parent POM before Maven could read the reactor. Only HTTP 429 is retried;
+      # missing coordinates, compilation errors and every other failure remain
+      # fail-fast. The cache is saved only after the whole retry succeeds.
       - name: Install reactor (compile once, tests skipped)
-        run: ./mvnw install -DskipTests --batch-mode
+        run: |
+          . ./maven-central-retry.sh
+          run_maven_with_central_429_retry /tmp/install-reactor.log \
+            ./mvnw install -DskipTests --batch-mode
 
       - name: Pre-fetch Failsafe JUnit Platform provider into the shared Maven cache
         # The eight app shards run on separate runners. Resolve this one provider

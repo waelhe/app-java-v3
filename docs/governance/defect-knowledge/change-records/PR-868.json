@@ -114,6 +114,12 @@
       "command": "python3 -m unittest discover -s .ci/tests -p 'test_coderabbit_review_coverage.py' -v",
       "testedHead": "5f90651048988e0612a9155167f56f2f9d4544e5",
       "verification": "The 164-test CI run on 14ac074 exposed two legacy assertion strings only; those expectations now match the new diagnostic on this head. The dual-clock, pr_merge, full manifest-path and final-head-race regressions are included; this head's CI result is pending."
+    },
+    {
+      "name": "CI initial reactor install uses Maven Central 429-only retry helper",
+      "command": "python3 -m unittest discover -s .ci/tests -p 'test_openapi_maven_retry.py' -v",
+      "testedHead": "pending-next-commit",
+      "verification": "Added a regression asserting Build's Install reactor step sources the shared retry helper and invokes it around ./mvnw install. Run result pending."
     }
   ],
   "findings": [
@@ -209,8 +215,8 @@
       "prefetchDocumentation": "https://maven.apache.org/plugins/maven-dependency-plugin/get-mojo.html",
       "updateDocumentation": "https://maven.apache.org/ref/3.10.0/maven-embedder/cli.html"
     },
-    "change": "The Build (JDK 25) job resolves the Failsafe JUnit Platform provider graph once before test sharding. setup-java cache:maven saves ~/.m2/repository when the build job completes; every test shard depends on build and restores that cache before running. App shards retain -UA as a fail-safe for a negative cache entry.",
-    "verification": "Pending a current-head CI run. The prior -UA-only run still received HTTP 429; this prefetch step is the additional concurrency reduction.",
+    "change": "The Build (JDK 25) initial reactor install and both provider prefetch commands use the shared Maven Central 429-only retry helper. The Build job still resolves the provider graph before saving the shared setup-java Maven cache; test shards then restore the same cache. The retry helper fails fast on all non-429 errors.",
+    "verification": "Pending current-head CI: Build must recover from transient Central HTTP 429 within the bounded retry attempts, complete the reactor install, save the cache and upload installed module artifacts; downstream shards must restore that cache.",
     "cacheSeeding": {
       "observedFailure": "The prefetch command succeeded in the Build job, but setup-java reported a hit on the old primary Maven cache key and explicitly did not save the new provider artifacts. Therefore downstream shards could still restore the incomplete cache.",
       "officialActionBehavior": {
