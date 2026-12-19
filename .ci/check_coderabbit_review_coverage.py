@@ -257,7 +257,7 @@ class GitHub:
         # refs/heads/ exactly once rather than rejecting that valid name.
         ref = f"refs/heads/{branch}"
         branch_events = []
-        for activity_type in ("push", "force_push", "branch_creation"):
+        for activity_type in ("push", "force_push", "branch_creation", "pr_merge"):
             query = urllib.parse.urlencode({
                 "direction": "desc",
                 "per_page": 100,
@@ -279,14 +279,14 @@ class GitHub:
                          r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z",
                          activity_timestamp,
                      ),
-                     f"GitHub activity has no push/force-push/branch-creation record with a valid server timestamp for {ref}")
+                     f"GitHub activity has no push/force-push/branch-creation/PR-merge record with a valid server timestamp for {ref}")
                 after = event.get("after")
                 need(isinstance(after, str)
                      and re.fullmatch(r"[0-9a-f]{40}", after) is not None,
-                     f"GitHub activity has no push/force-push/branch-creation record with a valid resulting commit SHA for {ref}")
+                     f"GitHub activity has no push/force-push/branch-creation/PR-merge record with a valid resulting commit SHA for {ref}")
                 branch_events.append((activity_timestamp, after))
         need(branch_events,
-             f"GitHub activity has no push/force-push/branch-creation record for {ref}")
+             f"GitHub activity has no push/force-push/branch-creation/PR-merge record for {ref}")
         latest_timestamp = max(timestamp for timestamp, _ in branch_events)
         latest_heads = {
             after for timestamp, after in branch_events
@@ -457,13 +457,15 @@ def candidate_review_snapshot(reviews, sha, login):
 def verify_final_candidate_state(client, number, candidate, initial_reviews,
                                 require_head_review, app_declaration=None,
                                 manual_review_items=None, shard_review_items=None):
-    """Revalidate every coverage source before the final candidate review read.
+    """Revalidate every coverage source and finish with a live candidate-PR read.
 
     Counted review shards are re-fetched first. The live candidate PR and exact
     branch activity are checked next. If an App comment supplied any part of
     the declaration, its REST/GraphQL snapshot is re-read immediately before
-    the final candidate review-history query. That query is the final remote
-    request; no subsequent network read can silently stale the verdict.
+    the final candidate review-history query. After validating the verdict
+    and manual approvals, exact branch activity (when applicable) and the
+    candidate PR are checked again. The final PR read is the last remote
+    request before PASS.
     """
     for shard in shard_review_items or []:
         shard_number = shard["pr_number"]
@@ -529,7 +531,6 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             "CodeRabbit App declaration changed while verifying coverage; re-run this gate",
         )
 
-    # No remote request follows this final candidate review-history snapshot.
     final_reviews = client.reviews(number)
     final_latest = latest_review(final_reviews, candidate["head"]["sha"], BOT)
     if require_head_review:
@@ -560,6 +561,28 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
              "manual review is not latest on candidate head")
         need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
              "manual review evidence URL does not identify the recorded review")
+
+    # A branch can move away from this SHA and back while the PR snapshot still
+    # looks identical. Re-check activity after the final review-history read.
+    if app_declaration is not None:
+        final_head_pushed_at = _head_pushed_at(
+            client, candidate["head"]["sha"], current)
+        need(final_head_pushed_at == app_declaration["head_pushed_at"],
+             "candidate branch push activity changed after the final review-history read; re-run this gate")
+
+    # This is deliberately the final remote request before PASS.
+    final_pull = client.pull(number)
+    need(final_pull.get("state") == "open",
+         "candidate PR closed after the final review-history read; re-run this gate")
+    need(final_pull.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
+         and final_pull.get("base", {}).get("sha") == candidate["base"]["sha"],
+         "candidate PR base changed after the final review-history read; re-run this gate")
+    final_head = final_pull.get("head") or {}
+    need(final_head.get("sha") == candidate["head"]["sha"]
+         and final_head.get("ref") == candidate["head"].get("ref")
+         and (final_head.get("repo") or {}).get("full_name")
+             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
+         "candidate PR head changed after the final review-history read; re-run this gate")
 
 
 # The header is matched WITHOUT requiring a numeric count: a body whose
@@ -1028,19 +1051,47 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
                 "there is no verified declaration to establish a safe ordering")
         newest_effective = max(candidate[0] for candidate in candidates)
         for item, why, observed_updated_at in unreadable_declarations:
-            skipped_updated = (
-                item.get("updated_at") or ""
-                if observed_updated_at is None
-                else observed_updated_at
-            )
-            if not isinstance(skipped_updated, str) or not skipped_updated:
+            if why == "snapshot drift between the REST and GraphQL reads":
+                # Neither snapshot is authoritative when they disagree. Only
+                # skip this declaration when BOTH independent server-side
+                # update timestamps prove it is older than the best verified
+                # candidate. A newer REST timestamp must not be hidden by an
+                # older GraphQL updatedAt value (or vice versa).
+                observed_times = (
+                    item.get("updated_at") or "",
+                    observed_updated_at or "",
+                )
+                if any(
+                    not isinstance(timestamp, str)
+                    or re.fullmatch(
+                        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", timestamp
+                    ) is None
+                    for timestamp in observed_times
+                ):
+                    raise GateError(
+                        "unreadable CodeRabbit declaration (snapshot drift between the REST and GraphQL reads) "
+                        "has no two trustworthy update timestamps; coverage cannot prove it is older")
+                if any(timestamp >= newest_effective for timestamp in observed_times):
+                    raise GateError(
+                        "the CodeRabbit declaration drifted between the REST and GraphQL reads and at least "
+                        f"one observed update time is not strictly older than the newest verifiable declaration "
+                        f"({newest_effective}); coverage cannot order them — re-run this gate run once the "
+                        "round's evidence is stable")
+                continue
+
+            # When GraphQL has no node, REST is the only available snapshot.
+            # For contradictory editor metadata, use the REST timestamp as
+            # the conservative bound; missing or malformed times fail closed.
+            skipped_updated = item.get("updated_at") or ""
+            if (not isinstance(skipped_updated, str)
+                    or re.fullmatch(
+                        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", skipped_updated
+                    ) is None):
                 raise GateError(
                     f"unreadable CodeRabbit declaration ({why}) has no trustworthy "
                     "update timestamp; coverage cannot prove it is older")
             if skipped_updated >= newest_effective:
-                if why == "snapshot drift between the REST and GraphQL reads":
-                    prefix = "the CodeRabbit declaration drifted between the REST and GraphQL reads"
-                elif why == "missing from the GraphQL response":
+                if why == "missing from the GraphQL response":
                     prefix = "the CodeRabbit declaration could not be read through GraphQL"
                 else:
                     prefix = f"the CodeRabbit declaration is unreadable ({why})"
