@@ -11,7 +11,9 @@
     "pom.xml",
     ".trivyignore.yaml",
     "marketplace-app/src/test/java/com/marketplace/config/PlatformGovernanceFilesTest.java",
-    ".github/workflows/ci.yml"
+    ".github/workflows/ci.yml",
+    "docs/clean-development-plan.md",
+    "docs/governance/version-policy.md"
   ],
   "rulesTriggered": [
     "A1",
@@ -34,15 +36,15 @@
     "A CodeRabbit issue comment is declaration-only. It never supplies the review verdict; the newest Review object on the exact candidate head remains authoritative, and CHANGES_REQUESTED or DISMISSED rejects coverage.",
     "A reused CodeRabbit App comment may contain several review rounds. Only the newest file-list block whose CodeRabbit review-range metadata ends at the exact candidate head SHA may be considered.",
     "Commit author/committer timestamps are Git metadata, not proof of when GitHub received a branch update. The lower time bound must come from GitHub repository activity matching both refs/heads/<branch> and after == candidate head SHA.",
-    "The activity lookup accepts only exact matching push, force_push, or branch_creation events. Missing, malformed, or mismatched activity evidence fails closed.",
+    "The activity lookup accepts only exact matching push, force_push, branch_creation, or pr_merge events, and each event must identify the exact refs/heads/<branch> plus resulting after SHA. Missing, malformed, or mismatched activity evidence fails closed.",
     "REST author and GitHub App attribution remain the original creator after comment edits. GraphQL IssueComment.editor and lastEditedAt must prove that the latest editor was the CodeRabbit Bot; human or other-app edits are rejected.",
-    "A malformed declaration for the matching head cannot fall back to an older declaration. A missing or drifting GraphQL snapshot may be skipped only when a verified declaration is strictly newer by effective timestamp; ties, newer or unorderable entries, request-level GraphQL errors, and ambiguous edit metadata fail closed.",
+    "A malformed declaration for the matching head cannot fall back to an older declaration. A drifting REST/GraphQL snapshot may be skipped only when both valid updated_at timestamps are strictly earlier than the newest verified declaration; if either timestamp is at or after the candidate, or either is missing/invalid, fail closed. When GraphQL returns no node, the only available REST timestamp must itself be strictly older.",
     "The expired Trivy ignore for CVE-2026-102554 is removed only after the GraphQL Java 25.2 artifact replaces shaded Guava 32.1.2-jre with 33.8.0-jre.",
     "The Failsafe JUnit Platform provider graph is resolved once in the Build (JDK 25) job before the eight app integration shards fan out. The existing setup-java cache:maven is saved after build and restored by each shard; app shards retain Maven 3.10.0 -UA. No test is skipped and no Surefire/Failsafe or dependency version is altered.",
     "For the CI Maven dependency cache, Build is the sole cache writer and all other Maven jobs are read-only consumers on an identical dependency/cache key. The key hashes all POMs, Maven wrapper properties, Maven extensions, and the CI workflow itself so the prefetch step invalidates a stale cache exactly once.",
     "GitHub repository-activity events are ordered by the server timestamp field: accept the official documented pushed_at field and the observed timestamp field, but only when the exact refs/heads/<branch> and resulting after SHA match the candidate head.",
-    "Before direct or manifest PASS, the verifier re-reads every counted shard PR and its exact latest CodeRabbit review, then re-reads the live candidate PR head/base and exact-branch activity. If an App comment supplied any part of the declaration, its REST/GraphQL snapshot is re-read immediately before the final candidate review-history query. That query is the last remote request; all review snapshots must match their initial verdicts and range-defining blockers.",
-    "A direct or manifest App-comment PASS re-reads the exact comment identity and parsed current-head file list using REST and GraphQL editor/body/update metadata after all shard and live candidate/branch checks, immediately before the final candidate review-history query. That last GraphQL snapshot is the coverage evidence cutoff: an edit after the latest formal review is ineligible, and a subsequent formal review on the exact head must follow the edit.",
+    "Before direct or manifest PASS, the verifier re-reads every counted shard PR and its exact latest CodeRabbit review, then re-reads the live candidate PR head/base and exact-branch activity. If an App comment supplied any part of the declaration, its REST/GraphQL snapshot is re-read before final candidate review-history validation. After review and local manual-approval validation, exact-branch activity is checked again when applicable and a final live candidate-PR read is the last remote request; state, base, head SHA, branch ref, and source repository must still match.",
+    "A direct or manifest App-comment PASS re-reads the exact comment identity and parsed current-head file list using REST and GraphQL editor/body/update metadata. If snapshots drift, the declaration is skipped only when both independently returned valid update timestamps are strictly earlier than the newest verified declaration. The manifest route retains partial App-declaration evidence and revalidates the exact declaration before final review-history validation.",
     "OpenAPI compatibility compares the release tag in a detached temporary Git worktree; it never checks out a historical tag or restores tracked files/index entries in the caller's worktree.",
     "The OpenAPI compatibility script declares its Maven wrapper-properties path explicitly before set -u-sensitive baseline handling, detects a registered baseline worktree even when post-checkout causes worktree add to fail, removes only registered worktrees, preserves the original command failure status, and verifies cleanup through CI regression tests.",
     "Historical CodeRabbit blocker heads are skipped only when GitHub GET /commits/<sha> returns HTTP 422 with the exact message 'No commit found for SHA: <sha>'; generic 404/422, authentication, permission, rate-limit, network, malformed-response and Compare failures remain fatal. A surviving historical commit is passed to the Compare API to establish ancestry.",
@@ -106,6 +108,12 @@
       "name": "Full CI matrix, Integration Test, OpenAPI/GraphQL compatibility, CodeQL, Container Image Scan",
       "testedHead": "e54cd393464e589ce35a9076462d59add2059578",
       "verification": "These checks were still in progress at the time this record was written. No passing result is claimed. The record remains open until current-head checks and the trusted CodeRabbit coverage gate complete."
+    },
+    {
+      "name": "Dual-clock declaration ordering, PR-merge activity, manifest App-declaration revalidation, final PR-head race",
+      "command": "python3 -m unittest discover -s .ci/tests -p 'test_coderabbit_review_coverage.py' -v",
+      "testedHead": "5f90651048988e0612a9155167f56f2f9d4544e5",
+      "verification": "The 164-test CI run on 14ac074 exposed two legacy assertion strings only; those expectations now match the new diagnostic on this head. The dual-clock, pr_merge, full manifest-path and final-head-race regressions are included; this head's CI result is pending."
     }
   ],
   "findings": [
@@ -135,6 +143,45 @@
       "sourceUrls": [
         "https://github.com/graphql-java/graphql-java/releases/tag/v25.2",
         "https://github.com/advisories/GHSA-xxph-c9ww-hj94"
+      ]
+    },
+    {
+      "key": "W-868-3",
+      "domain": "ci.coderabbit-review-coverage",
+      "scenario": "REST and GraphQL return different versions of a CodeRabbit App declaration. Comparing only GraphQL updatedAt could hide a REST version timestamped at or after a surviving verified declaration.",
+      "invariant": "A drifting declaration is skipped only when both REST updated_at and GraphQL updatedAt are valid and strictly earlier than the newest verified candidate; otherwise fail closed.",
+      "classification": "confirmed_defect",
+      "severity": "high",
+      "status": "open",
+      "sourceUrls": [
+        "https://github.com/waelhe/app-java-v3/pull/868",
+        "https://docs.github.com/en/graphql/reference/objects#issuecomment"
+      ]
+    },
+    {
+      "key": "W-868-4",
+      "domain": "ci.coderabbit-review-coverage",
+      "scenario": "The candidate PR head may move after final review-history validation but before the verifier emits PASS.",
+      "invariant": "After validating reviews and local manual-approval evidence, the verifier performs a final live PR read as its last remote request and rejects any state/base/head SHA/ref/source-repository drift.",
+      "classification": "confirmed_defect",
+      "severity": "medium",
+      "status": "open",
+      "sourceUrls": [
+        "https://github.com/waelhe/app-java-v3/pull/868",
+        "https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request"
+      ]
+    },
+    {
+      "key": "W-868-5",
+      "domain": "dependency.graphql-java.version-governance",
+      "scenario": "GraphQL Java 25.2 overrides versions from Boot and DGS BOMs; the override needs explicit owner, scheduled review date, and removal condition in the version-governance records.",
+      "invariant": "Every managed-version override has a reason, compatibility evidence, owner, follow-up review date, and removal condition.",
+      "classification": "governance_gap",
+      "severity": "medium",
+      "status": "open",
+      "sourceUrls": [
+        "https://github.com/graphql-java/graphql-java/releases/tag/v25.2",
+        "https://github.com/spring-projects/spring-graphql/wiki/Spring-for-GraphQL-Versions"
       ]
     }
   ],
