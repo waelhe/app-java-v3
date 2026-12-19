@@ -24,6 +24,7 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertIn('git -C "$ROOT_DIR" worktree remove --force', script)
         self.assertIn('git -C "$ROOT_DIR" worktree list --porcelain', script)
         self.assertIn('grep -Fqx -- "worktree $BASELINE_WORKTREE"', script)
+        self.assertIn('BASELINE_WORKTREE="$(cd "$BASELINE_WORKTREE" && pwd -P)"', script)
         self.assertIn('generate_spec "$BASELINE_WORKTREE"', script)
         self.assertIn('WRAPPER_PROPERTIES=".mvn/wrapper/maven-wrapper.properties"', script)
         self.assertIn('git -C "$ROOT_DIR" show "$CURRENT_SHA:$WRAPPER_PROPERTIES"', script)
@@ -31,9 +32,13 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertNotIn('git checkout -q "$LATEST_TAG"', script)
         self.assertNotIn('git restore --source="$CURRENT_SHA" --staged --worktree', script)
 
-    def test_failed_post_checkout_worktree_add_is_cleaned_and_preserves_exit_status(self):
+    def test_failed_post_checkout_worktree_add_is_cleaned_with_symlinked_tmpdir(self):
         entrypoint = Path(__file__).resolve().parents[1] / "check-openapi-compat.sh"
         source = entrypoint.read_text(encoding="utf-8")
+        setup_start = source.index('BASELINE_WORKTREE="$(mktemp -d ')
+        setup_end_marker = '\nrmdir "$BASELINE_WORKTREE"'
+        setup_end = source.index(setup_end_marker, setup_start) + len(setup_end_marker)
+        worktree_setup = source[setup_start:setup_end]
         start = source.index("cleanup_baseline_worktree_on_exit() {")
         end = source.index("\n}\ntrap cleanup_baseline_worktree_on_exit EXIT", start) + 2
         cleanup_function = source[start:end]
@@ -42,6 +47,10 @@ class MavenCentralRetryTests(unittest.TestCase):
             root = Path(directory)
             repo = root / "repo"
             repo.mkdir()
+            physical_tmp = root / "physical-tmp"
+            physical_tmp.mkdir()
+            symlink_tmp = root / "tmp-link"
+            symlink_tmp.symlink_to(physical_tmp, target_is_directory=True)
 
             def git(*args):
                 return subprocess.run(
@@ -60,13 +69,14 @@ class MavenCentralRetryTests(unittest.TestCase):
             hook = repo / ".git" / "hooks" / "post-checkout"
             hook.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
             hook.chmod(0o755)
-            worktree = root / "baseline-worktree"
             env = os.environ.copy()
-            env.update({"TEST_ROOT_DIR": str(repo), "TEST_WORKTREE": str(worktree)})
+            env.update({"TEST_ROOT_DIR": str(repo), "TEST_TMPDIR": str(symlink_tmp)})
             script = (
                 "set -euo pipefail\n"
                 'ROOT_DIR="$TEST_ROOT_DIR"\n'
-                'BASELINE_WORKTREE="$TEST_WORKTREE"\n'
+                'TMPDIR="$TEST_TMPDIR"\n'
+                + worktree_setup + "\n"
+                + 'printf "REGISTERED_WORKTREE=%s\\n" "$BASELINE_WORKTREE"\n'
                 + cleanup_function + "\n"
                 + "trap cleanup_baseline_worktree_on_exit EXIT\n"
                 + 'git -C "$ROOT_DIR" worktree add --detach "$BASELINE_WORKTREE" baseline\n'
@@ -75,9 +85,17 @@ class MavenCentralRetryTests(unittest.TestCase):
                 ["bash", "-c", script], check=False, capture_output=True, text=True, env=env,
             )
             self.assertEqual(result.returncode, 7, result.stderr)
+            worktree_lines = [
+                line for line in result.stdout.splitlines()
+                if line.startswith("REGISTERED_WORKTREE=")
+            ]
+            self.assertEqual(len(worktree_lines), 1, result.stdout)
+            worktree = Path(worktree_lines[0].split("=", 1)[1])
+            self.assertEqual(worktree.parent, physical_tmp)
             worktrees = git("worktree", "list", "--porcelain").stdout
             self.assertNotIn(f"worktree {worktree}", worktrees)
             self.assertFalse(worktree.exists())
+            self.assertEqual(list(physical_tmp.iterdir()), [])
 
     def test_ci_reactor_install_uses_the_shared_429_retry_helper(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(

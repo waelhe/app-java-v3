@@ -570,6 +570,28 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(final_head_pushed_at == app_declaration["head_pushed_at"],
              "candidate branch push activity changed after the final review-history read; re-run this gate")
 
+    # A reused App comment can be edited after the first declaration re-read,
+    # including while the final review-history query is in flight. Revalidate
+    # the exact comment against the FINAL review snapshot now. This is the last
+    # evidence read before the final live PR read, so an edit after a review
+    # cannot be hidden by a stable PR head or activity timestamp.
+    if app_declaration is not None:
+        refreshed_comment, refreshed_selected = declaring_bot_comment(
+            client,
+            client.issue_comments(number),
+            final_reviews,
+            candidate["head"]["sha"],
+            BOT,
+            head_pushed_at=app_declaration["head_pushed_at"],
+            expected_range_start_sha=app_declaration["expected_range_start_sha"],
+        )
+        need(
+            refreshed_comment is not None
+            and refreshed_comment.get("id") == app_declaration["comment_id"]
+            and refreshed_selected == app_declaration["selected"],
+            "CodeRabbit App declaration changed after final review-history read; re-run this gate",
+        )
+
     # This is deliberately the final remote request before PASS.
     final_pull = client.pull(number)
     need(final_pull.get("state") == "open",
@@ -663,13 +685,15 @@ def _head_pushed_at(client, head_sha, candidate):
     dates are deliberately not used because they are commit metadata, not
     evidence of when GitHub received the branch update.
     """
-    try:
-        head = candidate.get("head") or {}
-        head_repo = head.get("repo") or {}
-        return client.branch_push_time(
-            head.get("ref"), head_sha, source_repo=head_repo.get("full_name"))
-    except GateError:
-        return None
+    head = candidate.get("head") or {}
+    head_repo = head.get("repo") or {}
+    branch = head.get("ref")
+    pushed_at = client.branch_push_time(
+        branch, head_sha, source_repo=head_repo.get("full_name"))
+    need(isinstance(pushed_at, str) and bool(pushed_at),
+         f"GitHub repository-activity lookup returned no server timestamp for exact candidate "
+         f"branch {branch!r}@{head_sha}")
+    return pushed_at
 
 
 REVIEWED_HEAD_RANGE = re.compile(

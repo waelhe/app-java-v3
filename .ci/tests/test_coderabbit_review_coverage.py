@@ -90,6 +90,42 @@ class ReviewTests(unittest.TestCase):
             gate.exact_review([self.review], 10, "head-A", gate.BOT, gate.GOOD_STATES)
 
 
+class HeadPushLookupTests(unittest.TestCase):
+    def candidate(self):
+        return {
+            "head": {
+                "sha": "a" * 40,
+                "ref": "review-candidate",
+                "repo": {"full_name": "example/repo"},
+            }
+        }
+
+    def test_activity_api_errors_are_not_collapsed_into_missing_declaration(self):
+        class Client:
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                raise gate.GitHubAPIError(
+                    "/activity?ref=refs/heads/review-candidate",
+                    403,
+                    "Resource not accessible by integration",
+                    '{"message":"Resource not accessible by integration"}',
+                )
+
+        with self.assertRaisesRegex(
+                gate.GitHubAPIError,
+                r"HTTP 403: .*Resource not accessible by integration"):
+            gate._head_pushed_at(Client(), "a" * 40, self.candidate())
+
+    def test_activity_lookup_must_return_a_server_timestamp(self):
+        class Client:
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                return None
+
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "no server timestamp for exact candidate branch"):
+            gate._head_pushed_at(Client(), "a" * 40, self.candidate())
+
+
 class ManifestTests(unittest.TestCase):
     def valid(self):
         return {"schemaVersion": 1, "maxFilesPerReview": 100,
@@ -1992,6 +2028,68 @@ class RunPathTests(ManifestTests):
             self.run_gate(client)
         self.assertEqual(comment_reads, 2)
 
+    def test_app_declaration_is_rechecked_after_final_review_history(self):
+        small = ["src/A.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z", "body": "",
+        }
+        comment = {
+            "id": 88, "node_id": "IC_app_edit_after_review_88",
+            "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T17:45:00Z",
+            "updated_at": "2026-12-12T17:45:00Z",
+            "body": self.app_declaration_body("mb-1", 1, small),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        candidate_head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": "src/A.java"}],
+                   51: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: dict(
+                    base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": candidate_head, "shard-head-A": candidate_head,
+            },
+            manifests={}, comments={50: [comment]},
+        )
+        original_comments = client.issue_comments
+        comment_reads = 0
+
+        def comments_edited_after_final_review(number):
+            nonlocal comment_reads
+            comment_reads += 1
+            if comment_reads < 3:
+                return original_comments(number)
+            changed = dict(
+                comment,
+                body=self.app_declaration_body("mb-1", 1, ["src/B.java"]),
+                updated_at="2026-12-12T18:30:00Z",
+            )
+            client._comment_editors[comment["node_id"]] = {
+                "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                "last_edited_at": "2026-12-12T18:30:00Z",
+            }
+            return [changed]
+
+        client.issue_comments = comments_edited_after_final_review
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "CodeRabbit App declaration changed after final review-history read"):
+            self.run_gate(client)
+        self.assertEqual(comment_reads, 3)
+        calls = client.calls
+        final_review_index = max(
+            i for i, call in enumerate(calls) if call == ("reviews", 50))
+        final_comment_index = max(
+            i for i, call in enumerate(calls) if call == ("issue_comments", 50))
+        self.assertGreater(final_comment_index, final_review_index)
+
+
     def test_app_comment_requires_consistent_rest_graphql_snapshot(self):
         """A REST body and GraphQL editor metadata must describe one version.
 
@@ -2332,7 +2430,7 @@ class RunPathTests(ManifestTests):
             comments={50: [app_comment]},
             push_times={("review-candidate", "head-A"): None},
         )
-        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+        with self.assertRaisesRegex(gate.GateError, "no server timestamp for exact candidate branch"):
             self.run_gate(client)
 
         # Control: the identical, current-head declaration is accepted when

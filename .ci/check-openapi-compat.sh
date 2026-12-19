@@ -29,6 +29,10 @@ CURRENT_SHA="$(git rev-parse HEAD)"
 # comparison must never checkout a tag or restore files/index entries in the
 # caller's worktree: a concurrent developer edit must remain untouched.
 BASELINE_WORKTREE="$(mktemp -d "${TMPDIR:-/tmp}/marketplace-openapi-baseline.XXXXXX")"
+# Git prints and stores the physical worktree path. Normalize it before both
+# registration checks and cleanup so a symlinked TMPDIR cannot leave a stale
+# registered worktree behind after a failing post-checkout hook.
+BASELINE_WORKTREE="$(cd "$BASELINE_WORKTREE" && pwd -P)"
 rmdir "$BASELINE_WORKTREE"
 cleanup_baseline_worktree_on_exit() {
   local exit_code=$?

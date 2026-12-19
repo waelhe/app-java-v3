@@ -49,7 +49,10 @@
     "The OpenAPI compatibility script declares its Maven wrapper-properties path explicitly before set -u-sensitive baseline handling, detects a registered baseline worktree even when post-checkout causes worktree add to fail, removes only registered worktrees, preserves the original command failure status, and verifies cleanup through CI regression tests.",
     "Historical CodeRabbit blocker heads are skipped only when GitHub GET /commits/<sha> returns HTTP 422 with the exact message 'No commit found for SHA: <sha>'; generic 404/422, authentication, permission, rate-limit, network, malformed-response and Compare failures remain fatal. A surviving historical commit is passed to the Compare API to establish ancestry.",
     "An edited CodeRabbit App declaration is eligible only when its lastEditedAt is strictly earlier than the latest formal review on the exact candidate head. Equal timestamp seconds are rejected because GitHub's timestamp precision cannot prove which event occurred first.",
-    "The integration-test GitHub client implements the same commit-resolvability preflight as production so range-start selection tests cover both available and removed historical review heads."
+    "The integration-test GitHub client implements the same commit-resolvability preflight as production so range-start selection tests cover both available and removed historical review heads.",
+    "OpenAPI baseline worktree paths are canonicalized with pwd -P immediately after mktemp. The physical path is used for Git registration checks, worktree removal and pruning; a symlinked TMPDIR cannot cause the cleanup trap to miss an already registered worktree, and the original failure code is preserved.",
+    "The GitHub repository-activity lookup is fail-distinguishable: _head_pushed_at propagates API, permission, rate-limit and network failures rather than converting them into a missing declaration; it also rejects a missing timestamp with exact candidate branch/ref/SHA context.",
+    "The exact App declaration is re-read against final_reviews after review and manual-approval validation, and before the final live PR read. The latter remains the last remote request; an App edit after a completed review cannot be accepted without a subsequent formal review on the exact head."
   ],
   "doors": [
     ".ci/check_coderabbit_review_coverage.py GitHub.branch_push_time — exact branch/ref/after-SHA activity evidence",
@@ -120,6 +123,12 @@
       "command": "python3 -m unittest discover -s .ci/tests -p 'test_openapi_maven_retry.py' -v",
       "testedHead": "pending-next-commit",
       "verification": "Added a regression asserting Build's Install reactor step sources the shared retry helper and invokes it around ./mvnw install. Run result pending."
+    },
+    {
+      "name": "Symlinked TMPDIR worktree cleanup, final App declaration revalidation, activity API errors",
+      "command": "python3 -m unittest discover -s .ci/tests -p 'test_openapi_maven_retry.py' -v && python3 -m unittest discover -s .ci/tests -p 'test_coderabbit_review_coverage.py' -v",
+      "testedHead": "pending-next-commit",
+      "verification": "Added a real Git post-checkout failure with symlinked TMPDIR; regressions assert activity API 403 propagation, missing activity timestamp distinctness, and rejection of an App edit after final_reviews. CI result pending."
     }
   ],
   "findings": [
@@ -188,6 +197,45 @@
       "sourceUrls": [
         "https://github.com/graphql-java/graphql-java/releases/tag/v25.2",
         "https://github.com/spring-projects/spring-graphql/wiki/Spring-for-GraphQL-Versions"
+      ]
+    },
+    {
+      "key": "W-868-6",
+      "domain": "ci.openapi-baseline-worktree",
+      "scenario": "When TMPDIR is a symlink, Git records the physical worktree path while the cleanup trap compares the symlink path, so a post-checkout hook failure can leave a registered worktree.",
+      "invariant": "Resolve BASELINE_WORKTREE using pwd -P before rmdir, worktree add, registration detection and cleanup; preserve the original failing exit status.",
+      "classification": "confirmed_defect",
+      "severity": "medium",
+      "status": "open",
+      "sourceUrls": [
+        "https://github.com/waelhe/app-java-v3/pull/868",
+        "https://git-scm.com/docs/git-worktree"
+      ]
+    },
+    {
+      "key": "W-868-7",
+      "domain": "ci.coderabbit-review-coverage",
+      "scenario": "A reused CodeRabbit App comment may be edited after the initial declaration recheck while the final review-history query is in flight; the verifier does not re-read the declaration against the final review snapshot.",
+      "invariant": "Re-read the exact App declaration against final_reviews after review and manual-approval validation, immediately before the final live PR read. An edit not followed by a newer formal review fails closed.",
+      "classification": "confirmed_defect",
+      "severity": "medium",
+      "status": "open",
+      "sourceUrls": [
+        "https://github.com/waelhe/app-java-v3/pull/868",
+        "https://docs.github.com/en/graphql/reference/objects#issuecomment"
+      ]
+    },
+    {
+      "key": "W-868-8",
+      "domain": "ci.coderabbit-review-coverage",
+      "scenario": "_head_pushed_at catches GateError and returns None, hiding GitHub activity 403/API/network failures. The caller then reports a missing CodeRabbit declaration despite not knowing whether it exists.",
+      "invariant": "Propagate the GitHub activity lookup error (and reject an empty timestamp) with exact candidate branch/ref/SHA context before issue-comments are fetched; distinguish API-access failures from absent declarations.",
+      "classification": "confirmed_defect",
+      "severity": "medium",
+      "status": "open",
+      "sourceUrls": [
+        "https://github.com/waelhe/app-java-v3/pull/868",
+        "https://docs.github.com/en/rest/activity/events#list-repository-events"
       ]
     }
   ],
