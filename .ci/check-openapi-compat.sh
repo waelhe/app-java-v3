@@ -30,18 +30,20 @@ CURRENT_SHA="$(git rev-parse HEAD)"
 # caller's worktree: a concurrent developer edit must remain untouched.
 BASELINE_WORKTREE="$(mktemp -d "${TMPDIR:-/tmp}/marketplace-openapi-baseline.XXXXXX")"
 rmdir "$BASELINE_WORKTREE"
-BASELINE_WORKTREE_ADDED=0
-
 cleanup_baseline_worktree_on_exit() {
   local exit_code=$?
-  if [[ "$BASELINE_WORKTREE_ADDED" == "1" ]]; then
+  # A post-checkout hook can fail after Git has registered the new worktree.
+  # Registration, not a flag assigned after the command returns, is the source
+  # of truth for cleanup.
+  if git -C "$ROOT_DIR" worktree list --porcelain |
+      grep -Fqx -- "worktree $BASELINE_WORKTREE"; then
     if ! git -C "$ROOT_DIR" worktree remove --force "$BASELINE_WORKTREE"; then
       echo "Failed to remove isolated OpenAPI baseline worktree: $BASELINE_WORKTREE" >&2
-      exit_code=1
+      if [[ "$exit_code" -eq 0 ]]; then exit_code=1; fi
     fi
     if ! git -C "$ROOT_DIR" worktree prune; then
       echo "Failed to prune isolated OpenAPI baseline worktree metadata." >&2
-      exit_code=1
+      if [[ "$exit_code" -eq 0 ]]; then exit_code=1; fi
     fi
   fi
   exit "$exit_code"
@@ -77,14 +79,12 @@ generate_spec() {
 }
 
 env -u GIT_INDEX_FILE git -C "$ROOT_DIR" worktree add --detach "$BASELINE_WORKTREE" "$LATEST_TAG"
-BASELINE_WORKTREE_ADDED=1
 # The baseline tag may pin an older Maven Wrapper distribution not present in
 # setup-java's wrapper cache. Borrow the candidate wrapper only in this worktree.
 git -C "$ROOT_DIR" show "$CURRENT_SHA:$WRAPPER_PROPERTIES" > "$BASELINE_WORKTREE/$WRAPPER_PROPERTIES"
 generate_spec "$BASELINE_WORKTREE" "baseline" "$WORK_DIR/baseline-openapi.json"
 
 git -C "$ROOT_DIR" worktree remove --force "$BASELINE_WORKTREE"
-BASELINE_WORKTREE_ADDED=0
 git -C "$ROOT_DIR" worktree prune
 
 # Build the candidate in the original worktree, which this script never checks out.

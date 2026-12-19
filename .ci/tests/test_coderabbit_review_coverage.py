@@ -960,6 +960,121 @@ class FinalCandidateStateTests(unittest.TestCase):
                 Client(), 50, candidate, initial, True,
                 manual_review_items=[self.manual_item()])
 
+    def test_manifest_revalidates_every_shard_review_before_final_candidate_verdict(self):
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        shard_review = {
+            "id": 17, "user": {"login": gate.BOT}, "commit_id": "shard-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T17:50:00Z",
+            "body": shard_review_body(["src/A.java"]),
+        }
+        shard_pull = {
+            "state": "open",
+            "base": {"ref": "main", "sha": "base-A"},
+            "head": {"sha": "shard-A", "ref": "review-shard",
+                     "repo": {"full_name": "example/repo"}},
+        }
+        item = {
+            "pr_number": 51, "head_sha": "shard-A", "head_ref": "review-shard",
+            "head_repo": "example/repo", "base_sha": "base-A", "base_ref": "main",
+            "review_id": 17,
+            "review_snapshot": gate.candidate_review_snapshot(
+                [shard_review], "shard-A", gate.BOT),
+            "selected_files": ["src/A.java"],
+        }
+        calls = []
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [bot_review]
+
+        gate.verify_final_candidate_state(
+            Client(), 50, candidate, [bot_review], True, shard_review_items=[item])
+        self.assertEqual(calls, [
+            ("pull", 51), ("reviews", 51), ("pull", 50), ("reviews", 50)])
+
+    def test_manifest_rejects_a_shard_review_changed_after_coverage_read(self):
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        shard_review = {
+            "id": 17, "user": {"login": gate.BOT}, "commit_id": "shard-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T17:50:00Z",
+            "body": shard_review_body(["src/A.java"]),
+        }
+        later_blocker = dict(
+            shard_review, id=18, state="CHANGES_REQUESTED",
+            submitted_at="2026-12-12T18:30:00Z", body="later blocking review")
+        shard_pull = {
+            "state": "open",
+            "base": {"ref": "main", "sha": "base-A"},
+            "head": {"sha": "shard-A", "ref": "review-shard",
+                     "repo": {"full_name": "example/repo"}},
+        }
+        item = {
+            "pr_number": 51, "head_sha": "shard-A", "head_ref": "review-shard",
+            "head_repo": "example/repo", "base_sha": "base-A", "base_ref": "main",
+            "review_id": 17,
+            "review_snapshot": gate.candidate_review_snapshot(
+                [shard_review], "shard-A", gate.BOT),
+            "selected_files": ["src/A.java"],
+        }
+
+        class Client:
+            def pull(self, number):
+                return shard_pull if number == 51 else candidate
+
+            def reviews(self, number):
+                return [shard_review, later_blocker] if number == 51 else [bot_review]
+
+        with self.assertRaisesRegex(gate.GateError, "shard PR #51 review is no longer the latest"):
+            gate.verify_final_candidate_state(
+                Client(), 50, candidate, [bot_review], True, shard_review_items=[item])
+
+    def test_manifest_rechecks_partial_app_declaration_after_shard_validation(self):
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        calls = []
+        comment = {"id": 77}
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 77,
+            "selected": ["src/A.java"],
+        }
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [bot_review]
+
+        with patch.object(gate, "declaring_bot_comment", return_value=(None, None)):
+            with self.assertRaisesRegex(gate.GateError, "App declaration changed"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [bot_review], True,
+                    app_declaration=app_declaration)
+        self.assertEqual(calls, [
+            ("pull", 50),
+            ("branch_push_time", "feature", "head-A", "example/repo"),
+            ("issue_comments", 50),
+        ])
+
     def test_app_declaration_rejects_a_new_branch_push_round(self):
         candidate = self.candidate()
         bot_review = self.bot_review()
@@ -997,12 +1112,11 @@ class FinalCandidateStateTests(unittest.TestCase):
                     Client(), 50, candidate, [bot_review], True,
                     app_declaration=app_declaration)
         self.assertEqual(calls, [
-            ("issue_comments", 50),
             ("pull", 50),
             ("branch_push_time", "feature", "head-A", "example/repo"),
         ])
 
-    def test_pr_is_rechecked_after_app_comment_and_before_final_reviews(self):
+    def test_pr_is_rechecked_before_app_comment_and_final_reviews(self):
         candidate = self.candidate()
         bot_review = self.bot_review()
         comment = {"id": 77}
@@ -1032,7 +1146,7 @@ class FinalCandidateStateTests(unittest.TestCase):
                 gate.verify_final_candidate_state(
                     Client(), 50, candidate, [bot_review], True,
                     app_declaration=app_declaration)
-        self.assertEqual(calls, [("issue_comments", 50), ("pull", 50)])
+        self.assertEqual(calls, [("pull", 50)])
 
 
 class RunClient:
@@ -1999,6 +2113,26 @@ class RunPathTests(ManifestTests):
         # Updating an old review summary does not rebind its old head metadata.
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(make_client([reused_and_updated_comment]))
+        # A fresh comment created after the exact push still cannot bind a
+        # declaration whose review-range end SHA names the previous head.
+        fresh_old_head_comment = dict(
+            reused_and_updated_comment,
+            id=79,
+            node_id="IC_fresh_old_head_79",
+            created_at="2026-12-12T17:25:00Z",
+            updated_at="2026-12-12T17:30:00Z",
+            body=("<!-- coderabbit-ai-generated:v1 -->\\n"
+                  "Reviewing files that changed from the base of the PR and between mb-1 and head-OLD.\\n"
+                  + shard_review_body(small)),
+        )
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(make_client(
+                [fresh_old_head_comment],
+                {"IC_fresh_old_head_79": {
+                    "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                    "last_edited_at": "2026-12-12T17:30:00Z",
+                }},
+            ))
         # A genuinely new comment, created after the exact branch push, can
         # supply the current-head declaration after a subsequent bot edit.
         fresh_updated_comment = dict(

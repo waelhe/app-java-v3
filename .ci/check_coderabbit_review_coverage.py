@@ -456,16 +456,63 @@ def candidate_review_snapshot(reviews, sha, login):
 
 def verify_final_candidate_state(client, number, candidate, initial_reviews,
                                 require_head_review, app_declaration=None,
-                                manual_review_items=None):
-    """Make live PR state and review-history validation the last remote reads.
+                                manual_review_items=None, shard_review_items=None):
+    """Revalidate every coverage source before the final candidate review read.
 
-    If the direct declaration came from an App comment, re-read its REST and
-    GraphQL snapshots, then re-read the live PR and the exact branch's latest
-    activity. Fetch review history last. Any manual approvals used by the
-    manifest are revalidated from that same final review snapshot; no later
-    network request follows.
+    Counted review shards are re-fetched first. The live candidate PR and exact
+    branch activity are checked next. If an App comment supplied any part of
+    the declaration, its REST/GraphQL snapshot is re-read immediately before
+    the final candidate review-history query. That query is the final remote
+    request; no subsequent network read can silently stale the verdict.
     """
+    for shard in shard_review_items or []:
+        shard_number = shard["pr_number"]
+        current_shard = client.pull(shard_number)
+        need(current_shard.get("state") == "open",
+             f"shard PR #{shard_number} closed while verifying coverage")
+        need(current_shard.get("base", {}).get("ref") == shard["base_ref"] == "main"
+             and current_shard.get("base", {}).get("sha") == shard["base_sha"],
+             f"shard PR #{shard_number} base changed while verifying coverage")
+        current_head = current_shard.get("head") or {}
+        need(current_head.get("sha") == shard["head_sha"]
+             and current_head.get("ref") == shard["head_ref"]
+             and (current_head.get("repo") or {}).get("full_name") == shard["head_repo"],
+             f"shard PR #{shard_number} head changed while verifying coverage")
+        final_shard_reviews = client.reviews(shard_number)
+        final_shard_review = exact_review(
+            final_shard_reviews, shard["review_id"], shard["head_sha"], BOT, GOOD_STATES)
+        final_newest_shard = latest_review(final_shard_reviews, shard["head_sha"], BOT)
+        need(final_newest_shard is not None
+             and final_newest_shard.get("id") == final_shard_review["id"],
+             f"shard PR #{shard_number} review is no longer the latest accepted review")
+        need(
+            candidate_review_snapshot(final_shard_reviews, shard["head_sha"], BOT)
+            == shard["review_snapshot"],
+            f"shard PR #{shard_number} review evidence changed while verifying coverage",
+        )
+        need(
+            processed_files(final_shard_review.get("body", "")) == shard["selected_files"],
+            f"shard PR #{shard_number} processed-file declaration changed while verifying coverage",
+        )
+
+    current = client.pull(number)
+    need(current.get("state") == "open",
+         "candidate PR closed while verifying coverage; re-run this gate")
+    need(current.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
+         and current.get("base", {}).get("sha") == candidate["base"]["sha"],
+         "candidate PR base changed while verifying coverage; re-run this gate")
+    need(current.get("head", {}).get("sha") == candidate["head"]["sha"]
+         and current.get("head", {}).get("ref") == candidate["head"].get("ref")
+         and (current.get("head", {}).get("repo") or {}).get("full_name")
+             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
+         "candidate PR head changed while verifying coverage")
+
     if app_declaration is not None:
+        latest_head_pushed_at = _head_pushed_at(
+            client, current["head"]["sha"], current)
+        need(latest_head_pushed_at == app_declaration["head_pushed_at"],
+             "candidate branch push activity changed while verifying the CodeRabbit App declaration; re-run this gate")
+
         refreshed_comment, refreshed_selected = declaring_bot_comment(
             client,
             client.issue_comments(number),
@@ -482,31 +529,7 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             "CodeRabbit App declaration changed while verifying coverage; re-run this gate",
         )
 
-    # The PR can be closed or retargeted while the App comment is being read.
-    # Check its live state after that read and before the final review snapshot.
-    current = client.pull(number)
-    need(current.get("state") == "open",
-         "candidate PR closed while verifying coverage; re-run this gate")
-    need(current.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
-         and current.get("base", {}).get("sha") == candidate["base"]["sha"],
-         "candidate PR base changed while verifying coverage; re-run this gate")
-    need(current.get("head", {}).get("sha") == candidate["head"]["sha"]
-         and current.get("head", {}).get("ref") == candidate["head"].get("ref")
-         and (current.get("head", {}).get("repo") or {}).get("full_name")
-             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
-         "candidate PR head changed while verifying coverage")
-
-    # A branch can move away from this SHA and back while the PR snapshot still
-    # looks identical. Re-read GitHub's latest exact-ref activity immediately
-    # before the final review snapshot so a newer push round cannot reuse the
-    # earlier declaration's lower-bound timestamp.
-    if app_declaration is not None:
-        latest_head_pushed_at = _head_pushed_at(
-            client, current["head"]["sha"], current)
-        need(latest_head_pushed_at == app_declaration["head_pushed_at"],
-             "candidate branch push activity changed while verifying the CodeRabbit App declaration; re-run this gate")
-
-    # This is deliberately the final remote request before PASS.
+    # No remote request follows this final candidate review-history snapshot.
     final_reviews = client.reviews(number)
     final_latest = latest_review(final_reviews, candidate["head"]["sha"], BOT)
     if require_head_review:
@@ -518,11 +541,9 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
     need(
         candidate_review_snapshot(final_reviews, candidate["head"]["sha"], BOT)
         == candidate_review_snapshot(initial_reviews, candidate["head"]["sha"], BOT),
-        "CodeRabbit review evidence changed while verifying candidate coverage; re-run this gate",
+        "CodeRabbit review evidence changed while verifying candidate coverage",
     )
 
-    # A manual approval may be dismissed after the manifest's first review read.
-    # Revalidate it against the same final snapshot already used for the verdict.
     for item in manual_review_items or []:
         if item.get("kind") != "manual-review":
             continue
@@ -539,6 +560,7 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
              "manual review is not latest on candidate head")
         need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
              "manual review evidence URL does not identify the recorded review")
+
 
 # The header is matched WITHOUT requiring a numeric count: a body whose
 # header carries an unparseable count (e.g. "Files selected for processing:
@@ -913,51 +935,21 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
     # effective second: the skipped entry never reaches the tie-check, so an
     # equal second cannot be proven older and the round is rejected instead
     # (CodeRabbit round on 7a7493c8, Minor finding, adopted).
+    # REST ordering is only a traversal hint: GraphQL may reveal a later
+    # effective update for a declaration whose REST snapshot is stale. Keep
+    # unreadable entries pending until every verifiable candidate is known.
     declarations.sort(key=lambda pair: ((pair[0].get("updated_at") or ""),
                                          pair[0].get("id") or 0))
     candidates = []
+    unreadable_declarations = []
 
     def skip_unreadable(item, why, observed_updated_at=None):
-        """Skip only when the newest observed timestamp proves the entry older.
-
-        For a missing GraphQL node, REST's timestamp is the only available
-        server timestamp. For a REST/GraphQL snapshot drift, however, the
-        GraphQL updatedAt value is the newer observation and must control the
-        ordering decision; the stale REST value cannot prove that the changed
-        declaration is older than an already-verified candidate.
-        """
-        skipped_updated = (
-            item.get("updated_at") or ""
-            if observed_updated_at is None
-            else observed_updated_at
-        )
-        if not candidates:
-            raise GateError(
-                f"an unreadable CodeRabbit declaration ({why}) has no older verified "
-                "declaration to fall back to; coverage cannot order this entry — re-run "
-                "this gate run once the round's evidence is stable")
-        newest_effective = max(c[0] for c in candidates)
-        if not isinstance(skipped_updated, str) or not skipped_updated:
-            raise GateError(
-                f"an unreadable CodeRabbit declaration ({why}) has no trustworthy "
-                "update timestamp; coverage cannot prove it is older — re-run "
-                "this gate run once the round's evidence is stable")
-        if skipped_updated >= newest_effective:
-            raise GateError(
-                f"an unreadable CodeRabbit declaration ({why}) shares the "
-                f"effective second {newest_effective} of the newest verifiable "
-                "declaration or is newer; coverage cannot order them — re-run "
-                "this gate run once the round's evidence is stable")
+        """Defer unreadable-entry ordering until every candidate is known."""
+        unreadable_declarations.append((item, why, observed_updated_at))
 
     for item, block in reversed(declarations):
         metadata = editor_metadata.get(item.get("node_id"))
         if metadata is None:
-            if not candidates:
-                raise GateError(
-                    "the newest CodeRabbit declaration comment could not be read "
-                    "through GraphQL; coverage cannot fall back to an older "
-                    "declaration — re-run this gate run once the round's evidence "
-                    "is stable")
             skip_unreadable(item, "missing from the GraphQL response")
             continue
         # REST and GraphQL are separate API reads. Do not combine a REST body
@@ -971,12 +963,6 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         updated = item.get("updated_at") or ""
         if (metadata.get("body") != (item.get("body") or "")
                 or metadata.get("updated_at") != updated):
-            if not candidates:
-                raise GateError(
-                    "the newest CodeRabbit declaration comment drifted between the "
-                    "REST and GraphQL reads; coverage cannot fall back to an older "
-                    "declaration — re-run this gate run once the round's evidence "
-                    "is stable")
             skip_unreadable(
                 item, "snapshot drift between the REST and GraphQL reads",
                 observed_updated_at=metadata.get("updated_at"))
@@ -1030,6 +1016,30 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         if newest_blocking and editor is not None and created <= newest_blocking:
             continue
         candidates.append((effective, item, block))
+    if unreadable_declarations:
+        if not candidates:
+            _, why, _ = unreadable_declarations[0]
+            raise GateError(
+                f"unreadable CodeRabbit declaration ({why}) has no verified "
+                "declaration to establish a safe ordering — re-run this gate run "
+                "once the round's evidence is stable")
+        newest_effective = max(candidate[0] for candidate in candidates)
+        for item, why, observed_updated_at in unreadable_declarations:
+            skipped_updated = (
+                item.get("updated_at") or ""
+                if observed_updated_at is None
+                else observed_updated_at
+            )
+            if not isinstance(skipped_updated, str) or not skipped_updated:
+                raise GateError(
+                    f"unreadable CodeRabbit declaration ({why}) has no trustworthy "
+                    "update timestamp; coverage cannot prove it is older")
+            if skipped_updated >= newest_effective:
+                raise GateError(
+                    f"unreadable CodeRabbit declaration ({why}) shares the "
+                    f"effective second {newest_effective} of the newest verifiable "
+                    "declaration or is newer; coverage cannot order them — re-run "
+                    "this gate run once the round's evidence is stable")
     if not candidates:
         return None, None
     # CodeRabbit full-review round on e4b29b24 (Minor finding, adopted):
@@ -1232,6 +1242,7 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     candidate_reviews = client.reviews(number)
     newest = latest_review(candidate_reviews, head_sha, BOT)
     direct = set()
+    app_declaration = None
     # The direct/oversized verdict uses the REST file count — the same basis as
     # the gate workflow and CodeRabbit's own per-review ceiling. Tree paths
     # double-count renames (old + new name), which would misroute a
@@ -1275,6 +1286,12 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
                 expected_range_start_sha=expected_start_sha)
             if comment is not None:
                 review, declaration_source = comment, "CodeRabbit app comment"
+                app_declaration = {
+                    "head_pushed_at": candidate_head_pushed_at,
+                    "expected_range_start_sha": expected_start_sha,
+                    "comment_id": review.get("id"),
+                    "selected": selected,
+                }
         need(review is not None,
              "no CodeRabbit review on the current candidate head declares its processed-file list "
              "(a bare empty-bodied approval is not coverage evidence)")
@@ -1287,22 +1304,12 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         need(direct <= set(candidate_changes),
              f"candidate CodeRabbit review lists paths outside its diff: {sorted(direct-set(candidate_changes))}")
         if direct == set(candidate_changes):
-            app_declaration = None
             if declaration_source == "CodeRabbit app comment":
-                # Complete all baseline API work before the final content and
-                # verdict reads. The helper re-fetches REST + GraphQL comment
-                # state, then reads Reviews as its final remote request.
                 refreshed_start_sha = expected_review_range_start(
                     client, candidate_reviews, head_sha, BOT,
                     candidate_merge_base, candidate_head_repo)
                 need(refreshed_start_sha == expected_start_sha,
                      "the CodeRabbit review-range baseline changed while verifying the App-comment declaration; re-run this gate")
-                app_declaration = {
-                    "head_pushed_at": candidate_head_pushed_at,
-                    "expected_range_start_sha": expected_start_sha,
-                    "comment_id": review.get("id"),
-                    "selected": selected,
-                }
             verify_final_candidate_state(
                 client, number, candidate, candidate_reviews,
                 require_head_review=True,
@@ -1326,6 +1333,7 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
               f"never silently omitted): {', '.join(gate_metadata)}")
 
     reviewed, alternatives = {}, set()
+    shard_review_items = []
     for shard in manifest["reviewShards"]:
         number_for_shard = shard["prNumber"]
         need(number_for_shard != number,
@@ -1344,6 +1352,17 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         need(newest_shard and newest_shard["id"] == r["id"], f"shard PR #{number_for_shard} review is stale")
         selected_files = processed_files(r.get("body", ""))
         need(0 < len(selected_files) <= MAX_FILES, "a CodeRabbit shard exceeded 100 files")
+        shard_review_items.append({
+            "pr_number": number_for_shard,
+            "head_sha": shard_head,
+            "head_ref": pull["head"].get("ref"),
+            "head_repo": shard_head_repo,
+            "base_sha": pull["base"]["sha"],
+            "base_ref": pull["base"]["ref"],
+            "review_id": r["id"],
+            "review_snapshot": candidate_review_snapshot(reviews, shard_head, BOT),
+            "selected_files": selected_files,
+        })
 
         records = client.files(number_for_shard)
         names, expanded, by_name = fileset(records)
@@ -1386,7 +1405,9 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     verify_final_candidate_state(
         client, number, candidate, candidate_reviews,
         require_head_review=(len(candidate_by_name) <= MAX_FILES),
-        manual_review_items=manifest.get("alternativeCoverage", []))
+        app_declaration=app_declaration,
+        manual_review_items=manifest.get("alternativeCoverage", []),
+        shard_review_items=shard_review_items)
     print(f"PASS — candidate {head_sha}; paths={len(candidate_changes)} "
           f"(coverage obligation {len(obligation)} + gate metadata {len(gate_metadata)}), "
           f"CodeRabbit={len(reviewed)}, alternatives={len(alternatives)}, "

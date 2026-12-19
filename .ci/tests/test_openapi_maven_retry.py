@@ -22,12 +22,62 @@ class MavenCentralRetryTests(unittest.TestCase):
             encoding="utf-8")
         self.assertIn('git -C "$ROOT_DIR" worktree add --detach', script)
         self.assertIn('git -C "$ROOT_DIR" worktree remove --force', script)
+        self.assertIn('git -C "$ROOT_DIR" worktree list --porcelain', script)
+        self.assertIn('grep -Fqx -- "worktree $BASELINE_WORKTREE"', script)
         self.assertIn('generate_spec "$BASELINE_WORKTREE"', script)
         self.assertIn('WRAPPER_PROPERTIES=".mvn/wrapper/maven-wrapper.properties"', script)
         self.assertIn('git -C "$ROOT_DIR" show "$CURRENT_SHA:$WRAPPER_PROPERTIES"', script)
         self.assertIn('generate_spec "$ROOT_DIR" "current" "$WORK_DIR/current-openapi.json"', script)
         self.assertNotIn('git checkout -q "$LATEST_TAG"', script)
         self.assertNotIn('git restore --source="$CURRENT_SHA" --staged --worktree', script)
+
+    def test_failed_post_checkout_worktree_add_is_cleaned_and_preserves_exit_status(self):
+        entrypoint = Path(__file__).resolve().parents[1] / "check-openapi-compat.sh"
+        source = entrypoint.read_text(encoding="utf-8")
+        start = source.index("cleanup_baseline_worktree_on_exit() {")
+        end = source.index("\n}\ntrap cleanup_baseline_worktree_on_exit EXIT", start) + 2
+        cleanup_function = source[start:end]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            repo.mkdir()
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True, capture_output=True, text=True,
+                )
+
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            git("config", "user.name", "OpenAPI cleanup test")
+            git("config", "user.email", "openapi-cleanup@example.invalid")
+            (repo / "README.md").write_text("baseline\n", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "-qm", "baseline")
+            git("tag", "baseline")
+
+            hook = repo / ".git" / "hooks" / "post-checkout"
+            hook.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+            hook.chmod(0o755)
+            worktree = root / "baseline-worktree"
+            env = os.environ.copy()
+            env.update({"TEST_ROOT_DIR": str(repo), "TEST_WORKTREE": str(worktree)})
+            script = (
+                "set -euo pipefail\n"
+                'ROOT_DIR="$TEST_ROOT_DIR"\n'
+                'BASELINE_WORKTREE="$TEST_WORKTREE"\n'
+                + cleanup_function + "\n"
+                + "trap cleanup_baseline_worktree_on_exit EXIT\n"
+                + 'git -C "$ROOT_DIR" worktree add --detach "$BASELINE_WORKTREE" baseline\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", script], check=False, capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(result.returncode, 7, result.stderr)
+            worktrees = git("worktree", "list", "--porcelain").stdout
+            self.assertNotIn(f"worktree {worktree}", worktrees)
+            self.assertFalse(worktree.exists())
 
     def test_dockerfile_uses_the_same_retry_helper(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
