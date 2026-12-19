@@ -1,0 +1,264 @@
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+HELPER = ROOT / "maven-central-retry.sh"
+
+
+class MavenCentralRetryTests(unittest.TestCase):
+    def test_openapi_compat_entrypoint_remains_executable(self):
+        entrypoint = Path(__file__).resolve().parents[1] / "check-openapi-compat.sh"
+        self.assertTrue(
+            entrypoint.stat().st_mode & 0o111,
+            "check-openapi-compat.sh must retain its executable Git mode",
+        )
+
+    def test_openapi_compat_uses_isolated_baseline_worktree(self):
+        script = (Path(__file__).resolve().parents[1] / "check-openapi-compat.sh").read_text(
+            encoding="utf-8")
+        self.assertIn('git -C "$ROOT_DIR" worktree add --detach', script)
+        self.assertIn('git -C "$ROOT_DIR" worktree remove --force', script)
+        self.assertIn('git -C "$ROOT_DIR" worktree list --porcelain', script)
+        self.assertIn('grep -Fqx -- "worktree $BASELINE_WORKTREE"', script)
+        self.assertIn('generate_spec "$BASELINE_WORKTREE"', script)
+        self.assertIn('WRAPPER_PROPERTIES=".mvn/wrapper/maven-wrapper.properties"', script)
+        self.assertIn('git -C "$ROOT_DIR" show "$CURRENT_SHA:$WRAPPER_PROPERTIES"', script)
+        self.assertIn('generate_spec "$ROOT_DIR" "current" "$WORK_DIR/current-openapi.json"', script)
+        self.assertNotIn('git checkout -q "$LATEST_TAG"', script)
+        self.assertNotIn('git restore --source="$CURRENT_SHA" --staged --worktree', script)
+
+    def test_failed_post_checkout_worktree_add_is_cleaned_and_preserves_exit_status(self):
+        entrypoint = Path(__file__).resolve().parents[1] / "check-openapi-compat.sh"
+        source = entrypoint.read_text(encoding="utf-8")
+        start = source.index("cleanup_baseline_worktree_on_exit() {")
+        end = source.index("\n}\ntrap cleanup_baseline_worktree_on_exit EXIT", start) + 2
+        cleanup_function = source[start:end]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            repo.mkdir()
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True, capture_output=True, text=True,
+                )
+
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            git("config", "user.name", "OpenAPI cleanup test")
+            git("config", "user.email", "openapi-cleanup@example.invalid")
+            (repo / "README.md").write_text("baseline\n", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "-qm", "baseline")
+            git("tag", "baseline")
+
+            hook = repo / ".git" / "hooks" / "post-checkout"
+            hook.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+            hook.chmod(0o755)
+            worktree = root / "baseline-worktree"
+            env = os.environ.copy()
+            env.update({"TEST_ROOT_DIR": str(repo), "TEST_WORKTREE": str(worktree)})
+            script = (
+                "set -euo pipefail\n"
+                'ROOT_DIR="$TEST_ROOT_DIR"\n'
+                'BASELINE_WORKTREE="$TEST_WORKTREE"\n'
+                + cleanup_function + "\n"
+                + "trap cleanup_baseline_worktree_on_exit EXIT\n"
+                + 'git -C "$ROOT_DIR" worktree add --detach "$BASELINE_WORKTREE" baseline\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", script], check=False, capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(result.returncode, 7, result.stderr)
+            worktrees = git("worktree", "list", "--porcelain").stdout
+            self.assertNotIn(f"worktree {worktree}", worktrees)
+            self.assertFalse(worktree.exists())
+
+    def test_dockerfile_uses_the_same_retry_helper(self):
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
+        self.assertIn(". ./maven-central-retry.sh", dockerfile)
+        self.assertIn("run_maven_with_central_429_retry", dockerfile)
+        self.assertNotIn("maven-central-retry.sh", dockerignore)
+
+    def run_helper(self, fake_maven, max_attempts="3", delay_seconds="0", shell="sh"):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        log_file = root / "maven.log"
+        counter = root / "calls.txt"
+        env = os.environ.copy()
+        env.update({
+            "CALL_COUNT_FILE": str(counter),
+            "MAVEN_CENTRAL_429_MAX_ATTEMPTS": max_attempts,
+            "MAVEN_CENTRAL_429_RETRY_DELAY_SECONDS": delay_seconds,
+        })
+        result = subprocess.run(
+            [
+                shell, "-e", "-c",
+                '. "$1"; shift; run_maven_with_central_429_retry "$1" "$2"',
+                "maven-retry-test", str(HELPER), str(log_file), str(fake_maven),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        calls = int(counter.read_text(encoding="utf-8")) if counter.exists() else 0
+        return result, calls
+
+    @staticmethod
+    def fake_maven_script(body):
+        root = Path(tempfile.mkdtemp(prefix="maven-fake-"))
+        script = root / "mvnw"
+        script.write_text(
+            "#!/usr/bin/env bash\n"
+            'count=0; [[ -f "$CALL_COUNT_FILE" ]] && count="$(cat "$CALL_COUNT_FILE")"\n'
+            'count=$((count + 1)); printf "%s" "$count" > "$CALL_COUNT_FILE"\n'
+            + body,
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return script
+
+    def test_retries_http_429_then_succeeds(self):
+        script = self.fake_maven_script(
+            'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+            'echo "build succeeded"\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 2)
+        self.assertIn("retrying attempt 2/3", result.stderr)
+        self.assertIn("build succeeded", result.stdout)
+
+    def test_retries_status_code_429_phrase_form(self):
+        """CodeRabbit round on ec116b8a: an Apache HttpClient transport failure
+        surfaces in the Maven log as the literal line 'status code: 429,
+        reason phrase: Too Many Requests (429)'. The word 'code' between
+        'status' and '429' defeats the earlier patterns, so the helper
+        returned the Maven failure without a second attempt. The detection
+        regex now carries the 'status code: 429' form as well."""
+        script = self.fake_maven_script(
+            'if [[ "$count" -eq 1 ]]; then\n'
+            '  echo "status code: 429, reason phrase: Too Many Requests (429)" >&2; exit 1; fi\n'
+            'echo "build succeeded"\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 2)
+        self.assertIn("retrying attempt 2/3", result.stderr)
+        self.assertIn("build succeeded", result.stdout)
+
+    def test_does_not_retry_non_429_build_failure(self):
+        script = self.fake_maven_script(
+            'echo "COMPILATION FAILURE" >&2; exit 7\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(calls, 1)
+        self.assertIn("COMPILATION FAILURE", result.stderr)
+
+    def test_stops_after_configured_retry_limit(self):
+        script = self.fake_maven_script(
+            'echo "HTTP Status: 429" >&2; exit 9\n'
+        )
+        result, calls = self.run_helper(script, max_attempts="2")
+        self.assertEqual(result.returncode, 9)
+        self.assertEqual(calls, 2)
+        self.assertIn("still returned HTTP 429 after 2 attempt(s)", result.stderr)
+
+    def test_rejects_invalid_retry_configuration(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        env = os.environ.copy()
+        env["MAVEN_CENTRAL_429_MAX_ATTEMPTS"] = "0"
+        result = subprocess.run(
+            ["sh", "-c",
+             '. "$1"; run_maven_with_central_429_retry "$2" true',
+             "maven-retry-config-test", str(HELPER), str(Path(temp.name) / "maven.log")],
+            check=False, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("positive integer", result.stderr)
+
+    def test_leading_zero_delay_survives_set_e(self):
+        """A decimal retry delay such as 08 must work in both POSIX sh and Bash."""
+        for shell in ("sh", "bash"):
+            with self.subTest(shell=shell):
+                script = self.fake_maven_script(
+                    'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+                    'echo "build succeeded"\n'
+                )
+                result, calls = self.run_helper(
+                    script, delay_seconds="08", shell=shell
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, 2)
+                self.assertIn("retrying attempt 2/3 after 8s", result.stderr)
+                self.assertIn("build succeeded", result.stdout)
+
+    def test_zero_delay_retries_under_set_e(self):
+        """Zero and leading-zero zero delays remain valid under fail-fast shells."""
+        for shell in ("sh", "bash"):
+            for delay in ("0", "00", "000"):
+                with self.subTest(shell=shell, delay=delay):
+                    script = self.fake_maven_script(
+                        'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+                        'echo "build succeeded"\n'
+                    )
+                    result, calls = self.run_helper(
+                        script, delay_seconds=delay, shell=shell
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(calls, 2)
+                    self.assertIn("retrying attempt 2/3 after 0s", result.stderr)
+                    self.assertIn("build succeeded", result.stdout)
+
+    def test_rejects_retry_settings_beyond_shell_numeric_domain(self):
+        """CodeRabbit full-review round on 21f7d85b, Minor finding, adopted:
+        MAVEN_CENTRAL_429_MAX_ATTEMPTS=9223372036854775808 (2^63) parses as a
+        digit string but [ -le ] and $((...)) treat it as unrepresentable —
+        the while-loop condition fails on the first evaluation and the
+        function's trailing `return 0` reported success with zero Maven
+        invocations (measured on Bash 5.2.15 under sh -e and bash -e).
+        Values of up to 18 decimal digits (< 2^63) stay valid; 19+ digits
+        are rejected with exit 2 before any comparison runs."""
+        for overflow in ("9223372036854775807", "9223372036854775808",
+                          "99999999999999999999"):
+            with self.subTest(max_attempts=overflow):
+                script = self.fake_maven_script('echo "must not run"; exit 0\n')
+                result, calls = self.run_helper(script, max_attempts=overflow)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("numeric range", result.stderr)
+                self.assertEqual(calls, 0, "Maven must not run for an out-of-range attempt count")
+        # 18 digits (just under 2^63) stay representable and valid.
+        script = self.fake_maven_script('echo "build succeeded"\n')
+        result, calls = self.run_helper(script, max_attempts="999999999999999999")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 1)
+
+    def test_rejects_multi_digit_zero_retry_configuration(self):
+        """Every zero spelling must be rejected after decimal normalization,
+        while positive leading-zero values such as 007 remain valid."""
+        for zero in ("0", "00", "000", "0000", "0000000000"):
+            with self.subTest(max_attempts=zero):
+                script = self.fake_maven_script('echo "must not run"; exit 0\n')
+                result, calls = self.run_helper(script, max_attempts=zero)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("positive integer", result.stderr)
+                self.assertEqual(calls, 0, "Maven must not run for a zero attempt count")
+        # A leading-zero POSITIVE value stays valid (shell arithmetic reads it).
+        script = self.fake_maven_script('echo "build succeeded"\n')
+        result, calls = self.run_helper(script, max_attempts="007")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

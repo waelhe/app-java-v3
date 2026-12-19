@@ -211,6 +211,26 @@
         <git-commit-id.version>10.0.1</git-commit-id.version>
         <!-- Boot managed versions lag behind transitive dep requirements; 3.2.2 → 3.2.3: CVE-2026-91776 + CVE-2026-91777 on tools.jackson.core:jackson-databind (HIGH, fixed in 3.2.3 — the same trivy gate measurement as the Jackson-2 bump); 3.2.3 → 3.2.4: same-line patch, latest stable of the 3.2.x line (Maven Central maven-metadata.xml, 2026-10-23). Boot 4.1.2 manages jackson-bom 3.1.7 (measured from spring-boot-dependencies-4.1.2.pom) — still below this security pin, override stays. -->
         <jackson.version>3.2.4</jackson.version>
+        <!-- Override: graphql-java — the trivy container gate measured
+             CVE-2026-102554 (HIGH, GHSA-xxph-c9ww-hj94, fixed in guava
+             33.7.2) on the guava 32.1.2-jre copy SHADED inside
+             graphql-java-25.1.jar; the time-bounded .trivyignore.yaml
+             entry for it expired 2026-12-11, returning the finding to the
+             gate (its own removal condition: "Remove when a graphql-java
+             release shades guava >= 33.7.2"). Measured 2026-12-12 from
+             the official Maven Central artifacts
+             (META-INF/maven/com.google.guava/guava/pom.properties inside
+             each downloaded jar): 25.2 and 26.2 both shade guava
+             33.8.0-jre — the removal condition is met. 25.1 → 25.2 is a
+             same-minor-line patch (the documented safe bump class, like
+             the guava/lz4/snappy pins); spring-graphql 2.0.6 declares
+             graphql-java 25.1 (measured from spring-graphql-2.0.6.pom) —
+             a same-line patch stays within its compatibility line, and
+             25.2 > 25.1 keeps RequireUpperBoundDeps satisfied against
+             the Boot 4.1.2 BOM's graphql-java.version=25.1 and the DGS
+             platform BOM's 25.0. The expired ignore entry is REMOVED
+             rather than renewed (the removal condition holds). -->
+        <graphql-java.version>25.2</graphql-java.version>
         <!-- kafka-clients' managed lz4-java lags behind the trivy gate's
              measured CVE: 1.10.1 → 1.11.4 — CVE-2026-106451 on
              at.yawk.lz4:lz4-java (HIGH, fixed in 1.11.4; the container
@@ -583,6 +603,18 @@
                 <groupId>at.yawk.lz4</groupId>
                 <artifactId>lz4-java</artifactId>
                 <version>${lz4-java.version}</version>
+            </dependency>
+            <!-- Override: graphql-java — Boot 4.1.2's BOM manages 25.1 and the
+                 DGS platform BOM 25.0; the trivy gate measured the shaded
+                 guava CVE inside 25.1's jar (see the properties block for
+                 the full measurement and Maven Central provenance). Direct
+                 entry beats child imports per the official Maven
+                 precedence — the same house mechanism as the guava/lz4
+                 pins. Same-line patch 25.1 → 25.2. -->
+            <dependency>
+                <groupId>com.graphql-java</groupId>
+                <artifactId>graphql-java</artifactId>
+                <version>${graphql-java.version}</version>
             </dependency>
             <!-- Override: snappy-java — kafka-clients 4.2.1 manages 1.1.10.7;
                  three measured CVEs affect "through 1.1.10.8" (fixed in

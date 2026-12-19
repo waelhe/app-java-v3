@@ -95,8 +95,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Test CodeRabbit coverage verifier
-        run: python3 -m unittest discover -s .ci/tests -p 'test_coderabbit_review_coverage.py' -v
+      - name: Test repository CI verifier scripts
+        run: python3 -m unittest discover -s .ci/tests -p 'test_*.py' -v
 
       - name: Gitleaks secret scan (high/critical policy)
         uses: gitleaks/gitleaks-action@v3
@@ -114,6 +114,11 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
 
       # Compile the 29-module reactor ONCE per round. -DskipTests keeps the
       # test COMPILATION (a broken test source still fails here, exactly as
@@ -121,6 +126,32 @@ jobs:
       # the documented surefire/failsafe skipTests semantics.
       - name: Install reactor (compile once, tests skipped)
         run: ./mvnw install -DskipTests --batch-mode
+
+      - name: Pre-fetch Failsafe JUnit Platform provider into the shared Maven cache
+        # The eight app shards run on separate runners. Resolve this one provider
+        # graph once, before the shard fan-out, so all dependent jobs restore the
+        # same positive Maven-cache entries instead of issuing eight concurrent
+        # requests to Central (observed HTTP 429 on surefire-junit-platform:3.5.6).
+        # dependency:get resolves the artifact transitively; setup-java's Maven
+        # cache is saved at the end of this build job and restored by every shard.
+        # Both invocations run through the shared 429-only retry helper (CodeRabbit
+        # round on c332abae): a transient Central 429 here previously aborted the
+        # Build step before artifacts upload and took the whole shard fan-out down
+        # with it; the helper retries 429 within the bounded attempts and fails
+        # fast on every other error, so no manual CI re-run is needed to recover.
+        run: |
+          . ./maven-central-retry.sh
+          run_maven_with_central_429_retry /tmp/prefetch-surefire-junit-platform.log \
+            ./mvnw -UA org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get \
+            -Dartifact=org.apache.maven.surefire:surefire-junit-platform:3.5.6:jar \
+            -Dtransitive=true --batch-mode
+          # Failsafe also resolves the launcher directly at the JUnit Platform
+          # version selected by the current dependency graph. Prefetch it
+          # explicitly so parallel shards do not race Maven Central for its POM.
+          run_maven_with_central_429_retry /tmp/prefetch-junit-platform-launcher.log \
+            ./mvnw -UA org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get \
+            -Dartifact=org.junit.platform:junit-platform-launcher:6.0.3:jar \
+            -Dtransitive=true --batch-mode
 
       # Per-file existence gate: upload-artifact's if-no-files-found: error
       # checks the UNION of path patterns — a partially generated SBOM (only
@@ -219,6 +250,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Restore installed module artifacts
         uses: actions/download-artifact@v8
@@ -277,7 +314,11 @@ jobs:
           SPRING_DATA_REDIS_HOST: localhost
           SPRING_DATA_REDIS_PORT: 6379
         run: |
-          ./mvnw verify -pl marketplace-app --batch-mode \
+          # Maven 3.10.0 -UA (--update-artifacts) retries cached artifact-resolution
+          # failures. A previous shard received a cached "not found" for the
+          # published Surefire 3.5.6 provider; do not let ~/.m2 negative-cache
+          # state turn a remote-repository miss into a persistent shard failure.
+          ./mvnw -UA verify -pl marketplace-app --batch-mode \
             -Dtest=NoneMatchThisUnitTest \
             -Dsurefire.failIfNoSpecifiedTests=false \
             -Dit.test="$BUCKET" \
@@ -350,6 +391,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Restore installed module artifacts
         uses: actions/download-artifact@v8
@@ -460,6 +507,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Fetch git tags for OpenAPI baseline
         run: git fetch --force --tags
@@ -534,6 +587,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Fetch git tags for GraphQL schema baseline
         run: git fetch --force --tags
@@ -597,6 +656,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Restore installed module artifacts
         uses: actions/download-artifact@v8
