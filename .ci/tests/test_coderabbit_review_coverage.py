@@ -465,14 +465,14 @@ class BranchPushActivityTests(unittest.TestCase):
                     {"ref": expected_ref, "after": head,
                      "timestamp": "2026-12-12T17:25:00Z"},
                 ]
-            if query.get("activity_type") == ["branch_creation"]:
+            if query.get("activity_type") in (["branch_creation"], ["pr_merge"]):
                 return []
             self.fail("unexpected repository activity type")
 
         self.client.get_from = fake_get_from
         self.assertEqual(self.client.branch_push_time("review-candidate", head),
                          "2026-12-12T17:25:00Z")
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         self.assertTrue(all(call[2] == "2026-03-10" for call in calls))
         self.assertTrue(all(call[1]["ref"] == [expected_ref] for call in calls))
 
@@ -508,7 +508,7 @@ class BranchPushActivityTests(unittest.TestCase):
             self.client.branch_push_time("refs/topic", head),
             "2026-12-13T07:05:00Z",
         )
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         self.assertTrue(all(call["ref"] == [expected_ref] for call in calls))
 
     def test_latest_activity_for_branch_must_still_point_to_candidate_head(self):
@@ -537,13 +537,64 @@ class BranchPushActivityTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "latest GitHub activity"):
             self.client.branch_push_time("review-candidate", head)
 
+    def test_pr_merge_activity_can_bind_the_exact_branch_head(self):
+        head = "a" * 40
+        expected_ref = "refs/heads/review-candidate"
+        calls = []
+
+        def fake_get_from(root, path, api_version="2022-11-28"):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            activity_type = query.get("activity_type", [None])[0]
+            calls.append(activity_type)
+            if activity_type == "pr_merge":
+                return [{
+                    "ref": expected_ref,
+                    "after": head,
+                    "pushed_at": "2026-12-13T07:05:00Z",
+                }]
+            return []
+
+        self.client.get_from = fake_get_from
+        self.assertEqual(
+            self.client.branch_push_time("review-candidate", head),
+            "2026-12-13T07:05:00Z",
+        )
+        self.assertEqual(
+            calls, ["push", "force_push", "branch_creation", "pr_merge"])
+
+    def test_later_pr_merge_activity_invalidates_an_older_candidate_head(self):
+        head = "a" * 40
+        moved_head = "b" * 40
+        expected_ref = "refs/heads/review-candidate"
+
+        def fake_get_from(root, path, api_version="2022-11-28"):
+            activity_type = urllib.parse.parse_qs(
+                urllib.parse.urlsplit(path).query).get("activity_type", [None])[0]
+            if activity_type == "push":
+                return [{
+                    "ref": expected_ref,
+                    "after": head,
+                    "timestamp": "2026-12-13T07:05:00Z",
+                }]
+            if activity_type == "pr_merge":
+                return [{
+                    "ref": expected_ref,
+                    "after": moved_head,
+                    "timestamp": "2026-12-13T07:06:00Z",
+                }]
+            return []
+
+        self.client.get_from = fake_get_from
+        with self.assertRaisesRegex(gate.GateError, "latest GitHub activity"):
+            self.client.branch_push_time("review-candidate", head)
+
     def test_missing_or_malformed_push_timestamp_fails_closed(self):
         head = "a" * 40
         self.client.get_from = lambda root, path, api_version="2022-11-28": [
             {"ref": "refs/heads/review-candidate", "after": head,
              "timestamp": "not-a-timestamp"},
         ]
-        with self.assertRaisesRegex(gate.GateError, "no push/force-push/branch-creation record"):
+        with self.assertRaisesRegex(gate.GateError, "no push/force-push/branch-creation/PR-merge record"):
             self.client.branch_push_time("review-candidate", head)
 
     def test_missing_push_timestamp_fails_closed(self):
@@ -551,7 +602,7 @@ class BranchPushActivityTests(unittest.TestCase):
         self.client.get_from = lambda root, path, api_version="2022-11-28": [
             {"ref": "refs/heads/review-candidate", "after": head},
         ]
-        with self.assertRaisesRegex(gate.GateError, "no push/force-push/branch-creation record"):
+        with self.assertRaisesRegex(gate.GateError, "no push/force-push/branch-creation/PR-merge record"):
             self.client.branch_push_time("review-candidate", head)
 
     def test_malformed_pushed_at_fails_closed(self):
@@ -560,7 +611,7 @@ class BranchPushActivityTests(unittest.TestCase):
             {"ref": "refs/heads/review-candidate", "after": head,
              "pushed_at": "not-a-timestamp"},
         ]
-        with self.assertRaisesRegex(gate.GateError, "no push/force-push/branch-creation record"):
+        with self.assertRaisesRegex(gate.GateError, "no push/force-push/branch-creation/PR-merge record"):
             self.client.branch_push_time("review-candidate", head)
 
     def test_branch_creation_alone_binds_the_final_head(self):
@@ -585,7 +636,7 @@ class BranchPushActivityTests(unittest.TestCase):
             self.client.branch_push_time("review-candidate", head),
             "2026-12-13T07:05:00Z",
         )
-        self.assertEqual(calls, ["push", "force_push", "branch_creation"])
+        self.assertEqual(calls, ["push", "force_push", "branch_creation", "pr_merge"])
 
 
 class ExpectedReviewRangeStartTests(unittest.TestCase):
@@ -960,6 +1011,31 @@ class FinalCandidateStateTests(unittest.TestCase):
                 Client(), 50, candidate, initial, True,
                 manual_review_items=[self.manual_item()])
 
+    def test_candidate_head_is_rechecked_after_final_review_history(self):
+        candidate = self.candidate()
+        moved = dict(
+            candidate,
+            head=dict(candidate["head"], sha="head-B"),
+        )
+        calls = []
+        self_review = self.bot_review()
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate if calls.count(("pull", number)) == 1 else moved
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [self_review]
+
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "candidate PR head changed after the final review-history read"):
+            gate.verify_final_candidate_state(
+                Client(), 50, candidate, [self_review], True)
+        self.assertEqual(calls, [("pull", 50), ("reviews", 50), ("pull", 50)])
+
     def test_manifest_revalidates_every_shard_review_before_final_candidate_verdict(self):
         candidate = self.candidate()
         bot_review = self.bot_review()
@@ -996,7 +1072,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         gate.verify_final_candidate_state(
             Client(), 50, candidate, [bot_review], True, shard_review_items=[item])
         self.assertEqual(calls, [
-            ("pull", 51), ("reviews", 51), ("pull", 50), ("reviews", 50)])
+            ("pull", 51), ("reviews", 51), ("pull", 50), ("reviews", 50),
+            ("pull", 50)])
 
     def test_manifest_rejects_a_shard_review_changed_after_coverage_read(self):
         candidate = self.candidate()
@@ -1318,6 +1395,217 @@ class RunPathTests(ManifestTests):
             return gate.run("example/repo", 50, MANIFEST_PATH, self.config, self.trusted_base, "token")
         finally:
             gate.GitHub = real_github
+
+    def test_unreadable_newer_rest_timestamp_is_not_hidden_by_older_graphql_timestamp(self):
+        small = ["src/A.java"]
+        approval = {
+            "id": 90, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z",
+            "body": "",
+        }
+        verified = {
+            "id": 81, "node_id": "IC_verified_81", "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T18:05:00Z",
+            "updated_at": "2026-12-12T18:05:00Z",
+            "body": self.app_declaration_body("mb-1", 1, small),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        drifting = {
+            "id": 82, "node_id": "IC_drifting_82", "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T18:06:00Z",
+            "updated_at": "2026-12-12T18:06:00Z",
+            "body": self.app_declaration_body("mb-1", 1, small),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        candidate = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": "src/A.java"}],
+                   51: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: dict(
+                    base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": candidate, "shard-head-A": candidate,
+            },
+            comments={50: [verified, drifting]},
+            comment_editors={
+                "IC_verified_81": {
+                    "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                    "last_edited_at": "2026-12-12T18:05:00Z",
+                },
+                "IC_drifting_82": {
+                    "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                    "last_edited_at": "2026-12-12T18:04:00Z",
+                    "body": drifting["body"] + "\nGraphQL snapshot from an earlier version",
+                    "updated_at": "2026-12-12T18:04:00Z",
+                },
+            },
+        )
+        client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "at least one observed update time is not strictly older"):
+            self.run_gate(client)
+
+    def test_unreadable_snapshot_drift_is_skipped_when_both_times_are_older(self):
+        small = ["src/A.java"]
+        approval = {
+            "id": 90, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z",
+            "body": "",
+        }
+        verified = {
+            "id": 81, "node_id": "IC_verified_81", "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T18:05:00Z",
+            "updated_at": "2026-12-12T18:05:00Z",
+            "body": self.app_declaration_body("mb-1", 1, small),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        old_drifting = {
+            "id": 82, "node_id": "IC_old_drifting_82", "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T18:04:00Z",
+            "updated_at": "2026-12-12T18:04:00Z",
+            "body": self.app_declaration_body("mb-1", 1, small),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        candidate = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": "src/A.java"}],
+                   51: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: dict(
+                    base, **{".github/workflows/coderabbit-gate.yml": ("gate-blob", "100644", "blob")}),
+                "head-A": candidate, "shard-head-A": candidate,
+            },
+            comments={50: [verified, old_drifting]},
+            comment_editors={
+                "IC_verified_81": {
+                    "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                    "last_edited_at": "2026-12-12T18:05:00Z",
+                },
+                "IC_old_drifting_82": {
+                    "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                    "last_edited_at": "2026-12-12T18:03:00Z",
+                    "body": old_drifting["body"] + "\nGraphQL snapshot from an earlier version",
+                    "updated_at": "2026-12-12T18:03:00Z",
+                },
+            },
+        )
+        client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+        self.assertIsNone(self.run_gate(client))
+
+    def test_manifest_path_rechecks_partial_app_declaration_through_run_gate(self):
+        changed = ["src/A.java", "src/B.java"]
+        base = {
+            path: (path + "-base", "100644", "blob") for path in changed
+        }
+        main_tip = dict(base)
+        main_tip[".github/workflows/coderabbit-gate.yml"] = ("gate-blob", "100644", "blob")
+        candidate_tree = {
+            path: (path + "-head", "100644", "blob") for path in changed
+        }
+        candidate_tree[MANIFEST_PATH] = ("manifest-blob", "100644", "blob")
+        shard_tree = dict(main_tip)
+        shard_tree.update({
+            path: (path + "-head", "100644", "blob") for path in changed
+        })
+        candidate_files = [{"filename": path} for path in changed] + [
+            {"filename": MANIFEST_PATH}
+        ]
+        shard_files = [{"filename": path} for path in changed]
+        approval = {
+            "id": 90, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z",
+            "body": "",
+        }
+        shard_review = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "shard-head-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T18:00:00Z",
+            "body": shard_review_body(changed),
+        }
+        comment = {
+            "id": 77, "node_id": "IC_partial_manifest_77",
+            "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T17:45:00Z",
+            "updated_at": "2026-12-12T17:45:00Z",
+            "body": self.app_declaration_body("mb-1", 1, ["src/A.java"]),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        manifest = {
+            "schemaVersion": 1, "maxFilesPerReview": 100,
+            "reviewShards": [{"prNumber": 51, "reviewId": 9, "role": "review"}],
+            "alternativeCoverage": [],
+        }
+        pulls = {
+            50: self.candidate_pull,
+            51: {
+                "state": "open",
+                "base": {"sha": self.trusted_base, "ref": "main"},
+                "head": {"sha": "shard-head-A", "ref": "review-shard",
+                         "repo": {"full_name": "example/repo"}},
+                "user": {"login": "review-branch-owner"},
+            },
+        }
+        common = dict(
+            pulls=pulls,
+            files={50: candidate_files, 51: shard_files},
+            reviews={50: [approval], 51: [shard_review]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: main_tip,
+                "head-A": candidate_tree,
+                "shard-head-A": shard_tree,
+            },
+            manifests={(MANIFEST_PATH, "head-A"): manifest},
+            merge_bases={
+                (self.trusted_base, "head-A"): "mb-1",
+                (self.trusted_base, "shard-head-A"): self.trusted_base,
+            },
+            comments={50: [comment]},
+            comment_editors={
+                "IC_partial_manifest_77": {
+                    "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                    "last_edited_at": "2026-12-12T17:45:00Z",
+                }
+            },
+        )
+        stable_client = self.client(**common)
+        stable_client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+        self.assertIsNone(self.run_gate(stable_client))
+        self.assertEqual(
+            [call for call in stable_client.calls if call == ("issue_comments", 50)],
+            [("issue_comments", 50), ("issue_comments", 50)],
+        )
+
+        disappearing_client = self.client(**common)
+        original_files = disappearing_client.files
+        shard_read = False
+
+        def files_that_mark_shard_read(number):
+            nonlocal shard_read
+            result = original_files(number)
+            if number == 51:
+                shard_read = True
+            return result
+
+        def comments_that_disappear(number):
+            if number == 50 and shard_read:
+                return []
+            return [comment] if number == 50 else []
+
+        disappearing_client.files = files_that_mark_shard_read
+        disappearing_client.issue_comments = comments_that_disappear
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "CodeRabbit App declaration changed while verifying coverage"):
+            self.run_gate(disappearing_client)
 
     def test_oversized_passes_without_any_candidate_head_review(self):
         client = self.client()
