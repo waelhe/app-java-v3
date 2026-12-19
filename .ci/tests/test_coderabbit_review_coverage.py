@@ -1262,6 +1262,65 @@ class FinalCandidateStateTests(unittest.TestCase):
         self.assertEqual(calls, [("pull", 50)])
 
 
+    def test_app_declaration_rechecks_verdict_after_final_declaration_read(self):
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        blocker = {
+            "id": 93, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T18:31:00Z",
+            "body": "blocking review arrived during final declaration read",
+        }
+        comment = {"id": 77}
+        calls = []
+        review_reads = 0
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 77,
+            "selected": ["src/A.java"],
+        }
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def reviews(self, number):
+                nonlocal review_reads
+                review_reads += 1
+                calls.append(("reviews", review_reads))
+                if review_reads == 1:
+                    return [bot_review]
+                return [bot_review, blocker]
+
+        with patch.object(
+                gate, "declaring_bot_comment",
+                return_value=(comment, ["src/A.java"])):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "latest CodeRabbit review changed after the final App declaration read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [bot_review], True,
+                    app_declaration=app_declaration)
+
+        self.assertEqual(review_reads, 2)
+        self.assertLess(
+            calls.index(("issue_comments", 50), 1),
+            calls.index(("reviews", 2)),
+            "the final CodeRabbit verdict must be fetched after the last App declaration read",
+        )
+        self.assertNotIn(("pull", 50), calls[1:],
+                         "PASS must not proceed to the final PR read after a late blocker")
+
+
 class RunClient:
     """In-memory GitHub client for gate.run() integration tests."""
 
