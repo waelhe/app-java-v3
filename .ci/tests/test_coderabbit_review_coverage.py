@@ -1617,7 +1617,7 @@ class RunPathTests(ManifestTests):
         self.assertIsNone(self.run_gate(stable_client))
         self.assertEqual(
             [call for call in stable_client.calls if call == ("issue_comments", 50)],
-            [("issue_comments", 50), ("issue_comments", 50)],
+            [("issue_comments", 50), ("issue_comments", 50), ("issue_comments", 50)],
         )
 
         disappearing_client = self.client(**common)
@@ -2065,6 +2065,7 @@ class RunPathTests(ManifestTests):
             comment_reads += 1
             if comment_reads < 3:
                 return original_comments(number)
+            client.calls.append(("issue_comments", number))
             changed = dict(
                 comment,
                 body=self.app_declaration_body("mb-1", 1, ["src/B.java"]),

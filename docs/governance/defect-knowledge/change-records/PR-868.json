@@ -128,7 +128,7 @@
       "name": "Symlinked TMPDIR worktree cleanup, final App declaration revalidation, activity API errors",
       "command": "python3 -m unittest discover -s .ci/tests -p 'test_openapi_maven_retry.py' -v && python3 -m unittest discover -s .ci/tests -p 'test_coderabbit_review_coverage.py' -v",
       "testedHead": "pending-next-commit",
-      "verification": "Added a real Git post-checkout failure with symlinked TMPDIR; regressions assert activity API 403 propagation, missing activity timestamp distinctness, and rejection of an App edit after final_reviews. CI result pending."
+      "verification": "The first CI attempt found only two fixture/expectation mistakes: the new test callback was not appending its third issue_comments read to the fake client's call log, and the manifest stable-path assertion still expected two reads. Both test-only issues are corrected in the next commit; the runtime code changes passed these cases apart from the assertions."
     }
   ],
   "findings": [
