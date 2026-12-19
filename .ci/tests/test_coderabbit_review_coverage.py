@@ -2199,7 +2199,7 @@ class RunPathTests(ManifestTests):
             )
             with self.assertRaisesRegex(
                     gate.GateError,
-                    "shares the effective second"):
+                    "not strictly older"):
                 self.run_gate(drift_client)
 
         # Control: with BOTH snapshots consistent the older valid
@@ -2281,7 +2281,7 @@ class RunPathTests(ManifestTests):
             )
             with self.assertRaisesRegex(
                     gate.GateError,
-                    "shares the effective second"):
+                    "not strictly older"):
                 self.run_gate(client)
 
         # Provably-older shape: the surviving candidate is the newer comment
