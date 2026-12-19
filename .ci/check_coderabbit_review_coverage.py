@@ -545,31 +545,6 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         "CodeRabbit review evidence changed while verifying candidate coverage",
     )
 
-    for item in manual_review_items or []:
-        if item.get("kind") != "manual-review":
-            continue
-        reviewer = item["reviewerLogin"]
-        author = (candidate.get("user") or {}).get("login", "")
-        need(reviewer not in {author, BOT}, "manual reviewer must be independent")
-        review = exact_review(
-            final_reviews, item["reviewId"], candidate["head"]["sha"],
-            reviewer, {"APPROVED"})
-        need(review.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"},
-             "manual reviewer must be a repository owner, member, or collaborator")
-        latest = latest_review(final_reviews, candidate["head"]["sha"], reviewer)
-        need(latest and latest.get("id") == review["id"],
-             "manual review is not latest on candidate head")
-        need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
-             "manual review evidence URL does not identify the recorded review")
-
-    # A branch can move away from this SHA and back while the PR snapshot still
-    # looks identical. Re-check activity after the final review-history read.
-    if app_declaration is not None:
-        final_head_pushed_at = _head_pushed_at(
-            client, candidate["head"]["sha"], current)
-        need(final_head_pushed_at == app_declaration["head_pushed_at"],
-             "candidate branch push activity changed after the final review-history read; re-run this gate")
-
     # A reused App comment can be edited after the first declaration re-read,
     # including while the final review-history query is in flight. Revalidate
     # the exact comment against the FINAL review snapshot now. This is the last
@@ -591,6 +566,62 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             and refreshed_selected == app_declaration["selected"],
             "CodeRabbit App declaration changed after final review-history read; re-run this gate",
         )
+
+        # The App declaration read above is the last mutable declaration
+        # evidence. Re-check exact branch activity after it, not before it:
+        # a branch can move away from this SHA and back while the PR snapshot
+        # still looks identical.
+        final_head_pushed_at = _head_pushed_at(
+            client, candidate["head"]["sha"], current)
+        need(final_head_pushed_at == app_declaration["head_pushed_at"],
+             "candidate branch push activity changed after the final App declaration read; re-run this gate")
+
+        # A blocking review can arrive while the final REST/GraphQL declaration
+        # snapshot is being read. The review list used above is therefore not
+        # the final verdict: fetch it AGAIN after all declaration evidence,
+        # and compare its fingerprint with the original candidate snapshot.
+        # GitHub reads are not atomic, but this makes the verdict the last
+        # mutable evidence read before the final live PR-head check.
+        post_evidence_reviews = client.reviews(number)
+        post_evidence_latest = latest_review(
+            post_evidence_reviews, candidate["head"]["sha"], BOT)
+        if require_head_review:
+            need(post_evidence_latest is not None
+                 and post_evidence_latest.get("state") in GOOD_STATES,
+                 "the latest CodeRabbit review changed after the final App declaration read; re-run this gate")
+        else:
+            need(post_evidence_latest is None
+                 or post_evidence_latest.get("state") in GOOD_STATES,
+                 "a blocking CodeRabbit verdict arrived after the final App declaration read; re-run this gate")
+        need(
+            candidate_review_snapshot(
+                post_evidence_reviews, candidate["head"]["sha"], BOT)
+            == candidate_review_snapshot(
+                initial_reviews, candidate["head"]["sha"], BOT),
+            "CodeRabbit review evidence changed after the final App declaration read; re-run this gate",
+        )
+    else:
+        post_evidence_reviews = final_reviews
+
+    # Manual approvals are checked against the same post-evidence review
+    # snapshot, so a dismissal or superseding review during the final
+    # declaration read cannot leave stale manual evidence in the result.
+    for item in manual_review_items or []:
+        if item.get("kind") != "manual-review":
+            continue
+        reviewer = item["reviewerLogin"]
+        author = (candidate.get("user") or {}).get("login", "")
+        need(reviewer not in {author, BOT}, "manual reviewer must be independent")
+        review = exact_review(
+            post_evidence_reviews, item["reviewId"], candidate["head"]["sha"],
+            reviewer, {"APPROVED"})
+        need(review.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"},
+             "manual reviewer must be a repository owner, member, or collaborator")
+        latest = latest_review(post_evidence_reviews, candidate["head"]["sha"], reviewer)
+        need(latest and latest.get("id") == review["id"],
+             "manual review is not latest on candidate head")
+        need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
+             "manual review evidence URL does not identify the recorded review")
 
     # This is deliberately the final remote request before PASS.
     final_pull = client.pull(number)
