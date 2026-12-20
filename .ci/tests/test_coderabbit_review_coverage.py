@@ -1793,8 +1793,11 @@ class RunPathTests(ManifestTests):
 
         self.assertEqual(check_reads, [("head-A", None), ("head-A", None)])
         self.assertIn(("reviews", 51), client.calls)
-        self.assertNotIn(("pull", 50), client.calls[-1:],
-                         "the final candidate review/PR reads must not follow failed alternative evidence")
+        self.assertEqual(
+            [call for call in client.calls if call == ("pull", 50)],
+            [("pull", 50)],
+            "the final candidate verification must not start after failed alternative evidence",
+        )
 
     def test_oversized_passes_without_any_candidate_head_review(self):
         client = self.client()
