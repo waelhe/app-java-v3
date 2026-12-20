@@ -62,6 +62,16 @@ For each upgrade proposal:
   - owner,
   - follow-up review date.
 
+### Exception #15 — GraphQL Java 25.2
+
+- **Reason:** temporary security override for the GraphQL Java 25.1 shaded-Guava finding identified by the repository's Trivy policy. Upstream GraphQL Java 25.2 is a dependency-maintenance release addressing scanner findings in its bundled Guava dependency; this is not asserted to be a GraphQL request-processing vulnerability.
+- **Compatibility evidence:** Spring for GraphQL 2.0 uses GraphQL Java 25.0+ as its baseline and supports Spring Boot 4.0.x–4.1.x. The project is pinned to Spring GraphQL 2.0.6; 25.2 is a patch within GraphQL Java 25.x and is above the current Boot 4.1.2 BOM version (25.1) and DGS BOM version (25.0). Repository Maven Enforcer, build, integration, GraphQL compatibility, and container-security checks validate the resolved graph.
+- **Owner:** Platform maintainers.
+- **Follow-up review date:** 2027-01-19.
+- **Removal condition:** remove graphql-java.version once all active BOMs manage a compatible, secure GraphQL Java release at least 25.2; re-run dependency convergence, build, tests, and container scan.
+
+Official references: [GraphQL Java 25.2 release](https://github.com/graphql-java/graphql-java/releases/tag/v25.2), [Spring for GraphQL version mapping](https://github.com/spring-projects/spring-graphql/wiki/Spring-for-GraphQL-Versions).
+
 ## 7) Emergency patch protocol
 
 For urgent CVE/runtime fixes:
