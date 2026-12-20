@@ -1,5 +1,6 @@
 import os
 import subprocess
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,7 +24,8 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertIn('git -C "$ROOT_DIR" worktree add --detach', script)
         self.assertIn('git -C "$ROOT_DIR" worktree remove --force', script)
         self.assertIn('git -C "$ROOT_DIR" worktree list --porcelain', script)
-        self.assertIn('grep -Fqx -- "worktree $BASELINE_WORKTREE"', script)
+        self.assertIn('grep -Fx -- "worktree $BASELINE_WORKTREE" >/dev/null', script)
+        self.assertNotIn('grep -Fqx', script)
         self.assertIn('BASELINE_WORKTREE="$(cd "$BASELINE_WORKTREE" && pwd -P)"', script)
         self.assertIn('generate_spec "$BASELINE_WORKTREE"', script)
         self.assertIn('WRAPPER_PROPERTIES=".mvn/wrapper/maven-wrapper.properties"', script)
@@ -65,13 +67,16 @@ class MavenCentralRetryTests(unittest.TestCase):
             }
             self.assertFalse(any(name.startswith("GIT_") for name in env))
 
+            real_git = shutil.which("git")
+            self.assertIsNotNone(real_git)
+
             def git(*args):
                 return subprocess.run(
-                    ["git", "-C", str(repo), *args],
+                    [real_git, "-C", str(repo), *args],
                     check=True, capture_output=True, text=True, env=env,
                 )
 
-            subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
+            subprocess.run([real_git, "init", "-q", str(repo)], check=True, env=env)
             git("config", "user.name", "OpenAPI cleanup test")
             git("config", "user.email", "openapi-cleanup@example.invalid")
             (repo / "README.md").write_text("baseline\n", encoding="utf-8")
@@ -82,7 +87,27 @@ class MavenCentralRetryTests(unittest.TestCase):
             hook = repo / ".git" / "hooks" / "post-checkout"
             hook.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
             hook.chmod(0o755)
-            env.update({"TEST_ROOT_DIR": str(repo), "TEST_TMPDIR": str(symlink_tmp)})
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            fake_git = fake_bin / "git"
+            fake_git.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [[ \"$*\" == *\"worktree list --porcelain\"* ]]; then\n"
+                "  \"$REAL_GIT\" \"$@\"\n"
+                "  python3 -c 'import sys; sys.stdout.write(\"padding\\n\" * 200000)'\n"
+                "else\n"
+                "  exec \"$REAL_GIT\" \"$@\"\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            fake_git.chmod(0o755)
+            env.update({
+                "TEST_ROOT_DIR": str(repo),
+                "TEST_TMPDIR": str(symlink_tmp),
+                "REAL_GIT": real_git,
+                "PATH": f"{fake_bin}:{env.get('PATH', '')}",
+            })
             script = (
                 "set -euo pipefail\n"
                 'ROOT_DIR="$TEST_ROOT_DIR"\n'

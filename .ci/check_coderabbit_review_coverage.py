@@ -604,12 +604,17 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(final_head_pushed_at == app_declaration["head_pushed_at"],
              "candidate branch push activity changed after the final App declaration read; re-run this gate")
 
+        # Read the CodeRabbit service check BEFORE the final verdict snapshot.
+        # A review may be cancelled while the check-run API call is in flight;
+        # the subsequent post-evidence review read must observe that newer
+        # blocking verdict before this verifier can return PASS.
+        verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
+
         # A blocking review can arrive while the final REST/GraphQL declaration
-        # snapshot is being read. The review list used above is therefore not
-        # the final verdict: fetch it AGAIN after all declaration evidence,
-        # and compare its fingerprint with the original candidate snapshot.
-        # GitHub reads are not atomic, but this makes the verdict the last
-        # mutable evidence read before the final live PR-head check.
+        # snapshot or the preceding check-run query is in flight. Fetch the
+        # verdict AFTER those reads and compare it with the original snapshot.
+        # GitHub reads are not atomic, but this ordering minimizes the window
+        # in which a stale successful check could outlive a cancelled review.
         post_evidence_reviews = client.reviews(number)
         post_evidence_latest = latest_review(
             post_evidence_reviews, candidate["head"]["sha"], BOT)
@@ -650,13 +655,6 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
              "manual review is not latest on candidate head")
         need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
              "manual review evidence URL does not identify the recorded review")
-
-    # The pull_request_target verdict phase and coverage verifier run as
-    # separate reads. For App-comment declarations, require CodeRabbit's
-    # service check on this exact candidate SHA rather than inheriting a
-    # green check observed earlier on a potentially different live PR head.
-    if app_declaration is not None:
-        verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
 
     # This is deliberately the final remote request before PASS.
     final_pull = client.pull(number)

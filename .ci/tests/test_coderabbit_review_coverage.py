@@ -1301,6 +1301,15 @@ class FinalCandidateStateTests(unittest.TestCase):
                     return [bot_review]
                 return [bot_review, blocker]
 
+            def checks(self, sha, source_repo=None):
+                calls.append(("checks", sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
         with patch.object(
                 gate, "declaring_bot_comment",
                 return_value=(comment, ["src/A.java"])):
@@ -1319,9 +1328,81 @@ class FinalCandidateStateTests(unittest.TestCase):
             calls.index(("reviews", 2)),
             "the final CodeRabbit verdict must be fetched after the last App declaration read",
         )
+        self.assertLess(
+            calls.index(("checks", "head-A", None)),
+            calls.index(("reviews", 2)),
+            "the CodeRabbit check must be fetched before the post-evidence verdict snapshot",
+        )
         self.assertNotIn(("pull", 50), calls[1:],
                          "PASS must not proceed to the final PR read after a late blocker")
 
+
+    def test_app_declaration_rechecks_verdict_after_check_run_read(self):
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        blocker = {
+            "id": 94, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "DISMISSED", "submitted_at": "2026-12-12T18:32:00Z",
+            "body": "review was cancelled while the service check was fetched",
+        }
+        comment = {"id": 77}
+        calls = []
+        review_reads = 0
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 77,
+            "selected": ["src/A.java"],
+        }
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def reviews(self, number):
+                nonlocal review_reads
+                review_reads += 1
+                calls.append(("reviews", review_reads))
+                return [bot_review] if review_reads == 1 else [bot_review, blocker]
+
+            def checks(self, sha, source_repo=None):
+                calls.append(("checks", sha, source_repo))
+                # Model a review being cancelled while this successful check
+                # result is fetched. The next review-history read must see it.
+                return [{
+                    "id": 13, "name": "CodeRabbit", "head_sha": sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+        with patch.object(
+                gate, "declaring_bot_comment",
+                return_value=(comment, ["src/A.java"])):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "latest CodeRabbit review changed after the final App declaration read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [bot_review], True,
+                    app_declaration=app_declaration)
+
+        self.assertEqual(review_reads, 2)
+        self.assertLess(
+            calls.index(("checks", "head-A", None)),
+            calls.index(("reviews", 2)),
+            "the post-evidence review read must occur after the CodeRabbit check read",
+        )
+        self.assertNotIn(("pull", 50), calls[1:],
+                         "PASS must not proceed after a cancellation observed post-check")
 
     def _verify_app_declaration_with_check_runs(self, check_runs):
         candidate = self.candidate()
@@ -1376,7 +1457,10 @@ class FinalCandidateStateTests(unittest.TestCase):
         }]
         calls = self._verify_app_declaration_with_check_runs(checks)
         self.assertIn(("checks", "head-A", None), calls)
-        self.assertEqual(calls[-2], ("checks", "head-A", None))
+        self.assertLess(
+            calls.index(("checks", "head-A", None)),
+            calls.index(("reviews", 2)),
+        )
         self.assertEqual(calls[-1], ("pull", 50))
 
     def test_app_comment_coverage_rejects_a_check_run_from_another_head(self):

@@ -40,7 +40,7 @@ cleanup_baseline_worktree_on_exit() {
   # Registration, not a flag assigned after the command returns, is the source
   # of truth for cleanup.
   if git -C "$ROOT_DIR" worktree list --porcelain |
-      grep -Fqx -- "worktree $BASELINE_WORKTREE"; then
+      grep -Fx -- "worktree $BASELINE_WORKTREE" >/dev/null; then
     if ! git -C "$ROOT_DIR" worktree remove --force "$BASELINE_WORKTREE"; then
       echo "Failed to remove isolated OpenAPI baseline worktree: $BASELINE_WORKTREE" >&2
       if [[ "$exit_code" -eq 0 ]]; then exit_code=1; fi
