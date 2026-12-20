@@ -26,6 +26,10 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertIn('git -C "$ROOT_DIR" worktree list --porcelain', script)
         self.assertIn('grep -Fx -- "worktree $BASELINE_WORKTREE" >/dev/null', script)
         self.assertNotIn('grep -Fqx', script)
+        self.assertIn(
+            'export MAVEN_CENTRAL_429_MAX_ATTEMPTS="${MAVEN_CENTRAL_429_MAX_ATTEMPTS:-5}"',
+            script,
+        )
         self.assertIn('BASELINE_WORKTREE="$(cd "$BASELINE_WORKTREE" && pwd -P)"', script)
         self.assertIn('generate_spec "$BASELINE_WORKTREE"', script)
         self.assertIn('WRAPPER_PROPERTIES=".mvn/wrapper/maven-wrapper.properties"', script)
@@ -252,6 +256,19 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 9)
         self.assertEqual(calls, 2)
         self.assertIn("still returned HTTP 429 after 2 attempt(s)", result.stderr)
+
+    def test_openapi_retry_budget_handles_four_consecutive_429_responses(self):
+        script = self.fake_maven_script(
+            'if [[ "$count" -lt 5 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\\n'
+            'echo "build succeeded on fifth attempt"\\n'
+        )
+        result, calls = self.run_helper(
+            script, max_attempts="5", delay_seconds="0"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 5)
+        self.assertIn("retrying attempt 5/5", result.stderr)
+        self.assertIn("build succeeded on fifth attempt", result.stdout)
 
     def test_rejects_invalid_retry_configuration(self):
         temp = tempfile.TemporaryDirectory()

@@ -9,6 +9,10 @@ mkdir -p "$WORK_DIR"
 # Retry only transient Maven Central HTTP 429 responses; fail immediately for
 # unrelated build errors. The retry helper is covered by the .ci unit suite.
 source "$ROOT_DIR/maven-central-retry.sh"
+# Release-tag baselines often start with an empty Maven cache. Give only this
+# compatibility build a wider bounded window for HTTP 429; other failures still
+# fail immediately, and callers may explicitly override the attempt count.
+export MAVEN_CENTRAL_429_MAX_ATTEMPTS="${MAVEN_CENTRAL_429_MAX_ATTEMPTS:-5}"
 
 LATEST_TAG="${OPENAPI_BASELINE_TAG:-$(git tag --sort=-creatordate | head -n1)}"
 if [[ -z "$LATEST_TAG" ]]; then
