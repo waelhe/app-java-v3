@@ -1513,6 +1513,17 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         alternatives.update(paths)
 
     ensure_exact_coverage(obligation, reviewed, alternatives)
+
+    # Alternative check evidence is mutable independently of the PR review
+    # history. Re-read every counted trusted check after shard verification
+    # and immediately before the final candidate review-history read; an
+    # earlier successful Dependency Review must not survive a newer failure.
+    # Manual-review alternatives are revalidated against the final review
+    # snapshot inside verify_final_candidate_state().
+    for item in manifest.get("alternativeCoverage", []):
+        if item.get("kind") == "check":
+            verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
+
     # The manifest route may follow a partial direct declaration or an
     # oversized diff. Revalidate the live PR and review verdict only after
     # every shard/check read, with reviews as the final remote request.
