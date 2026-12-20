@@ -14,12 +14,21 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@code server.forward-headers-strategy=FRAMEWORK} activates in production
  * (profile gate: {@code ForwardHeadersProdConfigTest}).
  *
- * <p>Spring Boot 4.1.1 {@code ServletWebServerConfiguration#forwardedHeaderFilter}
+ * <p>Spring Boot {@code ServletWebServerConfiguration#forwardedHeaderFilter}
  * registers exactly this filter class for REQUEST/ASYNC/ERROR dispatches at
  * {@code Ordered.HIGHEST_PRECEDENCE} — ahead of every security filter chain —
  * when the property equals {@code framework} (cached source:
- * {@code scripts/prod-design-docs/src-verify/}). Verified against the
- * spring-web 7.0.9 source of {@link ForwardedHeaderFilter}:</p>
+ * {@code scripts/prod-design-docs/src-verify/}). Measured on the 2026-12-20
+ * Boot 4.2.1 platform wave (spring-boot-web-server 4.2.1 bytecode): the
+ * registration now uses the explicit {@code ForwardedHeaderFilter(boolean)}
+ * constructor — the no-arg constructor was deprecated for removal in
+ * spring-web 7.1 (security-driven: the application must declare which
+ * forwarded-header style it expects instead of accepting both) — driven by
+ * {@code ServerProperties.Request.Header.Forwarded.naming} whose default is
+ * {@code ForwardedRequestHeaders.Naming.X_FORWARDED}; so the filter Boot
+ * registers by default is {@code new ForwardedHeaderFilter(false)}, exactly
+ * what this test pins. Verified against the spring-web 7.1.1 source of
+ * {@link ForwardedHeaderFilter}:</p>
  * <ul>
  * <li>{@code ForwardedHeaderExtractingRequest.getScheme()/getServerName()/
  * getServerPort()} come from the forwarded headers; a missing port defaults
@@ -35,7 +44,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class ForwardedHeaderFilterBehaviorTest {
 
-    private final ForwardedHeaderFilter filter = new ForwardedHeaderFilter();
+    // ForwardedHeaderFilter(false) = the X-Forwarded-* alternative headers,
+    // the same explicit style Boot 4.2.1's default (Naming.X_FORWARDED)
+    // registers — the no-arg constructor is deprecated for removal in 7.1.
+    private final ForwardedHeaderFilter filter = new ForwardedHeaderFilter(false);
 
     @Test
     void honorsForwardedProtoHostAndPortFromTrustedProxy() throws Exception {

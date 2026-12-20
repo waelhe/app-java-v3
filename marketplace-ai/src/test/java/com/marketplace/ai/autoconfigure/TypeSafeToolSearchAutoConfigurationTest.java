@@ -43,6 +43,15 @@ class TypeSafeToolSearchAutoConfigurationTest {
     }
 
     @Test
+    @SuppressWarnings("removal")
+    // Spring AI 2.1.1 (the 2026-12-20 platform wave) deprecates the ChatMemory
+    // interface @Deprecated(since="2.1.0", forRemoval=true) — but
+    // CONVERSATION_ID ("chat_memory_conversation_id") remains the ONLY
+    // canonical definition of the conversation identity constant, the new
+    // MessageWindowChatMemory still implements the same interface, and the
+    // spring-ai-session advisor this assertion binds to still resolves
+    // against it. The reference is deliberate; revisit when Spring AI
+    // publishes the replacement constant.
     void usesJevToolIndexThroughSpringAIsOfficialAutoConfiguredAdvisorBuilder() {
         contextRunner
                 .withPropertyValues(
