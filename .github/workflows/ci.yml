@@ -135,6 +135,31 @@ jobs:
           run_maven_with_central_429_retry /tmp/install-reactor.log \
             ./mvnw install -DskipTests --batch-mode
 
+
+      - name: Assert both CycloneDX SBOM outputs exist
+        run: |
+          test -f target/bom.json || { echo "::error::target/bom.json (aggregate CycloneDX JSON SBOM) is missing"; exit 1; }
+          test -f target/bom.xml || { echo "::error::target/bom.xml (aggregate CycloneDX XML SBOM) is missing"; exit 1; }
+
+      - name: Upload aggregate CycloneDX SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: cyclonedx-sbom-${{ github.sha }}
+          path: |
+            target/bom.json
+            target/bom.xml
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
+
+      - name: Upload installed module artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: maven-artifacts
+          path: /home/runner/.m2/repository/com/marketplace
+          retention-days: 1
+          if-no-files-found: error
+
+
       - name: Pre-fetch Failsafe JUnit Platform provider into the shared Maven cache
         # The eight app shards run on separate runners. Resolve this one provider
         # graph once, before the shard fan-out, so all dependent jobs restore the
@@ -167,29 +192,6 @@ jobs:
       # documented acceptance criterion is per-file: absent bom.json OR
       # absent bom.xml must fail the build (actions/upload-artifact docs:
       # the error fires only when the whole matched set is empty).
-      - name: Assert both CycloneDX SBOM outputs exist
-        run: |
-          test -f target/bom.json || { echo "::error::target/bom.json (aggregate CycloneDX JSON SBOM) is missing"; exit 1; }
-          test -f target/bom.xml || { echo "::error::target/bom.xml (aggregate CycloneDX XML SBOM) is missing"; exit 1; }
-
-      - name: Upload aggregate CycloneDX SBOM
-        uses: actions/upload-artifact@v7
-        with:
-          name: cyclonedx-sbom-${{ github.sha }}
-          path: |
-            target/bom.json
-            target/bom.xml
-          if-no-files-found: error
-          retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
-
-      - name: Upload installed module artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: maven-artifacts
-          path: /home/runner/.m2/repository/com/marketplace
-          retention-days: 1
-          if-no-files-found: error
-
   # Review only newly introduced dependency vulnerabilities on PRs.
   # The existing required Build & Test aggregate consumes this job's result,
   # so no second separately required ruleset context is needed.

@@ -1323,6 +1323,104 @@ class FinalCandidateStateTests(unittest.TestCase):
                          "PASS must not proceed to the final PR read after a late blocker")
 
 
+    def _verify_app_declaration_with_check_runs(self, check_runs):
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        comment = {"id": 77}
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 77,
+            "selected": ["src/A.java"],
+        }
+        calls = []
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [bot_review]
+
+            def checks(self, sha, source_repo=None):
+                calls.append(("checks", sha, source_repo))
+                return check_runs
+
+        with patch.object(
+                gate, "declaring_bot_comment",
+                return_value=(comment, ["src/A.java"])):
+            gate.verify_final_candidate_state(
+                Client(), 50, candidate, [bot_review], True,
+                app_declaration=app_declaration)
+        return calls
+
+    def test_app_comment_coverage_requires_successful_coderabbit_check_on_exact_head(self):
+        checks = [{
+            "id": 12,
+            "name": "CodeRabbit",
+            "head_sha": "head-A",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-12T18:40:00Z",
+            "app": {"slug": "coderabbitai"},
+        }]
+        calls = self._verify_app_declaration_with_check_runs(checks)
+        self.assertIn(("checks", "head-A", None), calls)
+        self.assertEqual(calls[-2], ("checks", "head-A", None))
+        self.assertEqual(calls[-1], ("pull", 50))
+
+    def test_app_comment_coverage_rejects_a_check_run_from_another_head(self):
+        checks = [{
+            "id": 12,
+            "name": "CodeRabbit",
+            "head_sha": "head-B",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-12T18:40:00Z",
+            "app": {"slug": "coderabbitai"},
+        }]
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "CodeRabbit check run is not bound to exact candidate head head-A"):
+            self._verify_app_declaration_with_check_runs(checks)
+
+    def test_app_comment_coverage_rejects_latest_failed_coderabbit_check(self):
+        checks = [
+            {
+                "id": 12,
+                "name": "CodeRabbit",
+                "head_sha": "head-A",
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2026-12-12T18:40:00Z",
+                "app": {"slug": "coderabbitai"},
+            },
+            {
+                "id": 13,
+                "name": "CodeRabbit",
+                "head_sha": "head-A",
+                "status": "completed",
+                "conclusion": "failure",
+                "started_at": "2026-12-12T18:41:00Z",
+                "app": {"slug": "coderabbitai"},
+            },
+        ]
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "latest CodeRabbit check run on candidate head head-A is not successful"):
+            self._verify_app_declaration_with_check_runs(checks)
+
+
 class RunClient:
     """In-memory GitHub client for gate.run() integration tests."""
 
@@ -1383,7 +1481,15 @@ class RunClient:
         return self._trees[sha]
 
     def checks(self, sha, source_repo=None):
-        return []
+        return [{
+            "id": 1,
+            "name": "CodeRabbit",
+            "head_sha": sha,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-12T18:40:00Z",
+            "app": {"slug": "coderabbitai"},
+        }]
 
     def file_json(self, path, ref, source_repo=None):
         self.calls.append(("file_json", path, ref))

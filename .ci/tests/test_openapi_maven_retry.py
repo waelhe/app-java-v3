@@ -52,13 +52,26 @@ class MavenCentralRetryTests(unittest.TestCase):
             symlink_tmp = root / "tmp-link"
             symlink_tmp.symlink_to(physical_tmp, target_is_directory=True)
 
+            caller_index = root / "caller.index"
+            caller_index.write_text("caller index sentinel\\n", encoding="utf-8")
+            inherited_env = os.environ.copy()
+            inherited_env["GIT_INDEX_FILE"] = str(caller_index)
+            # Git's repository-location variables override -C and can redirect
+            # index/worktree writes into the caller's repository. Tests must
+            # start from a clean Git environment before the first Git command.
+            env = {
+                name: value for name, value in inherited_env.items()
+                if not name.startswith("GIT_")
+            }
+            self.assertFalse(any(name.startswith("GIT_") for name in env))
+
             def git(*args):
                 return subprocess.run(
                     ["git", "-C", str(repo), *args],
-                    check=True, capture_output=True, text=True,
+                    check=True, capture_output=True, text=True, env=env,
                 )
 
-            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env)
             git("config", "user.name", "OpenAPI cleanup test")
             git("config", "user.email", "openapi-cleanup@example.invalid")
             (repo / "README.md").write_text("baseline\n", encoding="utf-8")
@@ -69,7 +82,6 @@ class MavenCentralRetryTests(unittest.TestCase):
             hook = repo / ".git" / "hooks" / "post-checkout"
             hook.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
             hook.chmod(0o755)
-            env = os.environ.copy()
             env.update({"TEST_ROOT_DIR": str(repo), "TEST_TMPDIR": str(symlink_tmp)})
             script = (
                 "set -euo pipefail\n"
@@ -96,6 +108,21 @@ class MavenCentralRetryTests(unittest.TestCase):
             self.assertNotIn(f"worktree {worktree}", worktrees)
             self.assertFalse(worktree.exists())
             self.assertEqual(list(physical_tmp.iterdir()), [])
+            self.assertEqual(
+                caller_index.read_text(encoding="utf-8"),
+                "caller index sentinel\\n",
+                "Git commands must not write through an inherited GIT_INDEX_FILE",
+            )
+
+    def test_build_artifacts_are_uploaded_before_failsafe_prefetch(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8")
+        sbom_upload = workflow.index("      - name: Upload aggregate CycloneDX SBOM")
+        module_upload = workflow.index("      - name: Upload installed module artifacts")
+        prefetch = workflow.index(
+            "      - name: Pre-fetch Failsafe JUnit Platform provider")
+        self.assertLess(sbom_upload, prefetch)
+        self.assertLess(module_upload, prefetch)
 
     def test_ci_reactor_install_uses_the_shared_429_retry_helper(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(

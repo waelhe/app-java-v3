@@ -454,6 +454,34 @@ def candidate_review_snapshot(reviews, sha, login):
     )
 
 
+def verify_coderabbit_check_on_head(client, head_sha):
+    """Require CodeRabbit's successful service check on the exact coverage head.
+
+    The trusted review-verdict workflow and this verifier read PR state in
+    separate requests. When App-comment evidence is used, independently bind
+    the service check to the SHA whose files this verifier actually covers.
+    The formal Review object remains the verdict authority.
+    """
+    runs = [
+        item for item in client.checks(head_sha)
+        if item.get("name") == "CodeRabbit"
+        and (item.get("app") or {}).get("slug") == "coderabbitai"
+    ]
+    need(runs, f"no CodeRabbit check run is registered on candidate head {head_sha}")
+    latest = max(
+        enumerate(runs),
+        key=lambda pair: (
+            pair[1].get("started_at") or pair[1].get("created_at") or "",
+            pair[1].get("id") if isinstance(pair[1].get("id"), int) else pair[0],
+        ),
+    )[1]
+    need(latest.get("head_sha") == head_sha,
+         f"CodeRabbit check run is not bound to exact candidate head {head_sha}")
+    need(latest.get("status") == "completed" and latest.get("conclusion") == "success",
+         f"latest CodeRabbit check run on candidate head {head_sha} is not successful "
+         f"(status={latest.get('status')}, conclusion={latest.get('conclusion')})")
+
+
 def verify_final_candidate_state(client, number, candidate, initial_reviews,
                                 require_head_review, app_declaration=None,
                                 manual_review_items=None, shard_review_items=None):
@@ -622,6 +650,13 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
              "manual review is not latest on candidate head")
         need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
              "manual review evidence URL does not identify the recorded review")
+
+    # The pull_request_target verdict phase and coverage verifier run as
+    # separate reads. For App-comment declarations, require CodeRabbit's
+    # service check on this exact candidate SHA rather than inheriting a
+    # green check observed earlier on a potentially different live PR head.
+    if app_declaration is not None:
+        verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
 
     # This is deliberately the final remote request before PASS.
     final_pull = client.pull(number)
