@@ -259,8 +259,8 @@ class MavenCentralRetryTests(unittest.TestCase):
 
     def test_openapi_retry_budget_handles_four_consecutive_429_responses(self):
         script = self.fake_maven_script(
-            'if [[ "$count" -lt 5 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\\n'
-            'echo "build succeeded on fifth attempt"\\n'
+            'if [[ "$count" -lt 5 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+            'echo "build succeeded on fifth attempt"\n'
         )
         result, calls = self.run_helper(
             script, max_attempts="5", delay_seconds="0"
