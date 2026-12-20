@@ -1457,9 +1457,13 @@ class FinalCandidateStateTests(unittest.TestCase):
         }]
         calls = self._verify_app_declaration_with_check_runs(checks)
         self.assertIn(("checks", "head-A", None), calls)
+        review_read_indices = [
+            index for index, call in enumerate(calls) if call == ("reviews", 50)
+        ]
+        self.assertEqual(len(review_read_indices), 2)
         self.assertLess(
             calls.index(("checks", "head-A", None)),
-            calls.index(("reviews", 2)),
+            review_read_indices[-1],
         )
         self.assertEqual(calls[-1], ("pull", 50))
 
