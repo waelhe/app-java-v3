@@ -1704,6 +1704,98 @@ class RunPathTests(ManifestTests):
                 "CodeRabbit App declaration changed while verifying coverage"):
             self.run_gate(disappearing_client)
 
+    def test_manifest_revalidates_trusted_check_evidence_before_final_review_read(self):
+        workflow_path = ".github/workflows/ci.yml"
+        dependency_path = "package-lock.json"
+        workflow_blob = ( "ci-workflow-blob", "100644", "blob" )
+        base_lock = ( "package-lock-base", "100644", "blob" )
+        head_lock = ( "package-lock-head", "100644", "blob" )
+
+        base_tree = dict(self.base_tree, **{
+            dependency_path: base_lock,
+            workflow_path: workflow_blob,
+        })
+        main_tip_tree = dict(self.main_tip_tree, **{
+            dependency_path: base_lock,
+            workflow_path: workflow_blob,
+        })
+        head_tree = dict(self.head_tree, **{
+            dependency_path: head_lock,
+            workflow_path: workflow_blob,
+        })
+        shard_tree = dict(self.shard_tree, **{
+            dependency_path: base_lock,
+            workflow_path: workflow_blob,
+        })
+        candidate_files = self.candidate_files + [{"filename": dependency_path}]
+        shard_files = self.shard_files
+
+        manifest = {
+            "schemaVersion": 1,
+            "maxFilesPerReview": 100,
+            "reviewShards": [{"prNumber": 51, "reviewId": 9, "role": "review"}],
+            "alternativeCoverage": [{
+                "kind": "check",
+                "paths": [dependency_path],
+                "reason": "trusted dependency review",
+                "evidenceUrl": "https://github.com/example/repo/actions/runs/100",
+                "checkName": "Dependency Review (PR dependency changes)",
+            }],
+        }
+        client = self.client(
+            files={50: candidate_files, 51: shard_files},
+            trees={
+                "mb-1": base_tree,
+                self.trusted_base: main_tip_tree,
+                "head-A": head_tree,
+                "shard-head-A": shard_tree,
+            },
+            manifests={(MANIFEST_PATH, "head-A"): manifest},
+        )
+
+        good_check = {
+            "name": "Dependency Review (PR dependency changes)",
+            "head_sha": "head-A",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-12T18:00:00Z",
+            "completed_at": "2026-12-12T18:01:00Z",
+            "html_url": "https://github.com/example/repo/actions/runs/100",
+            "details_url": "https://github.com/example/repo/actions/runs/100/job/900",
+            "app": {"slug": "github-actions"},
+        }
+        failed_later_check = dict(
+            good_check,
+            status="completed",
+            conclusion="failure",
+            started_at="2026-12-12T18:05:00Z",
+            completed_at="2026-12-12T18:06:00Z",
+            html_url="https://github.com/example/repo/actions/runs/101",
+            details_url="https://github.com/example/repo/actions/runs/101/job/901",
+        )
+        check_reads = []
+
+        def checks_after_coverage(sha, source_repo=None):
+            check_reads.append((sha, source_repo))
+            return [good_check] if len(check_reads) == 1 else [failed_later_check]
+
+        client.checks = checks_after_coverage
+        client.workflow_run = lambda details_url: {
+            "path": workflow_path,
+            "event": "pull_request",
+            "head_sha": "head-A",
+        }
+
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "latest trusted Dependency Review .* is not successful"):
+            self.run_gate(client)
+
+        self.assertEqual(check_reads, [("head-A", None), ("head-A", None)])
+        self.assertIn(("reviews", 51), client.calls)
+        self.assertNotIn(("pull", 50), client.calls[-1:],
+                         "the final candidate review/PR reads must not follow failed alternative evidence")
+
     def test_oversized_passes_without_any_candidate_head_review(self):
         client = self.client()
         self.run_gate(client)
