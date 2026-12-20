@@ -83,8 +83,12 @@ permissions:
 #      merge mojo (the plugin's own documented fileSets mechanism) and
 #      re-enforces the SAME 0.70 INSTRUCTION gate on the merged bundle.
 #      The check's documented skip-on-missing-data behavior is why
-#      `install -DskipTests` has always passed clean (no data file, no
-#      check) — the same behavior keeps the build job green.
+#      `install -DskipTests -DskipITs` passes clean (no data file, no
+#      check) — the same behavior keeps the build job green. The
+#      -DskipITs join is required since the Boot 4.2.1 wave: the parent
+#      now manages maven-failsafe 3.6.1, whose skipTests no longer skips
+#      the *IntegrationTest goals (3.5.6 did); the ITs would run, leave a
+#      partial .exec behind, and fail the 0.70 gate mid-build.
 jobs:
   build:
     name: Build (JDK 25)
@@ -133,7 +137,7 @@ jobs:
         run: |
           . ./maven-central-retry.sh
           run_maven_with_central_429_retry /tmp/install-reactor.log \
-            ./mvnw install -DskipTests --batch-mode
+            ./mvnw install -DskipTests -DskipITs --batch-mode
 
 
       - name: Assert both CycloneDX SBOM outputs exist
@@ -687,7 +691,7 @@ jobs:
           merge-multiple: true
 
       - name: Merge execution data and enforce the 0.70 app-bundle gate
-        run: ./mvnw verify -pl marketplace-app -P ci-coverage-merge -DskipTests --batch-mode
+        run: ./mvnw verify -pl marketplace-app -P ci-coverage-merge -DskipTests -DskipITs --batch-mode
 
       - name: Upload merged coverage report
         if: failure()
