@@ -447,6 +447,12 @@ def processed_files(body):
         need(not re.match(r"^Files\s+skipped\s+from\s+review\b", partial_text, re.I),
              "CodeRabbit skipped-file section is present but malformed (unterminated summary)")
 
+    if not skipped_headers:
+        # Absence is different from malformed evidence. After checking every
+        # summary opening above, retain the original selected-file list when
+        # there is no skipped-file section at all.
+        return selected
+
     need(len(skipped_headers) == 1,
          "CodeRabbit skipped-file section appears more than once; refusing ambiguous coverage")
 
