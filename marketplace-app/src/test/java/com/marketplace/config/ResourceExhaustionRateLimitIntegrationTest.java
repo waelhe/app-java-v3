@@ -188,28 +188,30 @@ class ResourceExhaustionRateLimitIntegrationTest {
     }
 
     @Test
-    @DisplayName("adclickpersource: one (source, listing) burst never starves another source")
-    void adClicksAreBoundedPerSourceAndListing() throws Exception {
-        // An unknown listing's click answers the honest 404 no-op — the
-        // counter's own contract — so the domain answer stays visible
-        // beneath the limiter.
-        UUID listing = UUID.randomUUID();
+    @DisplayName("adclickpersource: one source's exhausted budget spans all listings, not other sources")
+    void adClicksAreBoundedPerSourceAcrossListings() throws Exception {
+        // Unknown listings answer the counter's honest 404 no-op; that
+        // business result is visible beneath the source limiter.
+        UUID firstListing = UUID.randomUUID();
+        UUID secondListing = UUID.randomUUID();
 
-        // (1) Source A's first click on the listing: the 404 no-op.
-        mockMvc.perform(post("/api/v1/ads/listings/" + listing + "/clicks")
+        // (1) Source A's first click on listing A reaches the domain and returns 404.
+        mockMvc.perform(post("/api/v1/ads/listings/" + firstListing + "/clicks")
                         .with(remoteAddr("198.51.100.20")))
                 .andExpect(status().isNotFound());
 
-        // (2) Source A's second click inside the window: the per-source 429.
-        mockMvc.perform(post("/api/v1/ads/listings/" + listing + "/clicks")
+        // (2) Source A rotates to a DIFFERENT listing. The same source-wide
+        // budget is exhausted before another campaign lookup can run.
+        mockMvc.perform(post("/api/v1/ads/listings/" + secondListing + "/clicks")
                         .with(remoteAddr("198.51.100.20")))
                 .andExpect(status().isTooManyRequests())
                 .andExpect(jsonPath("$.errorCode").value("RL-001"))
                 .andExpect(jsonPath("$.category").value("rate-limit"));
 
-        // (3) THE ISOLATION: source B's click on the SAME listing still
-        // runs the counter's own contract — source A's burst is A's alone.
-        mockMvc.perform(post("/api/v1/ads/listings/" + listing + "/clicks")
+        // (3) Source B still reaches the domain on listing A. Source A's
+        // campaign-less traffic cannot spend Source B's permits or the
+        // instance-wide aggregate backstop.
+        mockMvc.perform(post("/api/v1/ads/listings/" + firstListing + "/clicks")
                         .with(remoteAddr("198.51.100.21")))
                 .andExpect(status().isNotFound());
     }

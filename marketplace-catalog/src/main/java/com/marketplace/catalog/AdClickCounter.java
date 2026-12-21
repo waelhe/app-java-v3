@@ -81,13 +81,12 @@ public class AdClickCounter {
      * @return the campaign the click was attributed to — empty when the
      *         listing has no live campaign (the controller's honest 404)
      *
-     * <p><b>F-006 (the CodeRabbit review's per-key isolation Major): the
-     * GLOBAL aggregate tier.</b> The per-(source, listing) budget lives
-     * at the HTTP edge ({@code adclickpersource} on the controller);
-     * this aggregate backstop ({@code adclick}, 60/min per instance)
-     * bounds a DISTRIBUTED (multi-source, multi-listing) burst before it
-     * reaches the campaign lookup, the Redis dedup, and the advertiser
-     * budget write. Fail-fast 429 RL-001, never queueing.</p>
+     * <p><b>F-006: the GLOBAL aggregate tier.</b> A source-wide budget
+     * ({@code adclickpersource}, 30/min) is enforced at the HTTP controller
+     * before any listing lookup. This aggregate backstop
+     * ({@code adclick}, 60/min per instance) bounds a DISTRIBUTED
+     * (multi-source) burst before it reaches campaign lookup, Redis dedup,
+     * and advertiser budget writes. Both tiers fail fast with 429 RL-001.</p>
      */
     @RateLimiter(name = "adclick")
     public Optional<UUID> recordClick(UUID listingId, String clientIp) {

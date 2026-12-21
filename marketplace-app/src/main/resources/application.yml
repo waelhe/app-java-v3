@@ -678,9 +678,9 @@ resilience4j:
       # budget (the annotation's name is a SpEL per-key expression, so each
       # resolved key creates its own limiter state from the entry below):
       # one buyer's placement loop, one source address's reset flood, and
-      # one (source, listing) click burst can never consume ANOTHER
-      # caller's permissions — the shared-budget starvation the review
-      # flagged. fail-fast 429 RL-001, never queueing.
+      # one source address's clicks across ALL listings can never consume
+      # ANOTHER caller's permissions — the shared-budget starvation the
+      # review flagged. Fail-fast 429 RL-001, never queueing.
       orderplaceperbuyer:
         base-config: default
         limit-for-period: 10
@@ -689,9 +689,12 @@ resilience4j:
         base-config: default
         limit-for-period: 10
         timeout-duration: 0
+      # One source address gets at most half of the aggregate adclick
+      # instance budget. This is an intentionally conservative provisional
+      # ceiling until G-R6 traffic calibration; it applies across all listings.
       adclickpersource:
         base-config: default
-        limit-for-period: 60
+        limit-for-period: 30
         timeout-duration: 0
     instances:
       catalog:
@@ -714,8 +717,10 @@ resilience4j:
       # timeout-duration 0 = fail fast with RequestNotPermitted -> 429
       # ProblemDetail (RL-001) instead of queueing write calls behind the
       # 5s default wait — writes must not silently serialize.
-      # G8 calibration: every value below is env-tunable (relaxed binding,
-      # RESILIENCE4J_RATELIMITER_INSTANCES_<NAME>_LIMIT_FOR_PERIOD etc.)
+      # G8 calibration: values are env-tunable. Spring Boot removes dashes
+      # from property names when forming environment variables, e.g.
+      # RESILIENCE4J_RATELIMITER_INSTANCES_ORDERPLACE_LIMITFORPERIOD and
+      # RESILIENCE4J_RATELIMITER_CONFIGS_ADCLICKPERSOURCE_LIMITFORPERIOD.
       # and intentionally conservative until real traffic exists (debt D2).
       # Per-instance state is in-memory: at N replicas the effective limit
       # is N x the value below (documented multi-replica behavior).
@@ -780,16 +785,15 @@ resilience4j:
       # adclick (on AdClickCounter.recordClick): the public click endpoint
       # was unbounded per-instance — the Redis dedup is per (IP, campaign)
       # window, so distributed sources drained advertiser budgets at machine
-      # speed. The per-(source, listing) tier isolates each burst; this
-      # aggregate backstop bounds the recording loop's total drain rate.
-      # ALL names lowercase (orderplace, not orderPlace) so the documented
-      # env overrides actually bind — Spring Boot lowercases env-var map
-      # keys, so RESILIENCE4J_RATELIMITER_INSTANCES_ORDERPLACE_LIMIT_FOR_
-      # PERIOD resolves the orderplace instance; a camelCase instance name
-      # never receives it. Values env-tunable via that pattern (G8); state
-      # in-memory per instance (N replicas multiply the budget — documented
-      # multi-replica behavior; the per-key tier's limiters multiply the
-      # same way per key per replica).
+      # speed. The per-source tier above limits each address across all
+      # listings to 30/min; this aggregate backstop bounds distributed sources.
+      # All limiter map keys are lowercase because Spring Boot lowercases
+      # environment-variable map keys before binding. The canonical relaxed
+      # binding form removes property-name dashes:
+      # RESILIENCE4J_RATELIMITER_INSTANCES_ORDERPLACE_LIMITFORPERIOD.
+      # Shared configs use the parallel CONFIGS form (example above).
+      # Limiter state is in-memory per application replica; both source and
+      # aggregate ceilings multiply with N replicas.
       orderplace:
         base-config: default
         limit-for-period: 100
