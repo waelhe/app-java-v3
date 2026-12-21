@@ -4,7 +4,7 @@ import io.github.resilience4j.spring6.ratelimiter.configure.RateLimiterConfigura
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
-import org.springframework.core.env.MockEnvironment;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
 
 import java.util.Map;
