@@ -27,7 +27,7 @@ class RateLimiterEnvironmentBindingTest {
 
         RateLimiterConfigurationProperties properties = Binder.get(environment)
                 .bind("resilience4j.ratelimiter", RateLimiterConfigurationProperties.class)
-                .orElseThrow();
+                .orElseThrow(() -> new IllegalStateException("RateLimiter configuration did not bind"));
 
         assertNotNull(properties.getInstances().get("orderplace"));
         assertEquals(37, properties.getInstances().get("orderplace").getLimitForPeriod());
