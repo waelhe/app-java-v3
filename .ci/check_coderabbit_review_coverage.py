@@ -667,6 +667,49 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
                 f"shard PR #{shard_number} CodeRabbit App declaration changed while verifying coverage",
             )
 
+            # The App-comment read is mutable evidence. Re-read the shard PR
+            # and branch activity after it so an away-and-back push cannot
+            # reuse a declaration from an earlier push round with the same SHA.
+            post_comment_shard = client.pull(shard_number)
+            need(post_comment_shard.get("state") == "open",
+                 f"shard PR #{shard_number} closed after its CodeRabbit App declaration was read")
+            need(post_comment_shard.get("base", {}).get("ref") == shard["base_ref"] == "main"
+                 and post_comment_shard.get("base", {}).get("sha") == shard["base_sha"],
+                 f"shard PR #{shard_number} base changed after its CodeRabbit App declaration was read")
+            post_comment_head = post_comment_shard.get("head") or {}
+            need(post_comment_head.get("sha") == shard["head_sha"]
+                 and post_comment_head.get("ref") == shard["head_ref"]
+                 and (post_comment_head.get("repo") or {}).get("full_name") == shard["head_repo"],
+                 f"shard PR #{shard_number} head changed after its CodeRabbit App declaration was read")
+            post_comment_push = _head_pushed_at(
+                client, shard["head_sha"], post_comment_shard)
+            need(post_comment_push == shard_app_declaration["head_pushed_at"],
+                 f"shard PR #{shard_number} branch activity changed after its CodeRabbit App declaration was read")
+
+            # A shard review may be dismissed or superseded while the App
+            # declaration (including its GraphQL editor snapshot) is being
+            # fetched. Re-read review history after that evidence and require
+            # the same exact, latest accepted review snapshot before counting it.
+            post_comment_shard_reviews = client.reviews(shard_number)
+            post_comment_shard_review = exact_review(
+                post_comment_shard_reviews,
+                shard["review_id"],
+                shard["head_sha"],
+                BOT,
+                GOOD_STATES,
+            )
+            post_comment_latest_shard = latest_review(
+                post_comment_shard_reviews, shard["head_sha"], BOT)
+            need(post_comment_latest_shard is not None
+                 and post_comment_latest_shard.get("id") == post_comment_shard_review["id"],
+                 f"shard PR #{shard_number} review is no longer the latest accepted review after its CodeRabbit App declaration was read")
+            need(
+                candidate_review_snapshot(
+                    post_comment_shard_reviews, shard["head_sha"], BOT)
+                == shard["review_snapshot"],
+                f"shard PR #{shard_number} review evidence changed after its CodeRabbit App declaration was read",
+            )
+
     current = client.pull(number)
     need(current.get("state") == "open",
          "candidate PR closed while verifying coverage; re-run this gate")

@@ -1369,6 +1369,116 @@ class FinalCandidateStateTests(unittest.TestCase):
             gate.verify_final_candidate_state(
                 Client(), 50, candidate, [bot_review], True, shard_review_items=[item])
 
+    def shard_app_state(self):
+        candidate = self.candidate()
+        candidate_review = self.bot_review()
+        shard_review = {
+            "id": 17, "user": {"login": gate.BOT}, "commit_id": "shard-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T17:50:00Z",
+            "body": "",
+        }
+        shard_pull = {
+            "state": "open",
+            "base": {"ref": "main", "sha": "base-A"},
+            "head": {"sha": "shard-A", "ref": "review-shard",
+                     "repo": {"full_name": "example/repo"}},
+        }
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 77,
+            "selected": ["src/A.java"],
+            "skipped": [],
+        }
+        comment = {"id": 77}
+        shard_item = {
+            "pr_number": 51,
+            "head_sha": "shard-A",
+            "head_ref": "review-shard",
+            "head_repo": "example/repo",
+            "base_sha": "base-A",
+            "base_ref": "main",
+            "review_id": 17,
+            "review_snapshot": gate.candidate_review_snapshot(
+                [shard_review], "shard-A", gate.BOT),
+            "selected_files": ["src/A.java"],
+            "skipped_files": [],
+            "app_declaration": app_declaration,
+        }
+        return candidate, candidate_review, shard_review, shard_pull, app_declaration, comment, shard_item
+
+    def test_manifest_rechecks_shard_branch_activity_after_app_declaration_read(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+        push_reads = 0
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                nonlocal push_reads
+                push_reads += 1
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return (app_declaration["head_pushed_at"] if push_reads == 1
+                        else "2026-12-12T18:21:00Z")
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(gate.GateError, "branch activity changed after its CodeRabbit App declaration"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+        self.assertLess(calls.index(("app_declaration_read",)),
+                        calls.index(("branch_push_time", "review-shard", "shard-A", "example/repo"), 2))
+
+    def test_manifest_rechecks_shard_review_verdict_after_app_declaration_read(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+        blocker = dict(
+            shard_review, id=18, state="DISMISSED",
+            submitted_at="2026-12-12T18:30:00Z", body="")
+
+        class Client:
+            review_reads = 0
+
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                if number == 51:
+                    self.review_reads += 1
+                    return [shard_review] if self.review_reads == 1 else [shard_review, blocker]
+                return [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(gate.GateError, "review is no longer the latest accepted review after its CodeRabbit App declaration"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+        self.assertLess(calls.index(("app_declaration_read",)),
+                        calls.index(("reviews", 51), 2))
+
     def test_manifest_rechecks_partial_app_declaration_after_shard_validation(self):
         candidate = self.candidate()
         bot_review = self.bot_review()
