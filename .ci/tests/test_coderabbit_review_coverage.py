@@ -2203,13 +2203,12 @@ class RunPathTests(ManifestTests):
         }
         candidate_tree[MANIFEST_PATH] = ("manifest-blob", "100644", "blob")
         shard_tree = dict(main_tip)
-        shard_tree.update({
-            path: (path + "-head", "100644", "blob") for path in changed
-        })
+        shard_tree["src/B.java"] = ("src/B.java-head", "100644", "blob")
         candidate_files = [{"filename": path} for path in changed] + [
             {"filename": MANIFEST_PATH}
         ]
-        shard_files = [{"filename": path} for path in changed]
+        # Candidate App evidence directly covers A; the shard covers only B.
+        shard_files = [{"filename": "src/B.java"}]
         approval = {
             "id": 90, "user": {"login": gate.BOT}, "commit_id": "head-A",
             "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z",
@@ -2218,7 +2217,7 @@ class RunPathTests(ManifestTests):
         shard_review = {
             "id": 9, "user": {"login": gate.BOT}, "commit_id": "shard-head-A",
             "state": "COMMENTED", "submitted_at": "2026-12-12T18:00:00Z",
-            "body": shard_review_body(changed),
+            "body": shard_review_body(["src/B.java"]),
         }
         comment = {
             "id": 77, "node_id": "IC_partial_manifest_77",
