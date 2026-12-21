@@ -192,7 +192,10 @@ spring:
 
   security:
     oauth2:
-      authorizationserver:
+      authorization  # Railway's public edge documents X-Real-IP as the client remote IP.
+  # The prod-only RailwayClientIpFilter reads this header after forwarded-header
+  # handling and validates a single IP literal; non-prod remains on socket peer.
+server:
         issuer: ${AUTH_SERVER_ISSUER:http://localhost:8080}
 
   http:

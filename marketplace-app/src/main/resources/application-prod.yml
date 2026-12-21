@@ -135,6 +135,7 @@ server:
   # the RFC 7239 "Forwarded" header and the full X-Forwarded-* set — including
   # host and port, which NATIVE (Tomcat RemoteIpValve) does not honor.
   forward-headers-strategy: FRAMEWORK
+  # Railway edge supplies X-Real-IP; RailwayClientIpFilter consumes it only in this prod profile.
   tomcat:
     # Official javadoc: "When using SSL terminated at a proxy, this property
     # should be set to false" (server.tomcat.redirect-context-root).
