@@ -120,16 +120,23 @@ class ForwardedHeaderFilterBehaviorTest {
 
     @Test
     void forwardedPrefixStaysInertByDefault() throws Exception {
-        // No regression from the 4.1 line: X-Forwarded-Prefix handling has
-        // been default-off since Framework 6.1.29 (setUseForwardedPrefix),
-        // and Boot 4.2's unified property model keeps it off
-        // (server.request.header.forwarded.use-prefix defaults false —
-        // measured from ServletWebServerConfiguration's isUsePrefix() read
-        // on the Boot 4.2.1 bytecode). A proxy sending X-Forwarded-Prefix
-        // alongside the X-Forwarded-* identity headers must have the
-        // prefix header consumed like the others while the request path
-        // keeps its container value (this deployment serves from the root;
-        // the proxy strips no path prefix).
+        // Measured history (full-review round 5, 2026-12-21): the
+        // Framework no-arg constructor ForwardedHeaderFilter() keeps the
+        // HISTORICAL default ON — useForwardedPrefix = 1 — in both the
+        // 7.0.10 (Boot 4.1.2) and 7.1.1 (Boot 4.2.1) bytecodes (iconst_1
+        // putfield). Boot 4.1.2 behind FRAMEWORK created the filter via
+        // that constructor without disabling it, so prefix handling was
+        // effectively ON there. What turns it OFF is the 4.2 unified
+        // property model: ServletWebServerConfiguration.forwardedHeaderFilter
+        // reads isUsePrefix() from server.request.header.forwarded.use-prefix
+        // (default false) and calls setUseForwardedPrefix explicitly
+        // (measured on the spring-boot-web-server-4.2.1 bytecode). This
+        // deployment deliberately keeps it disabled: the app serves from
+        // the root and the proxy strips no path prefix, so a proxy sending
+        // X-Forwarded-Prefix alongside the X-Forwarded-* identity headers
+        // must have the prefix header consumed like the others while the
+        // request path keeps its container value — the assertions below
+        // pin exactly this new, deliberately-chosen behavior.
         MockHttpServletRequest request = requestFromProxy();
         request.addHeader("X-Forwarded-Proto", "https");
         request.addHeader("X-Forwarded-Host", "marketplace.example.org");
