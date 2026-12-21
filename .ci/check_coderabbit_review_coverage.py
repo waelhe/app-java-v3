@@ -430,18 +430,22 @@ def processed_files(body):
         if re.match(r"^Files\s+skipped\s+from\s+review\b", summary_text(summary), re.I)
     ]
 
-    # An unclosed summary that starts with the skipped-section title is
-    # malformed evidence, not proof that no skipped section exists.
-    if not skipped_headers:
-        for opening in re.finditer(r"<summary\b[^>]*>", body, re.I):
-            remainder = body[opening.end():]
-            if re.search(r"</summary\s*>", remainder, re.I):
-                continue
-            partial = re.split(r"</details\s*>", remainder, maxsplit=1, flags=re.I)[0]
-            partial_text = " ".join(unescape(re.sub(r"<[^>]*>", "", partial)).split())
-            need(not re.match(r"^Files\s+skipped\s+from\s+review\b", partial_text, re.I),
-                 "CodeRabbit skipped-file section is present but malformed (unterminated summary)")
-        return selected
+    # Inspect every summary opening independently. A later closed summary
+    # must not hide an earlier or later unterminated skipped-file header.
+    summary_openings = list(re.finditer(r"<summary\b[^>]*>", body, re.I))
+    for index, opening in enumerate(summary_openings):
+        next_open = (summary_openings[index + 1].start()
+                     if index + 1 < len(summary_openings) else len(body))
+        segment = body[opening.end():next_open]
+        details_close = re.search(r"</details\s*>", segment, re.I)
+        boundary = opening.end() + details_close.start() if details_close else next_open
+        closing = re.search(r"</summary\s*>", body[opening.end():boundary], re.I)
+        if closing is not None:
+            continue
+        partial = body[opening.end():boundary]
+        partial_text = " ".join(unescape(re.sub(r"<[^>]*>", "", partial)).split())
+        need(not re.match(r"^Files\s+skipped\s+from\s+review\b", partial_text, re.I),
+             "CodeRabbit skipped-file section is present but malformed (unterminated summary)")
 
     need(len(skipped_headers) == 1,
          "CodeRabbit skipped-file section appears more than once; refusing ambiguous coverage")
@@ -1516,7 +1520,9 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         need(review is not None,
              "no CodeRabbit review on the current candidate head declares its processed-file list "
              "(a bare empty-bodied approval is not coverage evidence)")
-        need(0 < len(selected) <= MAX_FILES, "candidate CodeRabbit review exceeds the 100-file cap")
+        need(len(selected) <= MAX_FILES,
+             f"candidate CodeRabbit declaration lists {len(selected)} processed files, exceeding the 100-file cap; "
+             "an empty direct list must be covered by the trusted manifest/shard path")
         for path in selected:
             direct.add(path)
             record = candidate_by_name.get(path)

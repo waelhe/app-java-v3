@@ -191,6 +191,40 @@ class ParserTests(unittest.TestCase):
             gate.processed_files(body)
 
 
+    def test_rejects_unterminated_skipped_summary_after_valid_empty_skipped_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 0</summary>\n"
+            "<dl><dd>\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "unterminated summary"):
+            gate.processed_files(body)
+
+    def test_unterminated_skipped_summary_cannot_swallow_a_later_closed_skip_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 0</summary>\n"
+            "<dl><dd>\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "unterminated summary"):
+            gate.processed_files(body)
+
+    def test_all_selected_files_skipped_returns_empty_direct_coverage(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        self.assertEqual(gate.processed_files(body), [])
+
+
 class ReviewTests(unittest.TestCase):
     def setUp(self):
         self.review = {"id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
@@ -1813,6 +1847,80 @@ class RunPathTests(ManifestTests):
             return gate.run("example/repo", 50, MANIFEST_PATH, self.config, self.trusted_base, "token")
         finally:
             gate.GitHub = real_github
+
+    def test_all_candidate_files_skipped_directly_fall_back_to_exact_manifest_shard_coverage(self):
+        changed = ["src/A.java", "src/B.java"]
+        candidate_base = {
+            path: (path + "-base", "100644", "blob") for path in changed
+        }
+        candidate_head = {
+            path: (path + "-head", "100644", "blob") for path in changed
+        }
+        candidate_head[MANIFEST_PATH] = ("manifest-blob", "100644", "blob")
+        current_main = dict(candidate_base)
+        current_main[".github/workflows/coderabbit-gate.yml"] = ("gate-blob", "100644", "blob")
+        shard_head = dict(current_main)
+        shard_head.update({
+            path: (path + "-head", "100644", "blob") for path in changed
+        })
+
+        candidate_pull = {
+            "state": "open",
+            "base": {"sha": self.trusted_base, "ref": "main"},
+            "head": {"sha": "head-A", "ref": "review-candidate",
+                     "repo": {"full_name": "example/repo"}},
+            "user": {"login": "pull-author"},
+        }
+        shard_pull = {
+            "state": "open",
+            "base": {"sha": self.trusted_base, "ref": "main"},
+            "head": {"sha": "shard-head-A", "ref": "review-shard",
+                     "repo": {"full_name": "example/repo"}},
+            "user": {"login": "review-branch-owner"},
+        }
+        direct_review = {
+            "id": 90, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T19:00:00Z",
+            "body": (
+                "<details><summary>Files selected for processing: 2</summary>\n"
+                "<dl><dd>\n* " + BT2 + "src/A.java" + BT2 + "\n"
+                "* " + BT2 + "src/B.java" + BT2 + "\n</dd></dl></details>\n"
+                "<details><summary>Files skipped from review as they are similar to previous changes: 2</summary>\n"
+                "<dl><dd>\n* src/A.java\n* src/B.java\n</dd></dl></details>"
+            ),
+        }
+        shard_review = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "shard-head-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T19:10:00Z",
+            "body": shard_review_body(changed),
+        }
+        manifest = {
+            "schemaVersion": 1, "maxFilesPerReview": 100,
+            "reviewShards": [{"prNumber": 51, "reviewId": 9, "role": "review"}],
+            "alternativeCoverage": [],
+        }
+        client = self.client(
+            pulls={50: candidate_pull, 51: shard_pull},
+            files={
+                50: [{"filename": path} for path in changed] + [{"filename": MANIFEST_PATH}],
+                51: [{"filename": path} for path in changed],
+            },
+            reviews={50: [direct_review], 51: [shard_review]},
+            trees={
+                "mb-small": candidate_base,
+                self.trusted_base: current_main,
+                "head-A": candidate_head,
+                "shard-head-A": shard_head,
+            },
+            manifests={(MANIFEST_PATH, "head-A"): manifest},
+            merge_bases={
+                (self.trusted_base, "head-A"): "mb-small",
+                (self.trusted_base, "shard-head-A"): self.trusted_base,
+            },
+        )
+
+        self.assertIsNone(self.run_gate(client))
+        self.assertIn(("file_json", MANIFEST_PATH, "head-A"), client.calls)
 
     def test_unreadable_newer_rest_timestamp_is_not_hidden_by_older_graphql_timestamp(self):
         small = ["src/A.java"]
