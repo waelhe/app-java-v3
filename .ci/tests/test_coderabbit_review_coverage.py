@@ -1438,8 +1438,12 @@ class FinalCandidateStateTests(unittest.TestCase):
                 gate.verify_final_candidate_state(
                     Client(), 50, candidate, [candidate_review], True,
                     shard_review_items=[shard_item])
-        self.assertLess(calls.index(("app_declaration_read",)),
-                        calls.index(("branch_push_time", "review-shard", "shard-A", "example/repo"), 2))
+        declaration_read = calls.index(("app_declaration_read",))
+        post_declaration_push_read = calls.index(
+            ("branch_push_time", "review-shard", "shard-A", "example/repo"),
+            declaration_read + 1,
+        )
+        self.assertLess(declaration_read, post_declaration_push_read)
 
     def test_manifest_rechecks_shard_review_verdict_after_app_declaration_read(self):
         (candidate, candidate_review, shard_review, shard_pull,
