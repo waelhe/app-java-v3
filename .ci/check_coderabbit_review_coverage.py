@@ -393,7 +393,41 @@ def fileset(records):
     return names, expanded, by_name
 
 
-def processed_files(body):
+def expand_reviewed_paths(selected, skipped, by_name):
+    """Expand reviewed paths to rename predecessors without restoring skipped paths."""
+    paths = set()
+    for path in selected:
+        paths.add(path)
+        record = by_name.get(path)
+        previous = record.get("previous_filename") if record else None
+        if previous and previous not in skipped:
+            paths.add(previous)
+    return paths
+
+
+def add_reviewed_paths(reviewed, paths, source):
+    """Add evidence atomically and reject overlap across all coverage sources."""
+    overlap = set(reviewed) & set(paths)
+    need(not overlap,
+         f"overlapping CodeRabbit review evidence for paths: {sorted(overlap)}")
+    for path in sorted(paths):
+        reviewed[path] = source
+
+
+def enclosing_details_start(body, position):
+    """Return the innermost open <details> ancestor at position, case-insensitively."""
+    stack = []
+    for tag in re.finditer(r"</?details\b[^>]*>", body[:position], re.I | re.S):
+        if tag.group(0).lstrip().startswith("</"):
+            need(bool(stack), "CodeRabbit review contains an unmatched details closing tag")
+            stack.pop()
+        else:
+            stack.append(tag.start())
+    need(bool(stack), "CodeRabbit skipped-file summary is not inside a details section")
+    return stack[-1]
+
+
+def processed_files(body, *, with_skipped=False):
     body = body or ""
     match = re.search(
         r"Files selected for processing:\s*(\d+).*?</summary>(.*?)(?:</details>|$)",
@@ -447,7 +481,7 @@ def processed_files(body):
         # Absence is different from malformed evidence. After checking every
         # summary opening above, retain the original selected-file list when
         # there is no skipped-file section at all.
-        return selected
+        return (selected, set()) if with_skipped else selected
 
     need(len(skipped_headers) == 1,
          "CodeRabbit skipped-file section appears more than once; refusing ambiguous coverage")
@@ -462,8 +496,7 @@ def processed_files(body):
          "CodeRabbit skipped-file section is present but malformed (unparseable count or structure)")
     skipped_expected = int(count_match.group(1))
 
-    details_start = body.rfind("<details", 0, summary["start"])
-    need(details_start >= 0, "CodeRabbit skipped-file summary is not inside a details section")
+    details_start = enclosing_details_start(body, summary["start"])
     depth = 0
     details_end = None
     for tag in re.finditer(r"</?details\b[^>]*>", body[details_start:], re.I | re.S):
@@ -489,7 +522,8 @@ def processed_files(body):
     need(set(skipped).issubset(set(selected)),
          "CodeRabbit skipped-file list contains paths absent from the selected-file list")
     skipped_set = set(skipped)
-    return [path for path in selected if path not in skipped_set]
+    processed = [path for path in selected if path not in skipped_set]
+    return (processed, skipped_set) if with_skipped else processed
 
 
 def latest_review(reviews, sha, login):
@@ -601,10 +635,37 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             == shard["review_snapshot"],
             f"shard PR #{shard_number} review evidence changed while verifying coverage",
         )
-        need(
-            processed_files(final_shard_review.get("body", "")) == shard["selected_files"],
-            f"shard PR #{shard_number} processed-file declaration changed while verifying coverage",
-        )
+        shard_app_declaration = shard.get("app_declaration")
+        if shard_app_declaration is None:
+            final_selected, final_skipped = processed_files(
+                final_shard_review.get("body", ""), with_skipped=True)
+            need(
+                final_selected == shard["selected_files"]
+                and final_skipped == set(shard["skipped_files"]),
+                f"shard PR #{shard_number} processed-file declaration changed while verifying coverage",
+            )
+        else:
+            latest_shard_push = _head_pushed_at(
+                client, shard["head_sha"], current_shard)
+            need(latest_shard_push == shard_app_declaration["head_pushed_at"],
+                 f"shard PR #{shard_number} branch activity changed while verifying its CodeRabbit App declaration")
+            refreshed_comment, refreshed_declaration = declaring_bot_comment(
+                client,
+                client.issue_comments(shard_number),
+                final_shard_reviews,
+                shard["head_sha"],
+                BOT,
+                head_pushed_at=shard_app_declaration["head_pushed_at"],
+                expected_range_start_sha=shard_app_declaration["expected_range_start_sha"],
+                with_skipped=True,
+            )
+            need(
+                refreshed_comment is not None
+                and refreshed_comment.get("id") == shard_app_declaration["comment_id"]
+                and refreshed_declaration[0] == shard["selected_files"]
+                and refreshed_declaration[1] == set(shard["skipped_files"]),
+                f"shard PR #{shard_number} CodeRabbit App declaration changed while verifying coverage",
+            )
 
     current = client.pull(number)
     need(current.get("state") == "open",
@@ -624,7 +685,7 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(latest_head_pushed_at == app_declaration["head_pushed_at"],
              "candidate branch push activity changed while verifying the CodeRabbit App declaration; re-run this gate")
 
-        refreshed_comment, refreshed_selected = declaring_bot_comment(
+        refreshed_comment, refreshed_declaration = declaring_bot_comment(
             client,
             client.issue_comments(number),
             initial_reviews,
@@ -632,11 +693,13 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             BOT,
             head_pushed_at=app_declaration["head_pushed_at"],
             expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
         )
         need(
             refreshed_comment is not None
             and refreshed_comment.get("id") == app_declaration["comment_id"]
-            and refreshed_selected == app_declaration["selected"],
+            and refreshed_declaration[0] == app_declaration["selected"]
+            and refreshed_declaration[1] == set(app_declaration["skipped"]),
             "CodeRabbit App declaration changed while verifying coverage; re-run this gate",
         )
 
@@ -765,7 +828,7 @@ def declares_processed_files(body):
     return DECLARATION_HEADER.search(body or "") is not None
 
 
-def declaring_review(reviews, sha, login, states):
+def declaring_review(reviews, sha, login, states, *, with_skipped=False):
     """Newest review on this head that declares its processed-file list.
 
     CodeRabbit's ``request_changes_workflow`` posts its substantive review
@@ -817,7 +880,7 @@ def declaring_review(reviews, sha, login, states):
     for _, item in sorted(enumerate(candidates),
                           key=lambda pair: (pair[1].get("submitted_at") or "", pair[0]),
                           reverse=True):
-        return item, processed_files(item.get("body", ""))
+        return item, processed_files(item.get("body", ""), with_skipped=with_skipped)
     return None, None
 
 
@@ -873,7 +936,7 @@ def head_bound_block(body, head_sha):
     return selected_range, section_end
 
 
-def processed_files_from_head_bound_block(body, block, expected_start_sha=None):
+def processed_files_from_head_bound_block(body, block, expected_start_sha=None, *, with_skipped=False):
     """Parse one already-selected head-bound declaration block.
 
     The caller selects the block before parsing so stale declarations never
@@ -886,10 +949,10 @@ def processed_files_from_head_bound_block(body, block, expected_start_sha=None):
              "CodeRabbit review range starts at "
              f"{selected_range.group(1)!r}, expected the trusted review baseline "
              f"{expected_start_sha!r}")
-    return processed_files((body or "")[selected_range.end():section_end])
+    return processed_files((body or "")[selected_range.end():section_end], with_skipped=with_skipped)
 
 
-def processed_files_for_head(body, head_sha, expected_start_sha=None):
+def processed_files_for_head(body, head_sha, expected_start_sha=None, *, with_skipped=False):
     """Parse only the CodeRabbit declaration block bound to this exact range.
 
     A reused CodeRabbit App comment can contain multiple review rounds and
@@ -904,7 +967,7 @@ def processed_files_for_head(body, head_sha, expected_start_sha=None):
     block = head_bound_block(body, head_sha)
     if block is None:
         return None
-    return processed_files_from_head_bound_block(body, block, expected_start_sha)
+    return processed_files_from_head_bound_block(body, block, expected_start_sha, with_skipped=with_skipped)
 
 
 def expected_review_range_start(client, reviews, head_sha, login,
@@ -974,7 +1037,7 @@ def expected_review_range_start(client, reviews, head_sha, login,
 
 
 def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=None,
-                         expected_range_start_sha=None):
+                         expected_range_start_sha=None, with_skipped=False):
     """Newest CodeRabbit APPLICATION summary comment carrying the declaration.
 
     Measured provider drift (2026-12-12, PR #867 and PR #860): CodeRabbit now
@@ -1296,7 +1359,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
              f"{expected_range_start_sha!r}")
     body = comment.get("body") or ""
     selected = processed_files_from_head_bound_block(
-        body, block, expected_range_start_sha)
+        body, block, expected_range_start_sha, with_skipped=with_skipped)
     return comment, selected
 
 
@@ -1493,7 +1556,8 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         need(newest.get("state") in GOOD_STATES,
              f"latest CodeRabbit review on head {head_sha} is {newest.get('state')}; "
              "coverage requires a good verdict")
-        review, selected = declaring_review(candidate_reviews, head_sha, BOT, GOOD_STATES)
+        review, declaration = declaring_review(
+            candidate_reviews, head_sha, BOT, GOOD_STATES, with_skipped=True)
         declaration_source = "review body"
         if review is None:
             # Provider drift fallback (measured 2026-12-12 on #867/#860, see
@@ -1508,29 +1572,32 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
                 client, candidate_reviews, head_sha, BOT,
                 candidate_merge_base, candidate_head_repo)
             candidate_head_pushed_at = _head_pushed_at(client, head_sha, candidate)
-            comment, selected = declaring_bot_comment(
+            comment, declaration = declaring_bot_comment(
                 client, client.issue_comments(number), candidate_reviews, head_sha, BOT,
                 head_pushed_at=candidate_head_pushed_at,
-                expected_range_start_sha=expected_start_sha)
+                expected_range_start_sha=expected_start_sha,
+                with_skipped=True)
             if comment is not None:
                 review, declaration_source = comment, "CodeRabbit app comment"
+                selected, skipped = declaration
                 app_declaration = {
                     "head_pushed_at": candidate_head_pushed_at,
                     "expected_range_start_sha": expected_start_sha,
                     "comment_id": review.get("id"),
                     "selected": selected,
+                    "skipped": sorted(skipped),
                 }
+        if declaration is not None:
+            selected, skipped = declaration
+        else:
+            selected, skipped = None, None
         need(review is not None,
              "no CodeRabbit review on the current candidate head declares its processed-file list "
              "(a bare empty-bodied approval is not coverage evidence)")
         need(len(selected) <= MAX_FILES,
              f"candidate CodeRabbit declaration lists {len(selected)} processed files, exceeding the 100-file cap; "
              "an empty direct list must be covered by the trusted manifest/shard path")
-        for path in selected:
-            direct.add(path)
-            record = candidate_by_name.get(path)
-            if record and record.get("previous_filename"):
-                direct.add(record["previous_filename"])
+        direct.update(expand_reviewed_paths(selected, skipped, candidate_by_name))
         need(direct <= set(candidate_changes),
              f"candidate CodeRabbit review lists paths outside its diff: {sorted(direct-set(candidate_changes))}")
         if direct == set(candidate_changes):
@@ -1563,6 +1630,14 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
               f"never silently omitted): {', '.join(gate_metadata)}")
 
     reviewed, alternatives = {}, set()
+    # Preserve valid direct-review evidence when skipped paths are completed
+    # through the trusted manifest. The same overlap guard applies to all
+    # candidate, shard, and alternative evidence.
+    add_reviewed_paths(
+        reviewed,
+        direct & obligation,
+        f"candidate {declaration_source} {review['id']}",
+    )
     shard_review_items = []
     for shard in manifest["reviewShards"]:
         number_for_shard = shard["prNumber"]
@@ -1580,7 +1655,41 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         r = exact_review(reviews, shard["reviewId"], shard_head, BOT, GOOD_STATES)
         newest_shard = latest_review(reviews, shard_head, BOT)
         need(newest_shard and newest_shard["id"] == r["id"], f"shard PR #{number_for_shard} review is stale")
-        selected_files = processed_files(r.get("body", ""))
+        shard_merge_base = client.merge_base(base_sha, shard_head, shard_head_repo)
+
+        shard_app_declaration = None
+        if declares_processed_files(r.get("body", "")):
+            selected_files, skipped_files = processed_files(
+                r.get("body", ""), with_skipped=True)
+        else:
+            # CodeRabbit may publish the declaration in its authenticated App
+            # issue comment and leave the formal review body empty. Bind that
+            # comment to this shard head, its GitHub push activity, and the
+            # review-range baseline exactly as on the candidate PR.
+            expected_start_sha = expected_review_range_start(
+                client, reviews, shard_head, BOT, shard_merge_base, shard_head_repo)
+            shard_head_pushed_at = _head_pushed_at(client, shard_head, pull)
+            comment, declaration = declaring_bot_comment(
+                client,
+                client.issue_comments(number_for_shard),
+                reviews,
+                shard_head,
+                BOT,
+                head_pushed_at=shard_head_pushed_at,
+                expected_range_start_sha=expected_start_sha,
+                with_skipped=True,
+            )
+            need(comment is not None,
+                 f"shard PR #{number_for_shard} review has no verified processed-file declaration")
+            selected_files, skipped_files = declaration
+            shard_app_declaration = {
+                "head_pushed_at": shard_head_pushed_at,
+                "expected_range_start_sha": expected_start_sha,
+                "comment_id": comment.get("id"),
+                "selected": selected_files,
+                "skipped": sorted(skipped_files),
+            }
+
         need(0 < len(selected_files) <= MAX_FILES, "a CodeRabbit shard exceeded 100 files")
         shard_review_items.append({
             "pr_number": number_for_shard,
@@ -1592,6 +1701,8 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             "review_id": r["id"],
             "review_snapshot": candidate_review_snapshot(reviews, shard_head, BOT),
             "selected_files": selected_files,
+            "skipped_files": sorted(skipped_files),
+            "app_declaration": shard_app_declaration,
         })
 
         records = client.files(number_for_shard)
@@ -1604,23 +1715,17 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         # carries main-only files (e.g. this gate's own workflow); comparing
         # its head tree against the candidate merge-base tree would report them
         # as shard changes and fail every shard. Use the shard's merge base.
-        shard_merge_base = client.merge_base(base_sha, shard_head, shard_head_repo)
         shard_base = client.tree(shard_merge_base)
         shard_head_tree = client.tree(shard_head, shard_head_repo)
         need(set(tree_changes(shard_base, shard_head_tree)) == expanded,
              f"shard PR #{number_for_shard} REST file list differs from full Git-tree diff")
 
-        _, _, by_name = fileset(records)
-        paths = set()
-        for path in selected_files:
-            paths.add(path)
-            if path in by_name and by_name[path].get("previous_filename"):
-                paths.add(by_name[path]["previous_filename"])
+        paths = expand_reviewed_paths(selected_files, skipped_files, by_name)
         for path in paths:
-            need(path not in reviewed, f"path covered by more than one CodeRabbit shard: {path}")
             verify_path_content(path, candidate_changes, shard_base, shard_head_tree,
                                 base_tree, head_tree)
-            reviewed[path] = f"PR #{number_for_shard} review {r['id']}"
+        add_reviewed_paths(
+            reviewed, paths, f"PR #{number_for_shard} review {r['id']}")
 
     for item in manifest.get("alternativeCoverage", []):
         paths = verify_alternative(item, candidate, candidate_reviews, client, alternative_config)

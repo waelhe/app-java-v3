@@ -66,6 +66,40 @@ class ParserTests(unittest.TestCase):
 
 
 
+    def test_returns_skipped_paths_separately_for_rename_safety(self):
+        body = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT + "old.java" + BT + "\n"
+            "* " + BT + "new.java" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* old.java\n</dd></dl></details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            (["new.java"], {"old.java"}),
+        )
+
+    def test_expand_reviewed_paths_does_not_restore_skipped_rename_predecessor(self):
+        _, _, by_name = gate.fileset([
+            {"filename": "new.java", "previous_filename": "old.java"}
+        ])
+        self.assertEqual(
+            gate.expand_reviewed_paths(["new.java"], {"old.java"}, by_name),
+            {"new.java"},
+        )
+        self.assertEqual(
+            gate.expand_reviewed_paths(["new.java"], set(), by_name),
+            {"new.java", "old.java"},
+        )
+
+    def test_reviewed_path_insertion_rejects_overlap_atomically(self):
+        reviewed = {}
+        gate.add_reviewed_paths(reviewed, {"src/A.java"}, "candidate review")
+        with self.assertRaisesRegex(gate.GateError, "overlapping CodeRabbit review evidence"):
+            gate.add_reviewed_paths(
+                reviewed, {"src/A.java", "src/B.java"}, "shard review")
+        self.assertEqual(reviewed, {"src/A.java": "candidate review"})
+
     def test_excludes_file_explicitly_skipped_as_similar_from_review_coverage(self):
         body = (
             "<details><summary>Files selected for processing: 2</summary>\n"
@@ -136,6 +170,19 @@ class ParserTests(unittest.TestCase):
             "<dl><dd>\n</dd></dl></details>"
         )
         self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_accepts_mixed_case_details_and_summary_tags(self):
+        body = (
+            "<DETAILS><SUMMARY>Files selected for processing: 2</SUMMARY>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
+            "* " + BT + "file-b.py" + BT + "\n</dd></dl></DETAILS>\n"
+            "<DETAILS><SUMMARY>Files skipped from review: 1</SUMMARY>\n"
+            "<dl><dd>\n* file-b.py\n</dd></dl></DETAILS>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            (["file-a.py"], {"file-b.py"}),
+        )
 
     def test_keeps_the_plain_selected_list_when_no_skipped_section_exists(self):
         body = (
@@ -1860,6 +1907,110 @@ class RunPathTests(ManifestTests):
             return gate.run("example/repo", 50, MANIFEST_PATH, self.config, self.trusted_base, "token")
         finally:
             gate.GitHub = real_github
+
+    def _partial_direct_candidate_with_shard(self, shard_paths, *, app_comment=False):
+        changed = ["src/A.java", "src/B.java"]
+        candidate_base = {
+            path: (path + "-base", "100644", "blob") for path in changed
+        }
+        candidate_head = {
+            path: (path + "-head", "100644", "blob") for path in changed
+        }
+        candidate_head[MANIFEST_PATH] = ("manifest-blob", "100644", "blob")
+        current_main = dict(candidate_base)
+        current_main[".github/workflows/coderabbit-gate.yml"] = (
+            "gate-blob", "100644", "blob")
+        shard_head = dict(current_main)
+        shard_head.update({
+            path: (path + "-head", "100644", "blob") for path in shard_paths
+        })
+        candidate_pull = {
+            "state": "open",
+            "base": {"sha": self.trusted_base, "ref": "main"},
+            "head": {"sha": "head-A", "ref": "review-candidate",
+                     "repo": {"full_name": "example/repo"}},
+            "user": {"login": "pull-author"},
+        }
+        shard_pull = {
+            "state": "open",
+            "base": {"sha": self.trusted_base, "ref": "main"},
+            "head": {"sha": "shard-head-A", "ref": "review-shard",
+                     "repo": {"full_name": "example/repo"}},
+            "user": {"login": "review-branch-owner"},
+        }
+        direct_review = {
+            "id": 90, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T11:00:00Z",
+            "body": (
+                "<details><summary>Files selected for processing: 2</summary>\n"
+                "<dl><dd>\n* " + BT2 + "src/A.java" + BT2 + "\n"
+                "* " + BT2 + "src/B.java" + BT2 + "\n</dd></dl></details>\n"
+                "<details><summary>Files skipped from review as they are similar to previous changes: 1</summary>\n"
+                "<dl><dd>\n* src/B.java\n</dd></dl></details>"
+            ),
+        }
+        shard_review = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "shard-head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T10:02:00Z",
+            "body": "" if app_comment else shard_review_body(shard_paths),
+        }
+        comments = {}
+        if app_comment:
+            body = (
+                "<!-- coderabbit-ai-generated:v1 -->\n\n"
+                "Reviewing files that changed from the base of the PR and between "
+                + self.trusted_base + " and shard-head-A.\n\n"
+                + shard_review_body(shard_paths)
+            )
+            comments = {51: [{
+                "id": 901,
+                "node_id": "IC_shard_review_declaration",
+                "user": {"login": gate.BOT},
+                "performed_via_github_app": {"slug": "coderabbitai"},
+                "body": body,
+                "created_at": "2026-12-12T10:01:00Z",
+                "updated_at": "2026-12-12T10:01:00Z",
+                "html_url": "https://github.com/example/repo/pull/51#issuecomment-901",
+            }]}
+        manifest = {
+            "schemaVersion": 1, "maxFilesPerReview": 100,
+            "reviewShards": [{"prNumber": 51, "reviewId": 9, "role": "review"}],
+            "alternativeCoverage": [],
+        }
+        return self.client(
+            pulls={50: candidate_pull, 51: shard_pull},
+            files={
+                50: [{"filename": path} for path in changed] + [{"filename": MANIFEST_PATH}],
+                51: [{"filename": path} for path in shard_paths],
+            },
+            reviews={50: [direct_review], 51: [shard_review]},
+            trees={
+                "mb-small": candidate_base,
+                self.trusted_base: current_main,
+                "head-A": candidate_head,
+                "shard-head-A": shard_head,
+            },
+            manifests={(MANIFEST_PATH, "head-A"): manifest},
+            merge_bases={
+                (self.trusted_base, "head-A"): "mb-small",
+                (self.trusted_base, "shard-head-A"): self.trusted_base,
+            },
+            comments=comments,
+        )
+
+    def test_partial_direct_coverage_combines_with_non_overlapping_shard_app_declaration(self):
+        client = self._partial_direct_candidate_with_shard(
+            ["src/B.java"], app_comment=True)
+        self.assertIsNone(self.run_gate(client))
+        self.assertIn(("issue_comments", 51), client.calls)
+        self.assertIn(("comment_editors", ("IC_shard_review_declaration",)), client.calls)
+
+    def test_partial_direct_coverage_rejects_overlapping_shard_paths(self):
+        client = self._partial_direct_candidate_with_shard(
+            ["src/A.java", "src/B.java"])
+        with self.assertRaisesRegex(
+                gate.GateError, "overlapping CodeRabbit review evidence"):
+            self.run_gate(client)
 
     def test_all_candidate_files_skipped_directly_fall_back_to_exact_manifest_shard_coverage(self):
         changed = ["src/A.java", "src/B.java"]
