@@ -19,10 +19,17 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>Official basis (cached verbatim sources under
  * {@code scripts/prod-design-docs/src-verify/}):
  * <ul>
- * <li>Spring Boot 4.1 reference, "Running Behind a Front-end Proxy Server":
- * "If this is not enough, Spring Framework provides a ForwardedHeaderFilter
- * for the servlet stack … You can use them in your application by setting
- * {@code server.forward-headers-strategy} to FRAMEWORK."</li>
+ * <li>Spring Boot 4.2 release notes, "Forwarded Headers": "Forwarded
+ * header configuration properties have been unified beneath
+ * {@code server.request.header.forwarded}." and
+ * "{@code server.forward-headers-strategy} has been deprecated in
+ * favor of {@code server.request.header.forwarded.strategy}. Its values
+ * are {@code web-server} (formerly {@code native}), {@code framework},
+ * and {@code none}." — plus "Setting both properties will fail
+ * startup.", which is why the 2026-12-21 Boot 4.2.1 platform wave
+ * migrated the deprecated key away in the same PR rather than leaving
+ * it half-set. The X-Forwarded-* naming contract is pinned by
+ * {@code ForwardedHeaderFilterBehaviorTest}.</li>
  * <li>Spring Security 7.1.1 reference (features/exploits/http): forwarded
  * headers must only be applied when a <em>trusted</em> edge proxy strips
  * client-supplied values — hence dev/test/base profiles must leave the
@@ -49,8 +56,14 @@ class ForwardHeadersProdConfigTest {
 
     @Test
     void prodProfileEnablesFrameworkStrategyAndDisablesTomcatContextRootRedirect() throws Exception {
+        // Boot 4.2 unified key (the deprecated server.forward-headers-strategy
+        // migrated away 2026-12-21; setting both fails startup per the 4.2
+        // release notes — hence this also asserts the old key is GONE).
+        assertThat(property("application-prod.yml", "server.request.header.forwarded.strategy"))
+                .isEqualTo("framework");
         assertThat(property("application-prod.yml", "server.forward-headers-strategy"))
-                .isEqualTo("FRAMEWORK");
+                .as("the deprecated key must be fully migrated away (setting both fails startup)")
+                .isNull();
         assertThat(property("application-prod.yml", "server.tomcat.redirect-context-root"))
                 .isEqualTo("false");
     }
@@ -60,7 +73,7 @@ class ForwardHeadersProdConfigTest {
         // Trust boundary: only prod runs behind a trusted TLS-terminating proxy
         // that strips client-supplied Forwarded / X-Forwarded-* values.
         for (String yml : new String[] { "application.yml", "application-dev.yml", "application-test.yml" }) {
-            assertThat(property(yml, "server.forward-headers-strategy"))
+            assertThat(property(yml, "server.request.header.forwarded.strategy"))
                     .as("%s must not enable forwarded-header processing", yml)
                     .isNull();
         }

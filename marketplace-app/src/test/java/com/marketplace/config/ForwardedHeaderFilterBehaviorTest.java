@@ -94,6 +94,55 @@ class ForwardedHeaderFilterBehaviorTest {
         assertThat(downstream.getServerPort()).isEqualTo(8080);
     }
 
+    @Test
+    void standardForwardedHeaderAloneIsNotHonoredByTheXForwardedStyleFilter() throws Exception {
+        // The Boot 4.2 platform wave narrows the contract DELIBERATELY to
+        // X-Forwarded-* (the de-facto style the Railway proxy sends).
+        // Spring Framework 7.1 requires choosing one style — the
+        // dual-acceptance no-arg constructor is deprecated for removal —
+        // and Tomcat "supports neither rfc-7239 nor use-prefix" (Boot 4.2
+        // release notes), so an RFC 7239-only proxy was never a posture
+        // this Tomcat deployment could hold anyway. A standard "Forwarded"
+        // header alone must therefore leave the request untouched: this
+        // pins the narrowed contract as executable documentation (the 4.1
+        // doc comment used to promise RFC 7239 support the framework no
+        // longer accepts).
+        MockHttpServletRequest request = requestFromProxy();
+        request.addHeader("Forwarded", "for=203.0.113.7;proto=https;host=marketplace.example.org:443");
+
+        HttpServletRequest downstream = filterAndCapture(request);
+
+        assertThat(downstream.getScheme()).isEqualTo("http");
+        assertThat(downstream.isSecure()).isFalse();
+        assertThat(downstream.getServerName()).isEqualTo("10.10.10.10");
+        assertThat(downstream.getServerPort()).isEqualTo(8080);
+    }
+
+    @Test
+    void forwardedPrefixStaysInertByDefault() throws Exception {
+        // No regression from the 4.1 line: X-Forwarded-Prefix handling has
+        // been default-off since Framework 6.1.29 (setUseForwardedPrefix),
+        // and Boot 4.2's unified property model keeps it off
+        // (server.request.header.forwarded.use-prefix defaults false —
+        // measured from ServletWebServerConfiguration's isUsePrefix() read
+        // on the Boot 4.2.1 bytecode). A proxy sending X-Forwarded-Prefix
+        // alongside the X-Forwarded-* identity headers must have the
+        // prefix header consumed like the others while the request path
+        // keeps its container value (this deployment serves from the root;
+        // the proxy strips no path prefix).
+        MockHttpServletRequest request = requestFromProxy();
+        request.addHeader("X-Forwarded-Proto", "https");
+        request.addHeader("X-Forwarded-Host", "marketplace.example.org");
+        request.addHeader("X-Forwarded-Prefix", "/edge");
+
+        HttpServletRequest downstream = filterAndCapture(request);
+
+        assertThat(downstream.getScheme()).isEqualTo("https");
+        assertThat(downstream.getServerName()).isEqualTo("marketplace.example.org");
+        // consumed with the rest of the forwarded set, never applied as a prefix
+        assertThat(downstream.getHeader("X-Forwarded-Prefix")).isNull();
+    }
+
     private static MockHttpServletRequest requestFromProxy() {
         // The container-side view before forwarded-header processing: the
         // proxy terminates TLS and rewrites Host, so the raw request is plain
