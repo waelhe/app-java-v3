@@ -641,7 +641,7 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
                 final_shard_review.get("body", ""), with_skipped=True)
             need(
                 final_selected == shard["selected_files"]
-                and final_skipped == set(shard["skipped_files"]),
+                and final_skipped == set(shard.get("skipped_files", [])),
                 f"shard PR #{shard_number} processed-file declaration changed while verifying coverage",
             )
         else:
@@ -663,7 +663,7 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
                 refreshed_comment is not None
                 and refreshed_comment.get("id") == shard_app_declaration["comment_id"]
                 and refreshed_declaration[0] == shard["selected_files"]
-                and refreshed_declaration[1] == set(shard["skipped_files"]),
+                and refreshed_declaration[1] == set(shard.get("skipped_files", [])),
                 f"shard PR #{shard_number} CodeRabbit App declaration changed while verifying coverage",
             )
 
@@ -699,7 +699,7 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             refreshed_comment is not None
             and refreshed_comment.get("id") == app_declaration["comment_id"]
             and refreshed_declaration[0] == app_declaration["selected"]
-            and refreshed_declaration[1] == set(app_declaration["skipped"]),
+            and refreshed_declaration[1] == set(app_declaration.get("skipped", [])),
             "CodeRabbit App declaration changed while verifying coverage; re-run this gate",
         )
 
@@ -723,7 +723,7 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
     # evidence read before the final live PR read, so an edit after a review
     # cannot be hidden by a stable PR head or activity timestamp.
     if app_declaration is not None:
-        refreshed_comment, refreshed_selected = declaring_bot_comment(
+        refreshed_comment, refreshed_declaration = declaring_bot_comment(
             client,
             client.issue_comments(number),
             final_reviews,
@@ -731,11 +731,13 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             BOT,
             head_pushed_at=app_declaration["head_pushed_at"],
             expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
         )
         need(
             refreshed_comment is not None
             and refreshed_comment.get("id") == app_declaration["comment_id"]
-            and refreshed_selected == app_declaration["selected"],
+            and refreshed_declaration[0] == app_declaration["selected"]
+            and refreshed_declaration[1] == set(app_declaration.get("skipped", [])),
             "CodeRabbit App declaration changed after final review-history read; re-run this gate",
         )
 
@@ -1633,11 +1635,12 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     # Preserve valid direct-review evidence when skipped paths are completed
     # through the trusted manifest. The same overlap guard applies to all
     # candidate, shard, and alternative evidence.
-    add_reviewed_paths(
-        reviewed,
-        direct & obligation,
-        f"candidate {declaration_source} {review['id']}",
-    )
+    if direct:
+        add_reviewed_paths(
+            reviewed,
+            direct & obligation,
+            "candidate direct review",
+        )
     shard_review_items = []
     for shard in manifest["reviewShards"]:
         number_for_shard = shard["prNumber"]

@@ -1475,7 +1475,7 @@ class FinalCandidateStateTests(unittest.TestCase):
             "comment_id": 77,
             "selected": ["src/A.java"],
         }
-        with patch.object(gate, "declaring_bot_comment", return_value=(comment, ["src/A.java"])):
+        with patch.object(gate, "declaring_bot_comment", return_value=(comment, (["src/A.java"], set()))):
             with self.assertRaisesRegex(gate.GateError, "closed while verifying coverage"):
                 gate.verify_final_candidate_state(
                     Client(), 50, candidate, [bot_review], True,
@@ -1533,7 +1533,7 @@ class FinalCandidateStateTests(unittest.TestCase):
 
         with patch.object(
                 gate, "declaring_bot_comment",
-                return_value=(comment, ["src/A.java"])):
+                return_value=(comment, (["src/A.java"], set()))):
             with self.assertRaisesRegex(
                     gate.GateError,
                     "latest CodeRabbit review changed after the final App declaration read"):
@@ -1608,7 +1608,7 @@ class FinalCandidateStateTests(unittest.TestCase):
 
         with patch.object(
                 gate, "declaring_bot_comment",
-                return_value=(comment, ["src/A.java"])):
+                return_value=(comment, (["src/A.java"], set()))):
             with self.assertRaisesRegex(
                     gate.GateError,
                     "latest CodeRabbit review changed after the final App declaration read"):
@@ -1660,7 +1660,7 @@ class FinalCandidateStateTests(unittest.TestCase):
 
         with patch.object(
                 gate, "declaring_bot_comment",
-                return_value=(comment, ["src/A.java"])):
+                return_value=(comment, (["src/A.java"], set()))):
             gate.verify_final_candidate_state(
                 Client(), 50, candidate, [bot_review], True,
                 app_declaration=app_declaration)
