@@ -180,14 +180,14 @@ jobs:
           . ./maven-central-retry.sh
           run_maven_with_central_429_retry /tmp/prefetch-surefire-junit-platform.log \
             ./mvnw -UA org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get \
-            -Dartifact=org.apache.maven.surefire:surefire-junit-platform:3.5.6:jar \
+            -Dartifact=org.apache.maven.surefire:surefire-junit-platform:3.6.1:jar \
             -Dtransitive=true --batch-mode
           # Failsafe also resolves the launcher directly at the JUnit Platform
           # version selected by the current dependency graph. Prefetch it
           # explicitly so parallel shards do not race Maven Central for its POM.
           run_maven_with_central_429_retry /tmp/prefetch-junit-platform-launcher.log \
             ./mvnw -UA org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get \
-            -Dartifact=org.junit.platform:junit-platform-launcher:6.0.3:jar \
+            -Dartifact=org.junit.platform:junit-platform-launcher:6.1.3:jar \
             -Dtransitive=true --batch-mode
 
       # Per-file existence gate: upload-artifact's if-no-files-found: error

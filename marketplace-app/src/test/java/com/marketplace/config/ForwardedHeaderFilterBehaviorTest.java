@@ -139,7 +139,11 @@ class ForwardedHeaderFilterBehaviorTest {
 
         assertThat(downstream.getScheme()).isEqualTo("https");
         assertThat(downstream.getServerName()).isEqualTo("marketplace.example.org");
-        // consumed with the rest of the forwarded set, never applied as a prefix
+        // the prefix was never APPLIED either: the request path keeps its
+        // container value (this deployment serves from the root)
+        assertThat(downstream.getRequestURI()).isEqualTo("/login");
+        assertThat(downstream.getContextPath()).isEmpty();
+        // consumed with the rest of the forwarded set, never re-exposed
         assertThat(downstream.getHeader("X-Forwarded-Prefix")).isNull();
     }
 
