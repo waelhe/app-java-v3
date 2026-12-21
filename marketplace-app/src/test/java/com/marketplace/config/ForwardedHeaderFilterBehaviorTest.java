@@ -10,9 +10,9 @@ import org.springframework.web.filter.ForwardedHeaderFilter;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Pins the wire-level mechanism that
- * {@code server.forward-headers-strategy=FRAMEWORK} activates in production
- * (profile gate: {@code ForwardHeadersProdConfigTest}).
+ * Pins the wire-level mechanism the production forwarded-header strategy
+ * activates ({@code server.request.header.forwarded.strategy=framework} —
+ * the Boot 4.2 unified key; profile gate: {@code ForwardHeadersProdConfigTest}).
  *
  * <p>Spring Boot {@code ServletWebServerConfiguration#forwardedHeaderFilter}
  * registers exactly this filter class for REQUEST/ASYNC/ERROR dispatches at
