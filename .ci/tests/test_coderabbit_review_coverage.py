@@ -146,6 +146,51 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(gate.processed_files(body), ["file-a.py", "file-b.json"])
 
 
+
+    def test_malformed_skipped_header_cannot_consume_text_after_summary(self):
+        body = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
+            "* " + BT + "file-b.json" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes 1</summary>\n"
+            "<dl><dd>\nA later note: 1\n</dd></dl></details>\n"
+            "<details><summary>Follow-up: 1</summary>\n</details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "skipped-file section is present but malformed"):
+            gate.processed_files(body)
+
+    def test_plain_prose_mention_of_skipped_phrase_is_not_a_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<p>The parser validates Files skipped from review declarations when present.</p>"
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_rejects_multiple_skipped_sections_even_when_first_is_empty(self):
+        body = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
+            "* " + BT + "file-b.json" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 0</summary>\n"
+            "<dl><dd>\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1</summary>\n"
+            "<dl><dd>\n* file-b.json\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "appears more than once"):
+            gate.processed_files(body)
+
+    def test_rejects_unterminated_skipped_summary(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "unterminated summary"):
+            gate.processed_files(body)
+
+
 class ReviewTests(unittest.TestCase):
     def setUp(self):
         self.review = {"id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
