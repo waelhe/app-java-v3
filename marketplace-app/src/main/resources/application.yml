@@ -192,10 +192,7 @@ spring:
 
   security:
     oauth2:
-      authorization  # Railway's public edge documents X-Real-IP as the client remote IP.
-  # The prod-only RailwayClientIpFilter reads this header after forwarded-header
-  # handling and validates a single IP literal; non-prod remains on socket peer.
-server:
+      authorizationserver:
         issuer: ${AUTH_SERVER_ISSUER:http://localhost:8080}
 
   http:
@@ -366,6 +363,9 @@ dgs:
       graphqlobservation:
         enabled: true
 
+# Railway's public edge documents X-Real-IP as the client remote IP.
+# The prod-only RailwayClientIpFilter reads this header after forwarded-header
+# handling and validates a single IP literal; non-prod remains on socket peer.
 server:
   # PORT is the injected platform variable (Railway: "Railway will inject a PORT
   # environment variable that your application should listen on" — docs.railway.com,
