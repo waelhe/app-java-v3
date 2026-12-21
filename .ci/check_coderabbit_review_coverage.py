@@ -416,36 +416,32 @@ def processed_files(body):
     # Inspect summary headers only: prose that merely mentions the phrase is
     # not a skipped-file declaration. Keep the count inside that same summary
     # so malformed headers cannot consume text from later sections.
-    summaries = list(re.finditer(
-        r"<summary\b[^>]*>(.*?)</summary\s*>", body, re.I | re.S
-    ))
-
-    def summary_text(summary):
-        without_tags = re.sub(r"<[^>]*>", "", summary.group(1))
-        return " ".join(unescape(without_tags).split())
-
-    skipped_headers = [
-        (summary, summary_text(summary))
-        for summary in summaries
-        if re.match(r"^Files\s+skipped\s+from\s+review\b", summary_text(summary), re.I)
-    ]
-
-    # Inspect every summary opening independently. A later closed summary
-    # must not hide an earlier or later unterminated skipped-file header.
+    # Parse every <summary> opening separately. A malformed earlier summary
+    # must never consume the closing tag (or the title) of a later summary.
     summary_openings = list(re.finditer(r"<summary\b[^>]*>", body, re.I))
+    skipped_headers = []
     for index, opening in enumerate(summary_openings):
         next_open = (summary_openings[index + 1].start()
                      if index + 1 < len(summary_openings) else len(body))
         segment = body[opening.end():next_open]
         details_close = re.search(r"</details\s*>", segment, re.I)
         boundary = opening.end() + details_close.start() if details_close else next_open
-        closing = re.search(r"</summary\s*>", body[opening.end():boundary], re.I)
-        if closing is not None:
+        before_boundary = body[opening.end():boundary]
+        closing = re.search(r"</summary\s*>", before_boundary, re.I)
+        if closing is None:
+            partial_text = " ".join(unescape(re.sub(r"<[^>]*>", "", before_boundary)).split())
+            need(not re.match(r"^Files\s+skipped\s+from\s+review\b", partial_text, re.I),
+                 "CodeRabbit skipped-file section is present but malformed (unterminated summary)")
             continue
-        partial = body[opening.end():boundary]
-        partial_text = " ".join(unescape(re.sub(r"<[^>]*>", "", partial)).split())
-        need(not re.match(r"^Files\s+skipped\s+from\s+review\b", partial_text, re.I),
-             "CodeRabbit skipped-file section is present but malformed (unterminated summary)")
+
+        summary_content = before_boundary[:closing.start()]
+        header = " ".join(unescape(re.sub(r"<[^>]*>", "", summary_content)).split())
+        if re.match(r"^Files\s+skipped\s+from\s+review\b", header, re.I):
+            skipped_headers.append({
+                "start": opening.start(),
+                "end": opening.end() + closing.end(),
+                "header": header,
+            })
 
     if not skipped_headers:
         # Absence is different from malformed evidence. After checking every
@@ -456,7 +452,8 @@ def processed_files(body):
     need(len(skipped_headers) == 1,
          "CodeRabbit skipped-file section appears more than once; refusing ambiguous coverage")
 
-    summary, header = skipped_headers[0]
+    summary = skipped_headers[0]
+    header = summary["header"]
     count_match = re.fullmatch(
         r"Files\s+skipped\s+from\s+review\b[^:]*:\s*(\d+)",
         header, re.I,
@@ -465,7 +462,7 @@ def processed_files(body):
          "CodeRabbit skipped-file section is present but malformed (unparseable count or structure)")
     skipped_expected = int(count_match.group(1))
 
-    details_start = body.rfind("<details", 0, summary.start())
+    details_start = body.rfind("<details", 0, summary["start"])
     need(details_start >= 0, "CodeRabbit skipped-file summary is not inside a details section")
     depth = 0
     details_end = None
@@ -478,11 +475,11 @@ def processed_files(body):
         if depth == 0:
             details_end = details_start + tag.start()
             break
-    need(details_end is not None and details_end >= summary.end(),
+    need(details_end is not None and details_end >= summary["end"],
          "CodeRabbit skipped-file section is present but malformed (unterminated details section)")
 
     skipped = []
-    for line in body[summary.end():details_end].splitlines():
+    for line in body[summary["end"]:details_end].splitlines():
         found = re.match(r"^\s*[*-]\s+(.+?)\s*$", line)
         if found:
             skipped.append(found.group(1).strip().strip(chr(96)))

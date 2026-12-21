@@ -215,6 +215,19 @@ class ParserTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "unterminated summary"):
             gate.processed_files(body)
 
+    def test_unclosed_notes_summary_does_not_swallow_following_skipped_sections(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 0</summary>\n"
+            "<dl><dd>\n</dd></dl></details>\n"
+            "<details><summary>Notes</details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "appears more than once"):
+            gate.processed_files(body)
+
     def test_all_selected_files_skipped_returns_empty_direct_coverage(self):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
