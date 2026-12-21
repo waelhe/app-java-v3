@@ -71,10 +71,18 @@ class ForwardHeadersProdConfigTest {
     @Test
     void nonProdProfilesLeaveStrategyUnsetSoForwardedHeadersAreIgnored() throws Exception {
         // Trust boundary: only prod runs behind a trusted TLS-terminating proxy
-        // that strips client-supplied Forwarded / X-Forwarded-* values.
+        // that strips client-supplied Forwarded / X-Forwarded-* values. BOTH
+        // keys must be absent: Boot 4.2 still accepts the deprecated
+        // server.forward-headers-strategy standalone (it only fails when both
+        // are set), so a base/dev/test profile re-introducing the old key
+        // would silently re-enable forwarded processing — the round-3 review
+        // caught this guard checking the unified key only.
         for (String yml : new String[] { "application.yml", "application-dev.yml", "application-test.yml" }) {
             assertThat(property(yml, "server.request.header.forwarded.strategy"))
                     .as("%s must not enable forwarded-header processing", yml)
+                    .isNull();
+            assertThat(property(yml, "server.forward-headers-strategy"))
+                    .as("%s must not enable forwarded-header processing through the deprecated key either", yml)
                     .isNull();
         }
     }

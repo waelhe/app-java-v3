@@ -5,7 +5,7 @@ import org.springaicommunity.typesafe.TypeSafeClient;
 import org.springaicommunity.typesafe.autoconfigure.TypeSafeAutoConfiguration;
 import org.springaicommunity.typesafe.toolsearch.JevToolIndex;
 import org.springframework.ai.chat.client.advisor.ToolCallingAdvisor;
-import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.client.advisor.api.MemoryAdvisor;
 import org.springframework.ai.chat.client.advisor.toolsearch.autoconfigure.ToolSearchAdvisorProperties;
 import org.springframework.ai.session.advisor.SessionMemoryAdvisor;
 import org.springframework.ai.chat.client.advisor.toolsearch.ToolSearchToolCallingAdvisor;
@@ -43,15 +43,14 @@ class TypeSafeToolSearchAutoConfigurationTest {
     }
 
     @Test
-    @SuppressWarnings("removal")
-    // Spring AI 2.1.1 (the 2026-12-20 platform wave) deprecates the ChatMemory
-    // interface @Deprecated(since="2.1.0", forRemoval=true) — but
-    // CONVERSATION_ID ("chat_memory_conversation_id") remains the ONLY
-    // canonical definition of the conversation identity constant, the new
-    // MessageWindowChatMemory still implements the same interface, and the
-    // spring-ai-session advisor this assertion binds to still resolves
-    // against it. The reference is deliberate; revisit when Spring AI
-    // publishes the replacement constant.
+    // Spring AI 2.1.1 deprecates the ChatMemory interface for removal, but
+    // the conversation identity constant is PUBLISHED on the replacement
+    // surface: MemoryAdvisor.CONVERSATION_ID ("chat_memory_conversation_id"
+    // — measured from the official spring-ai-client-chat 2.1.1 jar via
+    // javap, non-deprecated). The CodeRabbit round-3 review caught the
+    // earlier comment wrongly claiming the replacement constant was not
+    // published yet; the assertion now binds to the published constant and
+    // the removal-suppression is gone with the deprecated reference.
     void usesJevToolIndexThroughSpringAIsOfficialAutoConfiguredAdvisorBuilder() {
         contextRunner
                 .withPropertyValues(
@@ -64,7 +63,7 @@ class TypeSafeToolSearchAutoConfigurationTest {
                     // Use Spring AI's managed default so the tool index shares the same
                     // conversation identity as SessionMemoryAdvisor without a local override.
                     assertThat(context.getBean(ToolSearchAdvisorProperties.class).getSessionIdKeyName())
-                            .isEqualTo(ChatMemory.CONVERSATION_ID)
+                            .isEqualTo(MemoryAdvisor.CONVERSATION_ID)
                             .isEqualTo(SessionMemoryAdvisor.SESSION_ID_CONTEXT_KEY);
                     assertThat(context).hasSingleBean(ToolCallingAdvisor.Builder.class);
                     assertThat(context.getBean(ToolCallingAdvisor.Builder.class))
