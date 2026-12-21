@@ -1418,6 +1418,10 @@ class FinalCandidateStateTests(unittest.TestCase):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
 
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
             def reviews(self, number):
                 calls.append(("reviews", number))
                 return [shard_review] if number == 51 else [candidate_review]
@@ -1459,6 +1463,10 @@ class FinalCandidateStateTests(unittest.TestCase):
             def pull(self, number):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
 
             def reviews(self, number):
                 calls.append(("reviews", number))
