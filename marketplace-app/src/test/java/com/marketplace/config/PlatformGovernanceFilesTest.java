@@ -234,7 +234,10 @@ class PlatformGovernanceFilesTest {
         assertThat(wf).as("the reactor stays SNAPSHOT on main — release version is set in-job")
                 .contains("versions-maven-plugin");
         assertThat(wf).as("CI already ran the full suite on this commit")
-                .contains("-DskipTests deploy");
+                // -DskipITs joins -DskipTests since the Boot 4.2.1 wave (the
+                // parent's maven-failsafe 3.6.1 no longer honors skipTests for
+                // the *IntegrationTest goals; deploy runs the full lifecycle).
+                .contains("-DskipTests -DskipITs deploy");
         assertThat(wf).as("settings.xml server id must match distributionManagement")
                 .contains("server-id: github");
         assertThat(wf).as("git-commit-id is bound at build time — needs full history")
@@ -654,7 +657,10 @@ class PlatformGovernanceFilesTest {
                 .contains("rewrite-maven-plugin:${OPENREWRITE_MAVEN_PLUGIN_VERSION}:discover")
                 .contains("Install Maven reactor before Rewrite dry-run")
                 .contains("rewrite-maven-plugin:${OPENREWRITE_MAVEN_PLUGIN_VERSION}:dryRunNoFork")
-                .contains("-DskipTests -Popenrewrite install")
+                // -DskipITs joins -DskipTests since the Boot 4.2.1 wave: the
+                // parent's maven-failsafe 3.6.1 no longer honors skipTests for
+                // the *IntegrationTest goals (3.5.6 did).
+                .contains("-DskipTests -DskipITs -Popenrewrite install")
                 .contains("org.openrewrite.java.dependencies.UpgradeDependencyVersion")
                 .contains("The external recipe packs were not loaded on the Rewrite Maven plugin classpath.")
                 .contains("org.openrewrite.java.spring.boot3.UpgradeSpringBoot_3_5")

@@ -161,7 +161,12 @@ class MavenCentralRetryTests(unittest.TestCase):
         step = workflow[start:end]
         self.assertIn(". ./maven-central-retry.sh", step)
         self.assertIn("run_maven_with_central_429_retry /tmp/install-reactor.log", step)
-        self.assertIn("./mvnw install -DskipTests --batch-mode", step)
+        # -DskipITs joins -DskipTests since the Boot 4.2.1 platform wave: the
+        # parent's maven-failsafe 3.6.1 no longer honors skipTests for the
+        # *IntegrationTest goals (3.5.6 did), so a bare skipTests leaves a
+        # partial jacoco .exec behind and fails the reactor's 0.70 coverage
+        # gate in this no-test compile step.
+        self.assertIn("./mvnw install -DskipTests -DskipITs --batch-mode", step)
 
     def test_dockerfile_uses_the_same_retry_helper(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
