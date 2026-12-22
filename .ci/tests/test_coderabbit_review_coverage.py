@@ -1946,16 +1946,16 @@ BT2 = chr(96)
 
 
 def shard_review_body(paths, skipped=()):
-    lines = "\\n".join("* " + BT2 + p + BT2 for p in paths)
+    lines = "\n".join("* " + BT2 + p + BT2 for p in paths)
     selected = ("<details><summary><strong>Files selected for processing: "
-                + str(len(paths)) + "</strong></summary>\\n<dl><dd>\\n"
-                + lines + "\\n</dd></dl></details>")
+                + str(len(paths)) + "</strong></summary>\n<dl><dd>\n"
+                + lines + "\n</dd></dl></details>")
     if not skipped:
         return selected
-    skipped_lines = "\\n".join("* " + path for path in skipped)
-    return (selected + "\\n<details><summary>Files skipped from review: "
-            + str(len(skipped)) + "</summary>\\n<dl><dd>\\n"
-            + skipped_lines + "\\n</dd></dl></details>")
+    skipped_lines = "\n".join("* " + path for path in skipped)
+    return (selected + "\n<details><summary>Files skipped from review: "
+            + str(len(skipped)) + "</summary>\n<dl><dd>\n"
+            + skipped_lines + "\n</dd></dl></details>")
 
 
 class RunPathTests(ManifestTests):
@@ -2144,12 +2144,12 @@ class RunPathTests(ManifestTests):
     def test_candidate_skipped_path_must_belong_to_the_candidate_diff(self):
         client = self._partial_direct_candidate_with_shard(["src/B.java"])
         client._reviews[50][0]["body"] = (
-            "<details><summary>Files selected for processing: 3</summary>\\n"
-            "<dl><dd>\\n* " + BT2 + "src/A.java" + BT2 + "\\n"
-            "* " + BT2 + "src/B.java" + BT2 + "\\n"
-            "* " + BT2 + "ghost.java" + BT2 + "\\n</dd></dl></details>\\n"
-            "<details><summary>Files skipped from review: 2</summary>\\n"
-            "<dl><dd>\\n* src/B.java\\n* ghost.java\\n</dd></dl></details>"
+            "<details><summary>Files selected for processing: 3</summary>\n"
+            "<dl><dd>\n* " + BT2 + "src/A.java" + BT2 + "\n"
+            "* " + BT2 + "src/B.java" + BT2 + "\n"
+            "* " + BT2 + "ghost.java" + BT2 + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review: 2</summary>\n"
+            "<dl><dd>\n* src/B.java\n* ghost.java\n</dd></dl></details>"
         )
         with self.assertRaisesRegex(
                 gate.GateError, "candidate CodeRabbit declaration lists paths outside its diff"):
