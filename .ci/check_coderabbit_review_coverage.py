@@ -1639,9 +1639,17 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         need(review is not None,
              "no CodeRabbit review on the current candidate head declares its processed-file list "
              "(a bare empty-bodied approval is not coverage evidence)")
-        need(len(selected) <= MAX_FILES,
-             f"candidate CodeRabbit declaration lists {len(selected)} processed files, exceeding the 100-file cap; "
+        declared_candidate_files = set(selected) | set(skipped)
+        need(len(declared_candidate_files) <= MAX_FILES,
+             f"candidate CodeRabbit declaration lists {len(declared_candidate_files)} files, exceeding the 100-file cap; "
              "an empty direct list must be covered by the trusted manifest/shard path")
+        declared_candidate_paths = expand_reviewed_paths(
+            declared_candidate_files, set(), candidate_by_name)
+        need(declared_candidate_paths <= set(candidate_changes),
+             "candidate CodeRabbit declaration lists paths outside its diff: "
+             f"{sorted(declared_candidate_paths-set(candidate_changes))}")
+        # Validate every declared path, including skipped ones, but count only
+        # files that CodeRabbit actually processed as direct-review evidence.
         direct.update(expand_reviewed_paths(selected, skipped, candidate_by_name))
         need(direct <= set(candidate_changes),
              f"candidate CodeRabbit review lists paths outside its diff: {sorted(direct-set(candidate_changes))}")
@@ -1736,7 +1744,9 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
                 "skipped": sorted(skipped_files),
             }
 
-        need(0 < len(selected_files) <= MAX_FILES, "a CodeRabbit shard exceeded 100 files")
+        declared_shard_files = set(selected_files) | set(skipped_files)
+        need(0 < len(selected_files) <= MAX_FILES and len(declared_shard_files) <= MAX_FILES,
+             "a CodeRabbit shard must process at least one file and declare no more than 100 files")
         shard_review_items.append({
             "pr_number": number_for_shard,
             "head_sha": shard_head,
@@ -1754,7 +1764,11 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         records = client.files(number_for_shard)
         names, expanded, by_name = fileset(records)
         need(0 < len(records) <= MAX_FILES, f"shard PR #{number_for_shard} exceeds 100 files")
-        need(set(selected_files) == names, f"CodeRabbit did not process every file in shard PR #{number_for_shard}")
+        declared_shard_paths = expand_reviewed_paths(
+            declared_shard_files, set(), by_name)
+        need(declared_shard_paths == expanded,
+             f"CodeRabbit declaration does not match the complete REST file list and rename diff "
+             f"in shard PR #{number_for_shard}")
         # The shard's REST file list is computed against the shard's own
         # merge base (three-dot compare), not the candidate's. When main moved
         # after the candidate base, a shard cut from the current main tip

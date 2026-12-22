@@ -1945,10 +1945,17 @@ MANIFEST_PATH = "docs/governance/campaign/release/coderabbit-review-coverage.jso
 BT2 = chr(96)
 
 
-def shard_review_body(paths):
-    lines = "\n".join("* " + BT2 + p + BT2 for p in paths)
-    return ("<details><summary><strong>Files selected for processing: "
-            + str(len(paths)) + "</strong></summary>\n<dl><dd>\n" + lines + "\n</dd></dl></details>")
+def shard_review_body(paths, skipped=()):
+    lines = "\\n".join("* " + BT2 + p + BT2 for p in paths)
+    selected = ("<details><summary><strong>Files selected for processing: "
+                + str(len(paths)) + "</strong></summary>\\n<dl><dd>\\n"
+                + lines + "\\n</dd></dl></details>")
+    if not skipped:
+        return selected
+    skipped_lines = "\\n".join("* " + path for path in skipped)
+    return (selected + "\\n<details><summary>Files skipped from review: "
+            + str(len(skipped)) + "</summary>\\n<dl><dd>\\n"
+            + skipped_lines + "\\n</dd></dl></details>")
 
 
 class RunPathTests(ManifestTests):
@@ -2030,7 +2037,7 @@ class RunPathTests(ManifestTests):
         finally:
             gate.GitHub = real_github
 
-    def _partial_direct_candidate_with_shard(self, shard_paths, *, app_comment=False):
+    def _partial_direct_candidate_with_shard(self, shard_paths, *, app_comment=False, shard_skipped=()):
         changed = ["src/A.java", "src/B.java"]
         candidate_base = {
             path: (path + "-base", "100644", "blob") for path in changed
@@ -2074,7 +2081,7 @@ class RunPathTests(ManifestTests):
         shard_review = {
             "id": 9, "user": {"login": gate.BOT}, "commit_id": "shard-head-A",
             "state": "APPROVED", "submitted_at": "2026-12-12T10:02:00Z",
-            "body": "" if app_comment else shard_review_body(shard_paths),
+            "body": "" if app_comment else shard_review_body(shard_paths, shard_skipped),
         }
         comments = {}
         if app_comment:
@@ -2082,7 +2089,7 @@ class RunPathTests(ManifestTests):
                 "<!-- coderabbit-ai-generated:v1 -->\n\n"
                 "Reviewing files that changed from the base of the PR and between "
                 + self.trusted_base + " and shard-head-A.\n\n"
-                + shard_review_body(shard_paths)
+                + shard_review_body(shard_paths, shard_skipped)
             )
             comments = {51: [{
                 "id": 901,
@@ -2133,6 +2140,36 @@ class RunPathTests(ManifestTests):
         with self.assertRaisesRegex(
                 gate.GateError, "overlapping CodeRabbit review evidence"):
             self.run_gate(client)
+
+    def test_candidate_skipped_path_must_belong_to_the_candidate_diff(self):
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        client._reviews[50][0]["body"] = (
+            "<details><summary>Files selected for processing: 3</summary>\\n"
+            "<dl><dd>\\n* " + BT2 + "src/A.java" + BT2 + "\\n"
+            "* " + BT2 + "src/B.java" + BT2 + "\\n"
+            "* " + BT2 + "ghost.java" + BT2 + "\\n</dd></dl></details>\\n"
+            "<details><summary>Files skipped from review: 2</summary>\\n"
+            "<dl><dd>\\n* src/B.java\\n* ghost.java\\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(
+                gate.GateError, "candidate CodeRabbit declaration lists paths outside its diff"):
+            self.run_gate(client)
+
+    def test_shard_skipped_path_must_belong_to_the_complete_shard_diff(self):
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        client._reviews[51][0]["body"] = shard_review_body(
+            ["src/B.java", "ghost.java"], ["ghost.java"])
+        with self.assertRaisesRegex(
+                gate.GateError, "does not match the complete REST file list"):
+            self.run_gate(client)
+
+    def test_shard_skipped_file_can_be_covered_by_direct_review(self):
+        # The candidate directly reviews A and skips B. The shard reviews B
+        # and skips A. Only B is counted from the shard; A remains covered by
+        # the direct review, with no false overlap.
+        client = self._partial_direct_candidate_with_shard(
+            ["src/A.java", "src/B.java"], shard_skipped=["src/A.java"])
+        self.assertIsNone(self.run_gate(client))
 
     def test_all_candidate_files_skipped_directly_fall_back_to_exact_manifest_shard_coverage(self):
         changed = ["src/A.java", "src/B.java"]
