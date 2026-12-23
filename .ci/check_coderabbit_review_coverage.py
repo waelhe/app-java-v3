@@ -646,9 +646,9 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
     branch activity are checked next. If an App comment supplied any part of
     the declaration, its REST/GraphQL snapshot is re-read immediately before
     the final candidate review-history query. After validating the verdict
-    and manual approvals, exact branch activity (when applicable) and the
-    candidate PR are checked again. The final PR read is the last remote
-    request before PASS.
+    and manual approvals, the candidate PR is checked again, then App-backed
+    shard PR identities and branch activity are revalidated as the final
+    remote evidence before PASS.
     """
     for shard in shard_review_items or []:
         shard_number = shard["pr_number"]
