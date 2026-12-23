@@ -1,0 +1,214 @@
+# Container image CVE scan — roadmap G-ENG-1's last open item ("فحص صور الحاوية
+# (Trivy)"; download/airbnb-level-gap-analysis.md §3): gitleaks, OpenAPI compat,
+# JaCoCo, Testcontainers, Dependabot and the k6 load baseline were all closed by
+# earlier layers; container-image scanning was the remaining zero.
+#
+# What this gate scans: the REAL production artifact. Railway builds this repo's
+# Dockerfile (Dockerfile @ /Dockerfile — serviceManifest, PROJECT_MAP Railway
+# section), so the scan builds the same multi-stage recipe (Maven package ->
+# jarmode=tools layers -> AOT training -> runtime) and scans the resulting
+# image. Trivy's image mode covers BOTH vulnerability surfaces in one pass:
+#   - os:     the eclipse-temurin:25-jre-alpine (alpine 3.24) packages
+#   - library: the Java dependencies inside the layered jars (Maven surface)
+# The fs-mode pom scan cannot see OS packages; the base-image-only scan cannot
+# see app jars — only the built image sees both, which is what production runs.
+#
+# Gate policy: fail the check on any HIGH/CRITICAL finding that HAS a fix
+# (ignore-unfixed: true — the official basic-usage recipe of the action README,
+# saved: scripts/cve-gate-docs/trivy-action-readme.md@v0.36.0). Fixable
+# severities are actionable by a version bump; unfixed ones are recorded in the
+# SARIF step below but cannot be acted on, so they do not block merges.
+#
+# The version bump for the OS surface is implemented at image build time:
+# the runtime stage of the Dockerfile runs `apk upgrade --no-cache` against
+# the v3.24 stable branch (the base image's /etc/apk/repositories, measured
+# live 2026-09-09), so an alpine fix published for the branch lands in the
+# image that BUILDS IT FRESH. Freshness is not automatic, though: under a
+# Docker layer cache that RUN is replayed rather than re-executed (the
+# measured 2026-09-24 incident, written out at the build step below), so
+# this gate builds with no-cache + pull and Railway builds rely on the
+# Dockerfile's documented date-token lever. That mechanism closed the first
+# two gate failures it caught: the alpine libexpat pair CVE-2026-76956/
+# CVE-2026-76957 (2.8.3-r0 -> 2.8.4-r0, fork run 34343664520 2026-09-09 —
+# new Trivy DB entries matched the same pinned image, the documented
+# no-code-change case) and, via the same upgrade line, CVE-2026-14456
+# (openssl 3.5.7-r0 -> 3.5.8-r0 — whose time-bounded ignore entry was
+# removed in the same batch, so .trivyignore.yaml is now empty by design:
+# entries are reserved for findings with NO fix published for the branch
+# yet, each time-bounded: expired_at enforced by trivy itself — verified
+# live against v0.74.0 both directions on 2026-09-06: past date => finding
+# returns, future date => silenced; the classic .trivyignore text format
+# does NOT enforce expiry, hence the yaml form — trivy docs/guide/
+# configuration/filtering.md, saved copy:
+# scripts/cve-gate-docs/trivy-filtering-docs.md).
+#
+# The layer that introduced this gate also fixed the defect it caught:
+# tomcat-embed-core 11.0.24 shipped three CRITICAL auth bypasses (root pom
+# <tomcat.version>11.0.25</tomcat.version> override, official evidence in
+# scripts/cve-gate-docs/tomcat-security-changelog.html — "2026-08-18 Fixed in
+# Apache Tomcat 11.0.25", all three "Affects: 11.0.0-M1 to 11.0.24").
+#
+# Schedule: CVEs appear without code changes (new DB entries match the same
+# pinned image), so main is rescanned weekly — same pattern as CodeQL's
+# cron (offset minute to avoid clustering). A failing scheduled run is the
+# visible signal until the OTEL/MAIL alerting gates (roadmap A1) are opened.
+#
+# Guard-pinned by PlatformGovernanceFilesTest
+# (containerScanWorkflowPinsTheCveGate / containerScanIgnoresAreBoundedEntries).
+name: Container Scan
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, feat/product-variants ]
+  pull_request:
+    # Parallel plan §4.1: the four gates run on pull_request for the wave's
+    # integrative PRs. The official GitHub docs are explicit that the
+    # pull_request branches filter matches the PR's BASE branch ("only run on
+    # pull requests that target specific branches" — Events that trigger
+    # workflows), so each part's stacked base was listed here to gate its
+    # pushes during the flow. Both stacked waves have since merged — #510
+    # the foundation, #517 track-b part 1 — so both entries retired with
+    # their waves (the inertness the comment itself documents). Additive
+    # only: PRs targeting main and push events are unaffected; the
+    # remaining open PRs target main directly and gate through the
+    # pull_request event.
+    # The #540 review split's stacked base rode the same §4.1 mechanism
+    # (#541 slice 1 -> main, #540 slice 2 -> discovery/wave-part1 — the
+    # CodeRabbit free-plan 100-file review limit's documented remedy). Both
+    # slices have since merged, so the entry retired with its wave (the
+    # same inertness the precedent documents above).
+    # The #544/#545/#543 stacked wave rode the same §4.1 mechanism:
+    # the stacked bases were listed while the wave was in flight and
+    # retired with it in the post-merge truth-sync (the documented
+    # #540/#541 precedent's own inertness rule). #545 merged (2026-10-12)
+    # and #543 re-targeted main directly, so the phase-7 entry retired
+    # with its wave here: no open PR carries that branch as its base any
+    # longer, and PRs targeting main gate through the pull_request event
+    # exactly as before (the filter entry is inert weight otherwise —
+    # the same inertness the precedents above document).
+    # GraphQL DGS wave (2026-10-16): #585/#584/#586 all merged and
+    # published; the stacked base (feat/graphql-p0-bounded-foundation)
+    # is a deleted branch, so the entry retired with the wave in the
+    # post-merge truth-sync exactly as its own comment prescribed —
+    # inert weight otherwise. PRs targeting main gate through the
+    # pull_request event as before.
+        # Temporary stacked Saleor PR target pattern; retire after #677-#681 are reconciled.
+    branches: [ main, feat/saleor-commerce-product-keyset-pagination, 'feat/saleor-*' ]
+  schedule:
+    - cron: '43 5 * * 1'
+
+
+# One test round per ref: a newer push supersedes the older round and
+# cancels it in place (GitHub's documented concurrency discipline — the
+# 2026-10-11 measured flood: an iterating sibling branch's pushes parked
+# ~75 superseded runs in the queue while the account's 20-runner ceiling
+# starved every live gate). The merge ruleset reads the LATEST head's
+# check-runs, so only superseded rounds are ever cancelled — never the
+# round a gate is waiting on.
+concurrency:
+  # CodeRabbit's final round on the #544 slice: the event TYPE rides the
+  # group key — a workflow_dispatch run and a push run on the same ref are
+  # DIFFERENT gates (the deploy gate reads push results; a manual dispatch
+  # must never cancel an in-flight push check, and a scheduled sweep must
+  # never cancel either). Cancellation stays exactly where it belongs:
+  # between older and newer runs of the SAME event type on the same ref.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  scan:
+    name: Container Image Scan (Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # BuildKit is required by the Dockerfile (RUN --mount=type=cache for the
+      # .m2 cache — Railway's officially supported format). build-push-action
+      # always drives BuildKit; load: true puts the image into the runner's
+      # docker daemon for the trivy scan below (trivy-action's default
+      # docker-host is unix://var/run/docker.sock). The image is never pushed.
+      #
+      # no-cache + pull (official inputs, docker/build-push-action README:
+      # "no-cache — Do not use cache when building the image (default false)",
+      # "pull — Always attempt to pull all referenced images (default false)"):
+      # WITHOUT them this gate certified a stale OS surface. Docker's cache
+      # rule (docs.docker.com/build/cache/optimize) — "a layer is reused from
+      # the build cache if the instruction and the files it depends on hasn't
+      # changed since it was previously built" — made the runtime stage's
+      # `apk upgrade --no-cache` a cache hit: --no-cache there is an APK flag
+      # (fresh index), not a Docker one, so with the parent layers unchanged
+      # the RUN was replayed and the OS packages froze at build time. Measured
+      # 2026-09-24: expat 2.8.5-r0 was already published in the v3.24 index
+      # (APKINDEX t:1790203100 = 2026-09-23T22:37Z) while the 18:50Z scan
+      # still reported 2.8.4-r0; changing the Dockerfile date token re-ran the
+      # upgrade and the gate went green. `no-cache-filters` would be the
+      # surgical form, but the runtime stage is unnamed — no-cache is the only
+      # lever for the shipped layer. Cost: the trainer stage's Maven package
+      # and AOT training re-run on every scan — the cold .m2 price the
+      # 45-minute timeout was budgeted for (that mount was never warm across
+      # runs here anyway: Docker docs, build/ci/github-actions/cache, "Cache
+      # mounts" — "BuildKit doesn't preserve cache mounts in the GitHub
+      # Actions cache by default"; it serves Railway builds, where the builder
+      # persists and the mount id embeds the service id). cache-from/cache-to
+      # are removed as dead config: this gate is the repo's only gha-cache
+      # consumer, and with no-cache disabling lookup permanently ("Do not use
+      # cache when building the image"), nothing would ever read what
+      # cache-to exports.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build the production image (the Dockerfile Railway builds)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: app-java-v3:scan
+          no-cache: true
+          pull: true
+
+      # THE GATE — table output in the job log (the diff a failed check shows
+      # on the PR), exit-code 1 turns findings into a required-check failure.
+      - name: CVE gate — HIGH/CRITICAL fixed findings fail the check
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: v0.74.0
+          scan-type: image
+          image-ref: app-java-v3:scan
+          vuln-type: os,library
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          ignore-unfixed: true
+          trivyignores: .trivyignore.yaml
+
+      # The RECORD — SARIF keeps every finding (all severities by default:
+      # "By default SARIF format enforces output of all vulnerabilities
+      # regardless of configured severities" — action README inputs table),
+      # uploaded to the Security tab next to CodeQL's code findings. Runs even
+      # when the gate failed above so the failure is visible with full detail.
+      - name: Record all findings for the Security tab (SARIF, non-blocking)
+        uses: aquasecurity/trivy-action@v0.36.0
+        if: always()
+        with:
+          version: v0.74.0
+          scan-type: image
+          image-ref: app-java-v3:scan
+          vuln-type: os,library
+          scanners: vuln
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: '0'
+          trivyignores: .trivyignore.yaml
+
+      - name: Upload Trivy scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v4
+        if: always()
+        with:
+          sarif_file: trivy-results.sarif
+          category: "/container-image"

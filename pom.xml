@@ -1,0 +1,1503 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>4.1.2</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.marketplace</groupId>
+    <artifactId>marketplace-platform</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+    <name>marketplace-platform</name>
+    <description>Two-sided Marketplace Backend — Multi-module Maven + Spring Boot 4 + Spring Modulith</description>
+
+    <modules>
+        <module>marketplace-shared</module>
+        <module>marketplace-platform-infra</module>
+        <module>marketplace-identity</module>
+        <module>marketplace-catalog</module>
+        <module>marketplace-booking</module>
+        <module>marketplace-payments</module>
+        <module>marketplace-pricing</module>
+        <module>marketplace-reviews</module>
+        <module>marketplace-messaging</module>
+        <module>marketplace-search</module>
+        <module>marketplace-provider</module>
+        <module>marketplace-availability</module>
+        <module>marketplace-notifications</module>
+        <module>marketplace-ledger</module>
+        <module>marketplace-disputes</module>
+        <module>marketplace-media</module>
+        <module>marketplace-geo</module>
+        <module>marketplace-realestate</module>
+        <module>marketplace-community</module>
+        <module>marketplace-institutions</module>
+        <module>marketplace-jobs</module>
+        <module>marketplace-knowledge</module>
+        <module>marketplace-console</module>
+        <module>marketplace-ai</module>
+        <module>marketplace-discovery</module>
+        <!-- A-11 (compliance plan wave C: C.1) — the store's order flow -->
+        <module>marketplace-orders</module>
+        <!-- Platform-owned direct delivery bounded context. -->
+        <module>marketplace-delivery</module>
+        <!-- Stage 8 (plan D-09, ADR-0004) — the lending workflow -->
+        <module>marketplace-lending</module>
+        <module>marketplace-app</module>
+        <module>marketplace-edge</module>
+    </modules>
+
+    <properties>
+        <java.version>25</java.version>
+        <resilience4j.version>2.4.0</resilience4j.version>
+        <!-- S9: aligned with the ArchUnit version spring-modulith-core 2.1.2
+             actually resolves (measured: dependency:tree -Dverbose). The
+             previous 1.5.0 pin ran the archunit-junit5 ENGINE 1.5.0 against
+             the BOM-transitive archunit CORE 1.4.2 — an unsupported mix
+             (junit5 1.5.0 expects core 1.5.0 APIs) that nobody could notice
+             precisely because the JDK guard silently skips the whole surface
+             on newer runtimes. One version everywhere: the framework's own
+             pairing. Bump BOTH together (core via this property is not
+             enough: core comes transitively from modulith-core — an override
+             would recreate the mix; upgrade Modulith itself, which re-pins
+             the pair). -->
+        <archunit.version>1.4.2</archunit.version>
+        <jacoco.version>0.8.15</jacoco.version>
+        <!-- CycloneDX aggregate application SBOM; pinned and reviewed as build tooling. -->
+        <cyclonedx-maven-plugin.version>2.9.3</cyclonedx-maven-plugin.version>
+        <jacoco.coverage.threshold>0.70</jacoco.coverage.threshold>
+        <enforcer.fail>true</enforcer.fail>
+        <!-- springdoc 3.1.1 (2026-10-24, deferred-upgrades plan phase 2b):
+             the security motive — CVE-2026-75838 (XSS in the DOMPurify
+             bundled with swagger-ui; fixed by swagger-ui 5.32.14), five MCP
+             GHSAs (GHSA-6f5m-mhjg-qwxq, GHSA-4v2q-56v7-2cpw,
+             GHSA-m4cg-mhpg-rh2r, GHSA-5f9r-4mc4-qh3c,
+             GHSA-jcgg-59c8-w4wh) which 3.1.1 makes opt-in
+             (springdoc.ai.mcp.enabled defaults to false), and two non-MCP
+             GHSAs (GHSA-rhhx-6j8h-8cvw per-locale OpenAPI cache exhaustion;
+             GHSA-c925-vm88-mpp9 Scalar forwarded headers) fixed by the
+             release itself — the official advisory split, not a blanket
+             MCP claim. The public
+             /v3/api-docs contract generator moves off a two-patch-stale
+             security line. The gate side landed first (the official
+             openapi-diff JSON report). The first CI run of phase 2b
+             (measured 2026-10-24, run 40056551784) falsified the plan's
+             delta classification: the #3351 java.time change (Duration/
+             LocalTime/OffsetTime resolved by swagger-core 2.2.55 with
+             formats time-local/time/duration instead of the forced bare
+             string) is NOT an optional add nor allowlist-documentable —
+             openapi-diff 2.1.7 judged it an incompatible param-change +
+             response-schema break on the availability/rules endpoint,
+             classes the fail-closed gate has no representation for. The
+             resolution is the documented contract pin (same official
+             mechanism springdoc 3.1.0 itself used before #3351 removed
+             it): OpenApiJavaTimeSchemaStabilityConfig restores the three
+             PrimitiveType.customClasses STRING entries, freezing the
+             published contract while the security fixes land — the
+             time-local/time/duration adoption is deferred to a deliberate
+             re-baseline decision (version-policy §6 documents reason/evidence/owner/
+             review date). The 2026-10-07 revert decision is closed by
+             this upgrade. -->
+        <springdoc.version>3.1.1</springdoc.version>
+        <mapstruct.version>1.6.3</mapstruct.version>
+        <!-- Netflix DGS Framework (GraphQL target architecture Phase 2, the
+             DGS adoption — the corrected plan of PR #585): the single
+             GraphQL programming model over its official Spring for GraphQL
+             integration. 12.1.0 is the latest GA measured from Maven
+             Central's maven-metadata.xml (2026-10-16); "DGS 11+ is only
+             compatible with Spring Boot 4 and above" (the framework's own
+             version check, DgsSpringGraphQLEnvironmentPostProcessor) —
+             this project is Boot 4.1.2 (the 4-and-above check still
+             satisfied). The platform BOM (imported below)
+             manages ZERO org.springframework artifacts (measured from
+             graphql-dgs-platform-12.1.0.pom: DGS modules + graphql-java
+             25.0 + java-dataloader 6.0.0 + five non-Spring shared
+             libraries). Measured drift on Boot 4.1.2
+             (spring-boot-dependencies-4.1.2.pom, 2026-10-23): the parent
+             now manages graphql-java.version=25.1 directly (spring-graphql
+             2.0.6) — parent-direct beats the DGS child-import per the
+             measured precedence map, so resolved graphql-java is 25.1
+             while java-dataloader stays 6.0.0 on both sides; 25.1 > 25.0
+             keeps RequireUpperBoundDeps satisfied — a benign one-patch
+             drift, no pin needed. The five shared
+             libraries are NOT identical to the Boot parent's management,
+             and because a child-level BOM import overrides the parent's
+             imported BOMs, CI round 1 (run 38827181251) measured the
+             collisions: reactor-core/reactor-test 3.8.0 vs the Boot
+             reactor-bom 2025.0.7 line 3.8.7 (RequireUpperBoundDeps
+             failure on marketplace-ai), context-propagation 1.2.0 vs the
+             micrometer-bom 1.17.1 line 1.2.1 (same failure), and
+             json-path 3.0.0 vs the Boot-managed 2.10.0 that every
+             module's spring-boot-starter-test classpath resolves (a
+             silent major-version drift). CI rounds 1-2 (runs 38827181251 /
+             38828342440) measured the full picture: the two downward
+             collisions are repaired by the restore pins under the import
+             below (direct child entries beat both child imports and parent
+             imports — the official precedence), org.jetbrains:annotations
+             arrives at two versions inside the DGS train itself (pinned
+             at the highest measured version, the #17b discipline), and
+             json-path is the DGS modules' OWN 3.0.0 major line —
+             deliberately accepted and documented at the #19a block
+             because the DGS runtime requires it; every Spring artifact
+             the DGS tree carries (spring-boot-starter-graphql 4.0.0,
+             spring-graphql 2.0.0, spring-web 7.0.1, kotlin-stdlib
+             2.2.20) resolves to the Boot/house versions the same way —
+             the enforcer's convergence rules stay the authority. -->
+        <dgs.version>12.1.0</dgs.version>
+        <!-- GraphQL DGS CodeGen (target architecture §11 Phase 3): the
+             community Maven adapter io.github.deweyjose:
+             graphqlcodegen-maven-plugin. Netflix publishes its official
+             CodeGen plugin for Gradle only, so this is the conscious
+             tool-source trade-off the corrected plan tracks (§11 Phase 3
+             item 5: pin centrally, inspect the dependency graph, isolate
+             the output, enforce clean-build CI — never calling the
+             adapter official). Version measured from repo1.maven.org
+             maven-metadata.xml (2026-10-16): 3.10.1 is the latest GA —
+             the search API's index lags at 3.5.0. The plugin's own
+             dependency graph (3.10.1 POM, measured) wraps the official
+             com.netflix.graphql.dgs.codegen:graphql-dgs-codegen-core
+             8.6.0 + graphql-java 25.0 — the SAME graphql-java line the
+             runtime chain resolves (Boot 4.1.2 BOM -> spring-graphql
+             2.0.6 -> graphql-java 25.1; the plugin's 25.0 stays inside
+             its own class realm either way) — and all of it stays inside
+             the plugin class realm: a build plugin only, zero runtime
+             dependencies, invisible to the enforcer's project graph. -->
+        <graphql-codegen-plugin.version>3.10.1</graphql-codegen-plugin.version>
+        <instancio.version>6.1.0</instancio.version>
+        <!-- Track-B community tools (parallel execution plan §5.4 — CR-2, the
+             foundation BOM drop): versions for the developer line ONLY, pinned
+             HERE so no module pom ever carries a number (house BOM rule).
+             Measured 2026-10-07 from repo1.maven.org maven-metadata.xml
+             (latest GA releases; the search API's index lagged — the canonical
+             metadata is the measure). No Boot 4.1.1 management for either. -->
+        <bucket4j.version>8.21.0</bucket4j.version>
+        <firebase-admin.version>9.11.0</firebase-admin.version>
+        <spring-ai.version>2.0.2</spring-ai.version>
+        <!-- Community extension: event-sourced, tool-call-safe session history and JDBC repository. -->
+        <spring-ai-session.version>0.10.0</spring-ai-session.version>
+        <!-- Official community extension for TypeSafe AI System One; opt-in via its profile and separate credential. -->
+        <spring-ai-typesafe.version>0.4.0</spring-ai-typesafe.version>
+        <!-- Cloud train for the edge BFF (exception #14): single property,
+             per-artifact versions stay managed by the BOM below. -->
+        <spring-cloud.version>2025.1.4</spring-cloud.version>
+        <!-- Test-only: WireMock (exception #15) — managed by NEITHER Boot 4.1.1 BOM
+             (verified: no wiremock entry in spring-boot-dependencies-4.1.1.pom)
+             NOR Cloud 2025.1.3 BOM (verified absent). Stable 3.x line only
+             (4.x is beta — excluded by the stable-only rule); coordinates are the
+             official wiremock.org "Download and Installation" test-dependency
+             recipe (org.wiremock:wiremock, test scope). -->
+        <wiremock.version>3.13.2</wiremock.version>
+        <!-- Test-only: GreenMail (exception #16) — in-JVM SMTP server, the
+             de-facto mail-testing standard of the Spring ecosystem (pure
+             Java, zero containers). Adopted by the owner's word 2026-10-07
+             (community candidates wave, §5.3 declaration), coordinates per
+             the official GreenMail JUnit 5 recipe (com.icegreen:
+             greenmail-junit5). Not managed by the Boot 4.1.1 BOM (verified:
+             no greenmail entry in spring-boot-dependencies-4.1.1.pom). -->
+        <greenmail.version>2.1.14</greenmail.version>
+        <!-- Test-only: jqwik (exception #17) — property-based testing engine
+             (jqwik user guide: net.jqwik:jqwik), complementing Instancio
+             fixture generation with generated-input invariant checking for
+             money arithmetic (ledger credit/debit/balance). Not managed by
+             the Boot 4.1.1 BOM (verified absent). Stable line only. -->
+        <jqwik.version>1.10.2</jqwik.version>
+        <git-commit-id.version>10.0.1</git-commit-id.version>
+        <!-- Boot managed versions lag behind transitive dep requirements; 3.2.2 → 3.2.3: CVE-2026-91776 + CVE-2026-91777 on tools.jackson.core:jackson-databind (HIGH, fixed in 3.2.3 — the same trivy gate measurement as the Jackson-2 bump); 3.2.3 → 3.2.4: same-line patch, latest stable of the 3.2.x line (Maven Central maven-metadata.xml, 2026-10-23). Boot 4.1.2 manages jackson-bom 3.1.7 (measured from spring-boot-dependencies-4.1.2.pom) — still below this security pin, override stays. -->
+        <jackson.version>3.2.4</jackson.version>
+        <!-- Override: graphql-java — the trivy container gate measured
+             CVE-2026-102554 (HIGH, GHSA-xxph-c9ww-hj94, fixed in guava
+             33.7.2) on the guava 32.1.2-jre copy SHADED inside
+             graphql-java-25.1.jar; the time-bounded .trivyignore.yaml
+             entry for it expired 2026-12-11, returning the finding to the
+             gate (its own removal condition: "Remove when a graphql-java
+             release shades guava >= 33.7.2"). Measured 2026-12-12 from
+             the official Maven Central artifacts
+             (META-INF/maven/com.google.guava/guava/pom.properties inside
+             each downloaded jar): 25.2 and 26.2 both shade guava
+             33.8.0-jre — the removal condition is met. 25.1 → 25.2 is a
+             same-minor-line patch (the documented safe bump class, like
+             the guava/lz4/snappy pins); spring-graphql 2.0.6 declares
+             graphql-java 25.1 (measured from spring-graphql-2.0.6.pom) —
+             a same-line patch stays within its compatibility line, and
+             25.2 > 25.1 keeps RequireUpperBoundDeps satisfied against
+             the Boot 4.1.2 BOM's graphql-java.version=25.1 and the DGS
+             platform BOM's 25.0. The expired ignore entry is REMOVED
+             rather than renewed (the removal condition holds).
+             Governed temporary override #15:
+             owner = Platform maintainers; next review = 2027-01-19.
+             Remove when Boot and DGS BOMs converge on GraphQL Java >= 25.2. -->
+        <graphql-java.version>25.2</graphql-java.version>
+        <!-- kafka-clients' managed lz4-java lags behind the trivy gate's
+             measured CVE: 1.10.1 → 1.11.4 — CVE-2026-106451 on
+             at.yawk.lz4:lz4-java (HIGH, fixed in 1.11.4; the container
+             gate fails on HIGH/CRITICAL *fixed* findings — the same
+             trivy-gate measurement class as the Jackson bump above). -->
+        <lz4-java.version>1.11.4</lz4-java.version>
+        <!-- kafka-clients 4.2.1 (Boot 4.1.1 BOM) managed deps lag behind the
+             measured native-codec CVEs — the same measurement class as the
+             lz4-java override above, both entered the tree with A-14 (the
+             spring-modulith-events-kafka runtime; the Snyk PR gate flagged
+             "1 test has failed" from commit acc7744bf0 onward):
+             - snappy-java 1.1.10.7 → 1.1.10.11: CVE-2026-90559 (OOB write,
+               Snappy.uncompress(ByteBuffer, ByteBuffer)), CVE-2026-93452
+               (buffer overflow, Snappy.compress(ByteBuffer,...)), and
+               CVE-2026-93451 (buffer overflow, typed Snappy.uncompress*Array
+               methods) — all three affect "through 1.1.10.8"; fixed in
+               1.1.10.9 (same-line patch bump to the latest same-line release).
+             - zstd-jni 1.5.6-10 → 1.5.7-22: CVE-2026-89045 (negative length
+               not validated in ZstdInputStreamNoFinalizer, "1.4.8-4 through
+               1.5.7-13"), CVE-2026-87825 (use-after-free, silent corruption/
+               JVM crash), CVE-2026-90560 (buffer overflow, OOB read), and
+               CVE-2026-90852 (ZstdCompressCtx) — fixed in 1.5.7-14+ (same
+               1.5.x line, same native ABI; latest same-line release pinned).
+             Both artifacts are compress-only codecs behind Kafka's producer
+             config — zero API surface reached by application code. -->
+        <snappy-java.version>1.1.10.11</snappy-java.version>
+        <zstd-jni.version>1.5.7-22</zstd-jni.version>
+        <prometheus-client.version>1.10.0</prometheus-client.version>
+        <!-- Override: commons-logging — spring-session-core 4.1.1 (Boot 4.1.1) requires 1.4.0, Boot 4.1.1 BOM manages 1.3.6 (RequireUpperBoundDeps) -->
+        <commons-logging.version>1.4.0</commons-logging.version>
+        <!-- Override: Jackson-2 BOM — swagger-core-jakarta 2.2.55 (springdoc 3.1.1) requires 2.22.1 (measured from swagger-project-2.2.55.pom, 2026-10-24; the 3.1.0-era 2.2.52 chain required 2.22.0), Boot 4.1.1 managed 2.21.5 (RequireUpperBoundDeps); 2.22.2 → 2.22.3: CVE-2026-91776 (TypeDeserializerBase._findDeserializer()) + CVE-2026-91777 (forward-reference completion for @JsonIdentityInfo object IDs) — both HIGH with fixed versions (trivy scan on main 98e619cd, 2026-09-30T20:26Z; the DB entry landed between the PR-head scan [green, 19:50Z] and main's); 2.22.3 → 2.22.4: same-line patch, latest stable of the 2.22.x line (Maven Central maven-metadata.xml, 2026-10-24 — re-measured with the 3.1.1 bump: 2.22.4 is still the line's latest). Boot 4.1.2 manages jackson-2-bom 2.21.7 (measured) — still below both the requirement and the pin, override stays. -->
+        <jackson-2-bom.version>2.22.4</jackson-2-bom.version>
+        <!-- Override REMOVED 2026-10-23 (Boot 4.1.2 platform wave): the removal
+             condition this block used to document has FIRED — measured from
+             spring-boot-dependencies-4.1.2.pom: tomcat.version=11.0.27,
+             which is ≥ the 11.0.26 security pin the override held (the three
+             CRITICAL CVEs of 11.0.24 and the three IMPORTANT CVEs of the
+             11.0.25→11.0.26 line all stay fixed; 11.0.27 adds its own
+             upstream fixes). Tomcat returns to Boot parent management —
+             no house pin, automatic management only (version-policy §6). -->
+        <!-- Override REMOVED 2026-10-23 (Boot 4.1.2 platform wave): removal
+             condition FIRED — measured from spring-boot-dependencies-4.1.2.pom:
+             netty.version=4.2.19.Final ≥ the 4.2.18.Final security pin (the
+             HTTP Request Smuggling CVE-2026-100663 and resource-allocation
+             CVE-2026-100661/100662 ranges all stay closed). Netty returns to
+             Boot parent management — automatic management only
+             (version-policy §6). -->
+        <!-- Override REMOVED 2026-10-23 (Boot 4.1.2 platform wave): removal
+             condition FIRED — measured from spring-boot-dependencies-4.1.2.pom:
+             postgresql.version=42.7.14, exactly the pin's version (the
+             failing-open CVE-2026-107314 and info-reuse CVE-2026-107315
+             both stay closed). The production database driver returns to
+             Boot parent management — automatic management only
+             (version-policy §6). -->
+        <!-- Override: AWS SDK v2 (Exception #10 — Boot does not manage the AWS
+             SDK; consumed only by marketplace-media's S3 presigned channel).
+             2.54.20 -> 2.57.3: the 2026-10-23 platform wave's currency bump
+             to the latest stable line, measured from Maven Central
+             maven-metadata.xml (latest = 2.57.3). Same 2.x major line, the
+             BOM keeps all AWS artifacts on one version, and the consuming
+             surface is unchanged (s3 + url-connection-client, Exception #10).
+             Follow-up review: monthly patch review per version-policy §3. -->
+        <awssdk.version>2.57.3</awssdk.version>
+        <stripe.version>33.4.2</stripe.version>
+        <project.build.outputTimestamp>2026-06-14T08:00:00Z</project.build.outputTimestamp>
+            <!-- OpenRewrite versions are opt-in through -Popenrewrite; application builds remain unchanged.
+             CI resolves the official recipe BOM in an isolated effective POM and checks these
+             explicit Maven-plugin dependency properties against its managed versions. -->
+        <openrewrite.recipe-bom.version>3.41.0</openrewrite.recipe-bom.version>
+        <openrewrite.dry-run.fail-on-results>true</openrewrite.dry-run.fail-on-results>
+        <openrewrite.maven-plugin.version>6.50.0</openrewrite.maven-plugin.version>
+        <!-- Expected release coordinate of the pinned upstream tag (v6.41.0). The
+             tag's own build can publish a different coordinate (e.g. 6.42.0-SNAPSHOT);
+             the source-build probe therefore overrides this property with the
+             coordinate measured from the local build (-Dopenrewrite.spring-recipes.version
+             in openrewrite-catalog.yml) instead of guessing one. -->
+        <openrewrite.spring-recipes.version>6.41.0</openrewrite.spring-recipes.version>
+        <!-- Maven does not apply project dependencyManagement/BOMs to plugin dependencies.
+             Keep recipe-pack versions pinned to the verified rewrite-recipe-bom 3.41.0 catalog. -->
+        <openrewrite.java-dependencies.version>1.64.0</openrewrite.java-dependencies.version>
+        <openrewrite.jackson-recipes.version>1.31.0</openrewrite.jackson-recipes.version>
+        <openrewrite.netty-recipes.version>0.13.2</openrewrite.netty-recipes.version>
+        <openrewrite.openapi-recipes.version>0.35.0</openrewrite.openapi-recipes.version>
+        <openrewrite.third-party-recipes.version>0.49.0</openrewrite.third-party-recipes.version>
+        <openrewrite.all-recipes.version>1.30.2</openrewrite.all-recipes.version>
+</properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <!-- Exception #1: Spring Modulith BOM — Boot does not manage Modulith -->
+            <dependency>
+                <groupId>org.springframework.modulith</groupId>
+                <artifactId>spring-modulith-bom</artifactId>
+                <version>2.1.2</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <!-- Exception #13: Spring AI BOM — Boot does not manage Spring AI
+                 (official Spring project, same category as the Modulith BOM
+                 exception #1 above — NOT one of the three community exceptions).
+                 Reason: provider-neutral chat-client foundation for the new
+                 marketplace-ai capability module (ChatModel/ChatClient plus the
+                 spring.ai.model.chat provider selector).
+                 Compatibility evidence (docs.spring.io/spring-ai, v2.0.2):
+                 "Spring AI 2.0.x supports Spring Boot 4.0.x and 4.1.x."
+                 (reference/getting-started.html); releases publish to Maven
+                 Central with no extra repository
+                 (reference/getting-started.html#artifact-repositories); the
+                 coordinates below are the documented
+                 reference/getting-started.html#dependency-management recipe
+                 (org.springframework.ai:spring-ai-bom, type pom, scope import).
+                 Live proof on this project's account: gemini-3.5-flash-lite
+                 answers 200 (measured 2026-09-17).
+                 Owner: platform maintainers (version-policy §8).
+                 Follow-up review: 2026-12-17 (quarterly minor cadence,
+                 version-policy §3; the Dependabot allow-list covers Boot +
+                 Modulith only, so Spring AI upgrades arrive via this review,
+                 not automation). -->
+            <dependency>
+                <groupId>org.springframework.ai</groupId>
+                <artifactId>spring-ai-bom</artifactId>
+                <version>${spring-ai.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <!-- Community extension #18: published Spring AI Session BOM; v0.10.0 documents
+                 compatibility with Spring AI 2.0.1+ and Spring Boot 4.1.1+. -->
+            <dependency>
+                <groupId>org.springaicommunity</groupId>
+                <artifactId>spring-ai-session-bom</artifactId>
+                <version>${spring-ai-session.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <!-- Official Spring AI Community TypeSafe BOM: versions all published TypeSafe artifacts together. -->
+            <dependency>
+                <groupId>org.springaicommunity</groupId>
+                <artifactId>typesafe-bom</artifactId>
+                <version>${spring-ai-typesafe.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <!-- Exception #3: Resilience4j BOM — Boot BOM does not manage resilience4j-spring-boot4 -->
+            <dependency>
+                <groupId>io.github.resilience4j</groupId>
+                <artifactId>resilience4j-bom</artifactId>
+                <version>${resilience4j.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <!-- Exception #14: Spring Cloud BOM — Boot does not manage Spring Cloud
+                 (official Spring umbrella, same category as Modulith BOM #1 and
+                 Spring AI BOM #13 — NOT a community exception).
+                 Reason: edge BFF foundation for the new marketplace-edge capability
+                 module (Gateway Server MVC TokenRelay + oauth2-client + shared
+                 sessions) serving client-hosting-strategy-plan §4 pattern (1).
+                 Compatibility evidence (spring.io/projects/spring-cloud):
+                 "2025.1.x aka Oakwood → 4.0.x, 4.1.x (Starting with 2025.1.2)";
+                 this project is Boot 4.1.1. Coordinates verified against the
+                 official Initializr output for Boot 4.1.1
+                 (start.spring.io → spring-cloud-starter-gateway-server-webmvc,
+                 spring-cloud-dependencies 2025.1.3, measured 2026-09-20).
+                 PRECEDENCE (Maven first-import-wins; measured 2026-09-20):
+                 this import sits AFTER resilience4j-bom on purpose — the Cloud
+                 train also manages resilience4j artifacts (older line), and the
+                 house BOM must keep precedence or RequireUpperBoundDeps breaks
+                 (resilience4j-micrometer 2.3.0 vs 2.4.0, caught by enforcer).
+                 The Cloud BOM therefore manages ONLY artifacts no house BOM
+                 owns (gateway et al).
+                 Owner: platform maintainers (version-policy §8).
+                 Follow-up review: 2026-12-20 (quarterly minor cadence,
+                 version-policy §3). -->
+            <dependency>
+                <groupId>org.springframework.cloud</groupId>
+                <artifactId>spring-cloud-dependencies</artifactId>
+                <version>${spring-cloud.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+
+            <!-- Exception #19: Netflix DGS platform BOM — Boot does not
+                 manage DGS. The official Spring-for-GraphQL-integrated
+                 GraphQL framework the target architecture selected as the
+                 single programming model (docs/api/graphql-target-
+                 architecture.md §11 Phase 2). Coordinates per the official
+                 getting-started recipe (netflix.github.io/dgs:
+                 com.netflix.graphql.dgs:graphql-dgs-platform-dependencies,
+                 type pom, scope import) which "aligns the versions of the
+                 individual modules and transitive dependencies of the
+                 framework". The BOM manages no Spring artifacts (measured
+                 from graphql-dgs-platform-12.1.0.pom) — Spring versions
+                 stay owned by the Boot parent; the overlapping
+                 graphql-java (25.0) and java-dataloader (6.0.0) entries
+                 are identical to the Boot 4.1.1-resolved chain, so
+                 import precedence has no effect here.
+                 Owner: platform maintainers (version-policy §8).
+                 Follow-up review: 2027-01-16 (quarterly minor cadence,
+                 version-policy §3; the Dependabot allow-list covers Boot +
+                 Modulith only, so DGS upgrades arrive via this review). -->
+            <dependency>
+                <groupId>com.netflix.graphql.dgs</groupId>
+                <artifactId>graphql-dgs-platform-dependencies</artifactId>
+                <version>${dgs.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+
+            <!-- Exception #19a: the DGS-BOM dependency-line repair pins —
+                 the measured convergence story of CI rounds 1-2. The DGS
+                 platform BOM is a child-level import, and a child import
+                 overrides the Boot parent's OWN imported BOMs for
+                 overlapping artifacts (the official Maven precedence);
+                 direct entries here beat both child imports and parent
+                 imports — the same official precedence, the same house
+                 mechanism as the gson/slf4j/checker-qual pins.
+                 Round 1 (run 38827181251, RequireUpperBoundDeps on
+                 marketplace-ai) measured two downward collisions, both
+                 repaired by restoring the Boot line:
+                 - io.projectreactor:reactor-core/reactor-test: the BOM's
+                   3.8.0 lost to the tree's 3.8.7 (Boot reactor-bom
+                   2025.0.7); pinned back to the Boot line. Boot 4.1.2's
+                   reactor-bom 2025.0.8 line is 3.8.8 (measured
+                   2026-10-23) — the pins follow the Boot line.
+                 - io.micrometer:context-propagation: the BOM's 1.2.0 lost
+                   to spring-ai-commons' 1.2.1 (Boot micrometer-bom
+                   1.17.1); pinned back to the Boot line. Boot 4.1.2's
+                   micrometer-bom 1.17.2 still manages 1.2.1 (measured
+                   2026-10-23) — pin unchanged.
+                 Round 2 (run 38828342440) measured two more, one in each
+                 direction:
+                 - org.jetbrains:annotations: the DGS tree itself carries
+                   26.1.0 (graphql-dgs-spring-graphql, graphql-dgs) and
+                   23.0.0 (kotlinx-coroutines-core-jvm 1.10.2) — an
+                   internal convergence conflict inside the DGS train;
+                   pinned at the highest measured version, the #17b
+                   discipline (annotations-only artifact, zero behavioral
+                   surface).
+                 - com.jayway.jsonpath:json-path: the deliberate ACCEPTANCE
+                   of the 3.0.0 major line as a DIRECT pin. Round 3
+                   (run 38828981701) measured the true precedence picture:
+                   Boot's spring-boot-dependencies manages json-path
+                   DIRECTLY at 2.10.0, and a parent's direct entry beats a
+                   child's imported BOM — so the DGS BOM's 3.0.0 management
+                   never applied and the resolved 2.10.0 failed
+                   RequireUpperBoundDeps against the DGS modules' own
+                   json-path:3.0.0 declarations (graphql-dgs-client,
+                   graphql-dgs, graphql-dgs-json-api — all inside
+                   dgs-starter). The DGS starter requires the 3.x line, so
+                   the direct pin below adopts it explicitly (a direct
+                   child entry beats everything) — a MEASURED, DOCUMENTED
+                   major-line adoption for the whole repository's test
+                   classpath (the springdoc 3.1.0 lesson's honest twin: no
+                   SILENT drift — this one is declared here, in the PR
+                   body, and proven by the full test suite in CI).
+                 The remaining two BOM entries (log4j-api / log4j-to-slf4j
+                 2.26.1) are inert either way: Boot manages both DIRECTLY
+                 at 2.25.5 (parent-direct beats the child import), no
+                 current tree path pulls them (the stack is logback +
+                 slf4j; the DGS modules are slf4j), and nothing else
+                 declares them — measured inert, no pin needed.
+                 graphql-java (25.0) and java-dataloader (6.0.0) are
+                 identical on both sides — no pin needed. -->
+            <dependency>
+                <groupId>io.projectreactor</groupId>
+                <artifactId>reactor-core</artifactId>
+                <version>3.8.8</version>
+            </dependency>
+            <dependency>
+                <groupId>io.projectreactor</groupId>
+                <artifactId>reactor-test</artifactId>
+                <version>3.8.8</version>
+            </dependency>
+            <dependency>
+                <groupId>io.micrometer</groupId>
+                <artifactId>context-propagation</artifactId>
+                <version>1.2.1</version>
+            </dependency>
+            <dependency>
+                <groupId>org.jetbrains</groupId>
+                <artifactId>annotations</artifactId>
+                <version>26.1.0</version>
+            </dependency>
+            <!-- The measured precedence map this wave establishes (CI
+                 rounds 1-3): child direct > parent direct > child import
+                 > parent import. The json-path pin is child-direct on
+                 purpose — it is the ONLY level that beats Boot's own
+                 direct 2.10.0 management of the artifact. -->
+            <dependency>
+                <groupId>com.jayway.jsonpath</groupId>
+                <artifactId>json-path</artifactId>
+                <version>3.0.0</version>
+            </dependency>
+            <!-- Exception #15: WireMock test backend for the edge BFF relay IT
+                 (plan Task 4) — managed by neither BOM (evidence in properties
+                 above). Reason: stub the SAS discovery document and the backend
+                 /api/** surface in CI with zero live servers (house rule: no live
+                 infra in unit CI). Test scope only; property above, no other
+                 artifact affected. Owner: platform maintainers (version-policy §8).
+                 Follow-up review: 2026-12-20 (with #14; WireMock 4.x GA watch). -->
+            <!-- Exception #4: ArchUnit — test-only, not managed by Boot -->
+            <dependency>
+                <groupId>com.tngtech.archunit</groupId>
+                <artifactId>archunit-junit5</artifactId>
+                <version>${archunit.version}</version>
+            </dependency>
+            <!-- Exception #16: GreenMail — test-only in-JVM mail server
+                 (property comment above). Consumed by marketplace-platform-infra
+                 for the EmailService real-SMTP test; the upcoming A-04
+                 password-reset journey IT follows the same seam. -->
+            <dependency>
+                <groupId>com.icegreen</groupId>
+                <artifactId>greenmail-junit5</artifactId>
+                <version>${greenmail.version}</version>
+            </dependency>
+            <!-- Exception #17: jqwik — test-only property-based engine
+                 (property comment above). Consumed by marketplace-ledger for
+                 money-arithmetic invariants over generated inputs. -->
+            <dependency>
+                <groupId>net.jqwik</groupId>
+                <artifactId>jqwik</artifactId>
+                <version>${jqwik.version}</version>
+            </dependency>
+            <!-- Override REMOVED 2026-10-23 (Boot 4.1.2 platform wave):
+                 measured from spring-boot-dependencies-4.1.1.pom AND
+                 -4.1.2.pom: commons-lang3.version=3.20.0 on BOTH lines —
+                 identical to the pin the block below used to hold and to
+                 springdoc 3.1.0's own 3.20.0 requirement. The premise that
+                 Boot pins 3.19.0 no longer holds; parent management and the
+                 requirement agree — the redundant child pin is removed,
+                 automatic management only (version-policy §6). -->
+            <!-- Override: Jackson BOM — spring-security-oauth2-authorization-server 7.1.1 requires jackson-databind 3.2.0, Boot 4.1.1 managed 3.1.5; Boot 4.1.2 manages jackson-bom 3.1.7 with Security 7.1.2 (measured 2026-10-23) — still below the 3.2.x requirement line, override stays at 3.2.4 -->
+            <dependency>
+                <groupId>tools.jackson</groupId>
+                <artifactId>jackson-bom</artifactId>
+                <version>${jackson.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <!-- Override: Guava — the Google GenAI SDK tree (Spring AI 2.0.1,
+                 exception #13) requires four guava versions at once
+                 (google-http-client 30.1.1-android, opencensus 29.0-android,
+                 google-auth 33.4.0-android, api-common 33.4.0-jre):
+                 DependencyConvergence + RequireUpperBoundDeps fail without a
+                 single pin (measured 2026-09-17). The 33.4.x-jre line is the
+                 upper bound (above every -android requirement) and the -jre
+                 flavor is the correct one for a server JVM (the -android
+                 flavor strips server-side implementation); 33.4.0-jre →
+                 33.4.8-jre is the same-line patch (Maven Central, 2026-10-07).
+                 33.4.8-jre → 33.6.0-jre: the firebase-admin 9.11.0 tree's
+                 own upper bounds (api-common 2.68.0 / cloud-storage 2.73.0 /
+                 auth-library 1.52.0 request 33.6.0-jre — the 2026-10-11 CI
+                 measured RequireUpperBoundDeps fail with the older pin;
+                 same-line patch, Maven Central). 33.6.0-jre → 33.7.2-jre:
+                 same-major minor bump to the 33.x line's latest stable
+                 (Maven Central maven-metadata.xml, 2026-10-23); guava-parent
+                 33.7.2-jre's own requirements (error_prone_annotations
+                 2.50.0, failureaccess 1.0.3 — measured from its POM) match
+                 or stay below the house pins above, so convergence holds. -->
+            <dependency>
+                <groupId>com.google.guava</groupId>
+                <artifactId>guava</artifactId>
+                <version>33.7.2-jre</version>
+            </dependency>
+            <!-- Override: lz4-java — kafka-clients (spring-kafka, the A-14
+                 dependency set) manages 1.10.1; the container gate measured
+                 CVE-2026-106451 (HIGH, fixed in 1.11.4) on it. Same-line
+                 patch bump, the trivy-gate measurement class the Jackson
+                 bump above documents. -->
+            <dependency>
+                <groupId>at.yawk.lz4</groupId>
+                <artifactId>lz4-java</artifactId>
+                <version>${lz4-java.version}</version>
+            </dependency>
+            <!-- Override: graphql-java — Boot 4.1.2's BOM manages 25.1 and the
+                 DGS platform BOM 25.0; the trivy gate measured the shaded
+                 guava CVE inside 25.1's jar (see the properties block for
+                 the full measurement and Maven Central provenance). Direct
+                 entry beats child imports per the official Maven
+                 precedence — the same house mechanism as the guava/lz4
+                 pins. Same-line patch 25.1 → 25.2. -->
+            <dependency>
+                <groupId>com.graphql-java</groupId>
+                <artifactId>graphql-java</artifactId>
+                <version>${graphql-java.version}</version>
+            </dependency>
+            <!-- Override: snappy-java — kafka-clients 4.2.1 manages 1.1.10.7;
+                 three measured CVEs affect "through 1.1.10.8" (fixed in
+                 1.1.10.9): see the properties block above for the full CVE
+                 register and the A-14/Snyk provenance. Same-line patch bump. -->
+            <dependency>
+                <groupId>org.xerial.snappy</groupId>
+                <artifactId>snappy-java</artifactId>
+                <version>${snappy-java.version}</version>
+            </dependency>
+            <!-- Override: zstd-jni — kafka-clients 4.2.1 manages 1.5.6-10;
+                 four measured CVEs affect "1.4.8-4 through 1.5.7-13" (fixed
+                 in 1.5.7-14): see the properties block above for the full
+                 CVE register and the A-14/Snyk provenance. Same-line bump. -->
+            <dependency>
+                <groupId>com.github.luben</groupId>
+                <artifactId>zstd-jni</artifactId>
+                <version>${zstd-jni.version}</version>
+            </dependency>
+            <!-- Override: error_prone_annotations — annotations-only artifact;
+                 gson 2.13.2 (managed) requires 2.41.0 while the rest of the
+                 Google tree requires 2.36.0 (RequireUpperBoundDeps, measured
+                 2026-09-17). Pin the max; zero behavioral surface.
+                 2.41.0 → 2.50.0: the firebase-admin 9.11.0 tree's own upper
+                 bound (the 2026-10-11 CI measured RequireUpperBoundDeps fail
+                 with the older pin). -->
+            <dependency>
+                <groupId>com.google.errorprone</groupId>
+                <artifactId>error_prone_annotations</artifactId>
+                <version>2.50.0</version>
+            </dependency>
+            <!-- Override: gson — the Boot BOM manages 2.13.2 while the
+                 firebase-admin 9.11.0 tree's google-cloud-storage 2.73.0 line
+                 requests 2.14.0 (the 2026-10-11 CI measured
+                 RequireUpperBoundDeps fail on marketplace-notifications).
+                 Direct management wins over the imported BOM (the official
+                 precedence); same major line, patch-line bump. -->
+            <dependency>
+                <groupId>com.google.code.gson</groupId>
+                <artifactId>gson</artifactId>
+                <version>2.14.0</version>
+            </dependency>
+            <!-- Override REMOVED 2026-10-23 (Boot 4.1.2 platform wave):
+                 measured from spring-boot-dependencies-4.1.2.pom:
+                 slf4j.version=2.0.20 ≥ the firebase-admin 9.11.0 tree's
+                 2.0.19 requirement (the 2026-10-11 convergence fail the
+                 block below used to document) — parent management now
+                 satisfies RequireUpperBoundDeps on its own; the redundant
+                 child pin is removed, automatic management only
+                 (version-policy §6). -->
+            <!-- Override: checker-qual — annotations-only artifact; postgresql
+                 42.7.13 requires 3.55.1 while guava 33.4.x-jre (override
+                 above, exception #13) requires 3.43.0 (DependencyConvergence,
+                 measured 2026-09-17). Pin the max; zero behavioral surface. -->
+            <dependency>
+                <groupId>org.checkerframework</groupId>
+                <artifactId>checker-qual</artifactId>
+                <version>3.55.1</version>
+            </dependency>
+            <!-- Override: okio-jvm — the OTel exporter tree (okhttp-jvm 5.3.2)
+                 requires 3.16.4 while the Google GenAI SDK tree (okhttp 4.12.0,
+                 exception #13) requires 3.6.0 (DependencyConvergence, measured
+                 2026-09-17). Pin the max — okio 3.x is binary-compatible
+                 within the major version; the full suite below confirms. -->
+            <dependency>
+                <groupId>com.squareup.okio</groupId>
+                <artifactId>okio-jvm</artifactId>
+                <version>3.16.4</version>
+            </dependency>
+            <!-- Override: antlr4-runtime — Boot/Hibernate require 4.13.2 while
+                 spring-ai-template-st 2.0.1 (exception #13) requires 4.13.1
+                 (DependencyConvergence, measured 2026-09-17). Pin the max —
+                 the ANTLR4 runtime stays backward-compatible within 4.x. -->
+            <dependency>
+                <groupId>org.antlr</groupId>
+                <artifactId>antlr4-runtime</artifactId>
+                <version>4.13.2</version>
+            </dependency>
+            <!-- Override: Prometheus — micrometer-registry-prometheus 1.17.2 (Boot 4.1.2's micrometer line) requires 1.7.0, Boot 4.1.2 manages 1.7.0; keep 1.10.0 (latest stable of the 1.x line, Maven Central 2026-10-23) for CVE coverage -->
+            <dependency>
+                <groupId>io.prometheus</groupId>
+                <artifactId>prometheus-metrics-core</artifactId>
+                <version>${prometheus-client.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.prometheus</groupId>
+                <artifactId>prometheus-metrics-exposition-formats</artifactId>
+                <version>${prometheus-client.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.prometheus</groupId>
+                <artifactId>prometheus-metrics-tracer-common</artifactId>
+                <version>${prometheus-client.version}</version>
+            </dependency>
+            <!-- Exception #7: springdoc-openapi — community OpenAPI auto-generation.
+                 The ui starter serves the app; the common artifact is the SAME
+                 springdoc train (same groupId + ${springdoc.version}), declared so
+                 library modules can use the @ParameterObject annotation that makes
+                 springdoc render a Pageable as its documented optional page/size/sort
+                 query parameters (org.springdoc.core.converters.models.Pageable,
+                 measured from the 3.1.0 sources jar). It is already in the app's
+                 dependency tree via the ui starter — declaring it in a library
+                 module adds zero new bytes to any final artifact. -->
+            <dependency>
+                <groupId>org.springdoc</groupId>
+                <artifactId>springdoc-openapi-starter-common</artifactId>
+                <version>${springdoc.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.springdoc</groupId>
+                <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+                <version>${springdoc.version}</version>
+            </dependency>
+            <!-- Exception #12: swagger-annotations-jakarta — the OpenAPI annotation
+                 vocabulary (io.swagger.v3.oas.annotations.*) used by the domain
+                 controllers/records for the springdoc-generated public client
+                 contract (feature-expansion roadmap §5 L29-ب). Annotations-only
+                 artifact with zero transitive dependencies; version pinned to the
+                 exact swagger-core-jakarta chain springdoc 3.1.1 resolves
+                 (swagger-api.version=2.2.55 in springdoc-openapi-3.1.1.pom,
+                 measured 2026-10-24; the 3.1.0-era chain was 2.2.52). Runtime
+                 consumption of the annotations stays in marketplace-app (the
+                 springdoc starter reads them from the application context). -->
+            <dependency>
+                <groupId>io.swagger.core.v3</groupId>
+                <artifactId>swagger-annotations-jakarta</artifactId>
+                <version>2.2.55</version>
+            </dependency>
+            <!-- Exception #8: MapStruct — compile-time code generation for Entity↔DTO mapping -->
+            <dependency>
+                <groupId>org.mapstruct</groupId>
+                <artifactId>mapstruct</artifactId>
+                <version>${mapstruct.version}</version>
+            </dependency>
+            <!-- Exception #9: Instancio — test data generation -->
+            <dependency>
+                <groupId>org.instancio</groupId>
+                <artifactId>instancio-junit</artifactId>
+                <version>${instancio.version}</version>
+                <scope>test</scope>
+            </dependency>
+            <!-- Exception #16: Bucket4j — the messaging send-rate limiter (Track-B
+                 unit B-05). Community standard for rate limiting; no official
+             framework alternative (compliance plan §5.3). Managed here per the
+                 CR-2 foundation drop; consumers reference it WITHOUT a version. -->
+            <dependency>
+                <groupId>com.bucket4j</groupId>
+                <artifactId>bucket4j_jdk17-core</artifactId>
+                <version>${bucket4j.version}</version>
+            </dependency>
+            <!-- Exception #17: firebase-admin — the FCM push channel (Track-B unit
+                 B-10). Google's own SDK for the ecosystem — the official client;
+                 no Spring-native equivalent exists (compliance plan §5.3).
+                 Managed here per the CR-2 foundation drop. -->
+            <dependency>
+                <groupId>com.google.firebase</groupId>
+                <artifactId>firebase-admin</artifactId>
+                <version>${firebase-admin.version}</version>
+            </dependency>
+            <!-- Exception #17b: the firebase-admin transitive convergence pins.
+                 The SDK's own tree carries two versions of seven shared google
+                 artifacts (its google-api-client 2.7.2 line vs its
+                 google-cloud-storage 2.73.0 line — the 2026-10-11 CI measured
+                 the enforcer's dependency-convergence rule fail on
+                 marketplace-notifications). Maven's dependencyManagement
+                 precedence (the official mechanism: managed versions win over
+                 transitive mediation) pins each conflicting artifact at the
+                 highest of its two measured versions — the same major line,
+                 backward compatible for both consumers. -->
+            <dependency>
+                <groupId>com.google.oauth-client</groupId>
+                <artifactId>google-oauth-client</artifactId>
+                <version>1.39.0</version>
+            </dependency>
+            <dependency>
+                <groupId>com.google.http-client</groupId>
+                <artifactId>google-http-client</artifactId>
+                <version>2.2.0</version>
+            </dependency>
+            <dependency>
+                <groupId>com.google.http-client</groupId>
+                <artifactId>google-http-client-apache-v2</artifactId>
+                <version>2.2.0</version>
+            </dependency>
+            <dependency>
+                <groupId>com.google.http-client</groupId>
+                <artifactId>google-http-client-gson</artifactId>
+                <version>2.2.0</version>
+            </dependency>
+            <dependency>
+                <groupId>com.google.auth</groupId>
+                <artifactId>google-auth-library-oauth2-http</artifactId>
+                <version>1.52.0</version>
+            </dependency>
+            <dependency>
+                <groupId>com.google.auth</groupId>
+                <artifactId>google-auth-library-credentials</artifactId>
+                <version>1.52.0</version>
+            </dependency>
+            <!-- Exception #17c: the google-genai 1.65.0 tree (spring-ai's
+                 model-google-genai starter, marketplace-ai) carries two
+                 api-common versions — the SDK's own direct 2.45.0 vs its
+                 google-auth-library-oauth2-http 1.52.0's 2.68.0 (the
+                 2026-10-11 CI measured the enforcer's
+                 RequireUpperBoundDeps fail on marketplace-ai). The same
+                 #17b discipline: the managed version wins, pinned at the
+                 highest measured version — the same major line, backward
+                 compatible for both consumers. -->
+            <dependency>
+                <groupId>com.google.api</groupId>
+                <artifactId>api-common</artifactId>
+                <version>2.68.0</version>
+            </dependency>
+            <!-- Exception #17d: the firebase-admin tree's
+                 google-cloud-storage/firestore request opentelemetry-semconv
+                 1.29.0-alpha while spring-boot-starter-opentelemetry's
+                 micrometer-tracing-bridge-otel requests 1.41.1 (the
+                 2026-10-11 LOCAL JDK 25 reactor measured the enforcer's
+                 RequireUpperBoundDeps fail on marketplace-app). The same
+                 #17b discipline: managed at the highest measured version. -->
+            <dependency>
+                <groupId>io.opentelemetry.semconv</groupId>
+                <artifactId>opentelemetry-semconv</artifactId>
+                <version>1.41.1</version>
+            </dependency>
+            <dependency>
+                <groupId>com.google.j2objc</groupId>
+                <artifactId>j2objc-annotations</artifactId>
+                <version>3.1</version>
+            </dependency>
+            <!-- Exception #10: AWS SDK v2 BOM — Boot does not manage the AWS SDK.
+                 Consumed only by marketplace-media (S3-compatible presigned channel,
+                 roadmap B1 / G-PROD-1). Official evidence cached under
+                 scripts/media-doc-verify/: R2 presigned-URL documentation (SDK as the
+                 client, region "auto", endpoint https://<ACCOUNT_ID>.r2.cloudflarestorage.com)
+                 + the S3Presigner javadoc from s3-2.54.13-sources.jar + the official
+                 BOM listing (480 managed artifacts incl. s3 and url-connection-client). -->
+            <dependency>
+                <groupId>software.amazon.awssdk</groupId>
+                <artifactId>bom</artifactId>
+                <version>${awssdk.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <!-- Exception #11: Stripe Java SDK — Boot does not manage the Stripe
+                 SDK. Consumed only by marketplace-payments (the real payment
+                 channel, roadmap B3 / gap G-PROD-3). Official evidence cached
+                 under scripts/psp-doc-verify/: Maven Central metadata (latest
+                 STABLE release 33.4.2; 34.0.0 exists on Central since
+                 2026-10 — a MAJOR line, so per version-policy §3 it is a
+                 planned initiative with a dedicated migration window, NOT
+                 an automatic bump; 33.4.2 stays until that initiative),
+                 the official webhook-signature doc
+                 (constructEvent recipe + DEFAULT_TOLERANCE=300s verified from
+                 the sources jar), and bytecode-verified API surface
+                 (PaymentIntent.create + RequestOptions.setIdempotencyKey,
+                 Webhook.constructEvent, EventDataObjectDeserializer). -->
+            <dependency>
+                <groupId>com.stripe</groupId>
+                <artifactId>stripe-java</artifactId>
+                <version>${stripe.version}</version>
+            </dependency>
+            <!-- Internal modules -->
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-shared</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-platform-infra</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-identity</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-catalog</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-booking</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-payments</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-pricing</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-reviews</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <!-- A-11 (compliance plan wave C: C.1) — the store's order flow. -->
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-orders</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency><groupId>com.marketplace</groupId><artifactId>marketplace-delivery</artifactId><version>${project.version}</version></dependency>
+            <!-- Stage 8 (plan D-09, ADR-0004) — the lending module's managed
+                 version: the aggregating app declares it bare, the management
+                 entry supplies ${project.version} (the house pattern every
+                 internal module rides; the 2026-10-11 CI measured its
+                 absence: "'dependencies.dependency.version' for
+                 com.marketplace:marketplace-lending:jar is missing"). -->
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-lending</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-messaging</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-search</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-provider</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-availability</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-notifications</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-ledger</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-disputes</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-media</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-geo</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-realestate</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-community</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <!-- B-13 wiring: the existing institutions module's managed version entry. -->
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-institutions</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <!-- B-12 wiring (CR): the jobs module's managed version entry -->
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-jobs</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <!-- B-15 wiring (CR): the knowledge module's managed version entry -->
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-knowledge</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <!-- B-16 wiring (CR): the console module's managed version entry -->
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-console</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-ai</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.marketplace</groupId>
+                <artifactId>marketplace-discovery</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <!-- Release channel: GitHub Packages. The server id "github" matches
+         setup-java's server-id in .github/workflows/maven-publish.yml, which
+         writes the authenticated server entry (GITHUB_ACTOR / GITHUB_TOKEN)
+         into settings.xml at release-build time. Inert for normal builds —
+         only `mvn deploy` reads it. Guard-pinned by PlatformGovernanceFilesTest. -->
+    <distributionManagement>
+        <repository>
+            <id>github</id>
+            <name>GitHub Packages</name>
+            <url>https://maven.pkg.github.com/waelhe/app-java-v3</url>
+        </repository>
+    </distributionManagement>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-enforcer-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>enforce-dependency-convergence</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <dependencyConvergence/>
+                                <requireUpperBoundDeps/>
+                                <banDuplicatePomDependencyVersions/>
+                                <requireMavenVersion>
+                                    <version>[3.10,)</version>
+                                </requireMavenVersion>
+                                <requireJavaVersion>
+                                    <version>[21,)</version>
+                                </requireJavaVersion>
+                            </rules>
+                            <fail>${enforcer.fail}</fail>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <!-- Supply-chain inventory: emit one aggregate application SBOM from the root reactor.
+                 Test-scope and per-module duplicate BOMs are intentionally excluded; CI publishes
+                 the root target/bom.json and target/bom.xml as run artifacts. -->
+            <plugin>
+                <groupId>org.cyclonedx</groupId>
+                <artifactId>cyclonedx-maven-plugin</artifactId>
+                <version>${cyclonedx-maven-plugin.version}</version>
+                <inherited>false</inherited>
+                <executions>
+                    <execution>
+                        <id>generate-aggregate-sbom</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>makeAggregateBom</goal>
+                        </goals>
+                    </execution>
+                </executions>
+                <configuration>
+                    <projectType>application</projectType>
+                    <schemaVersion>1.6</schemaVersion>
+                    <includeCompileScope>true</includeCompileScope>
+                    <includeProvidedScope>true</includeProvidedScope>
+                    <includeRuntimeScope>true</includeRuntimeScope>
+                    <includeSystemScope>true</includeSystemScope>
+                    <includeTestScope>false</includeTestScope>
+                    <outputReactorProjects>false</outputReactorProjects>
+                    <outputFormat>all</outputFormat>
+                    <outputName>bom</outputName>
+                    <outputDirectory>${project.build.directory}</outputDirectory>
+                    <skipAttach>true</skipAttach>
+                    <verbose>false</verbose>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.jacoco</groupId>
+                <artifactId>jacoco-maven-plugin</artifactId>
+                <version>${jacoco.version}</version>
+                <configuration>
+                    <excludes>
+                        <exclude>**/*Application.*</exclude>
+                        <exclude>**/*Config.*</exclude>
+                        <exclude>**/*Module.*</exclude>
+                        <exclude>**/*Entity.*</exclude>
+                        <exclude>**/*Spi.*</exclude>
+                        <exclude>**/*Port.*</exclude>
+                        <exclude>**/shared/jpa/**</exclude>
+                        <exclude>**/shared/events/**</exclude>
+                        <exclude>**/*HealthIndicator.*</exclude>
+                        <!-- marketplace-shared: data-only records, constants, simple delegators -->
+                        <exclude>**/shared/api/*Summary.*</exclude>
+                        <exclude>**/shared/api/*Event.*</exclude>
+                        <!-- L41: the export-entry records (the *ExportPort data
+                             shapes — pure carriers, no logic) join the data-only
+                             exclusion category the 05bda28 precedent established.
+                             Root fix for the class, not the instance: the shared
+                             bundle sat at 0.701 measured — one more uncovered
+                             record (this layer's CommunityMembershipExportEntry,
+                             24 instructions) tipped it to 0.68 and failed the
+                             check. Every *ExportEntry record is a carrier by
+                             construction (the ports' own javadocs), so the whole
+                             category rides the exclusion. -->
+                        <exclude>**/shared/api/*ExportEntry.*</exclude>
+                        <exclude>**/shared/api/SearchCriteria.*</exclude>
+                        <exclude>**/shared/api/PaymentIntentDetails.*</exclude>
+                        <exclude>**/shared/api/ListingPriceProvider$*</exclude>
+                        <exclude>**/shared/api/ApiConstants.*</exclude>
+                        <exclude>**/shared/api/SystemSettingKeys.*</exclude>
+                        <exclude>**/shared/api/BadRequestException.*</exclude>
+                        <exclude>**/shared/api/ConflictException.*</exclude>
+                        <exclude>**/shared/api/ResourceNotFoundException.*</exclude>
+                        <exclude>**/shared/api/SystemSettingTypeException.*</exclude>
+                        <exclude>**/shared/api/ProviderNameResolver.*</exclude>
+                        <exclude>**/shared/api/BookingParticipantProvider.*</exclude>
+                        <!-- The reserved-decisions contract wave (ADR-0009/0010/0011):
+                             the relocated dispute enums (pure constants), the
+                             one-method loan party port, the unified search data
+                             record and the verification decision carrier join the
+                             same data-only category (the 05bda28 precedent — root
+                             fix for the class, not the instance; the bundle measured
+                             0.65 against the 0.70 gate with these counted). LoanInfo
+                             stays measured — its requireParty is real logic, covered
+                             by LoanInfoTest (the BookingInfoTest pattern). -->
+                        <exclude>**/shared/api/DisputeResolution.*</exclude>
+                        <exclude>**/shared/api/DisputeSubject.*</exclude>
+                        <exclude>**/shared/api/UnifiedSearchDomain.*</exclude>
+                        <exclude>**/shared/api/UnifiedSearchHit.*</exclude>
+                        <exclude>**/shared/api/LoanPartyProvider.*</exclude>
+                        <!-- marketplace-platform-infra: data-only config, simple delegators, pure interfaces -->
+                        <exclude>**/shared/config/**</exclude>
+                        <exclude>**/shared/email/EmailSendException.*</exclude>
+                        <exclude>**/shared/security/CurrentUserProvider.*</exclude>
+                        <!-- DGS CodeGen output (GraphQL Phase 3): the generated
+                             transport types and constants are build artifacts of
+                             the pinned community adapter, not authored surface —
+                             the generator's own boilerplate (builder/equals/
+                             hashCode/toString) is engine code. Their contract is
+                             asserted where it lives: the schema-shape guard
+                             (GraphQlSchemaCodegenTest), the MapStruct mapping
+                             tests, and the full GraphQL integration suite over
+                             the wire. -->
+                        <exclude>com/marketplace/app/graphql/generated/**</exclude>
+                    </excludes>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>prepare-agent</id>
+                        <goals>
+                            <goal>prepare-agent</goal>
+                        </goals>
+                    </execution>
+                    <execution>
+                        <id>report</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>report</goal>
+                        </goals>
+                    </execution>
+                    <execution>
+                        <id>check</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>check</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <rule>
+                                    <element>BUNDLE</element>
+                                    <limits>
+                                        <limit>
+                                            <counter>INSTRUCTION</counter>
+                                            <value>COVEREDRATIO</value>
+                                            <minimum>${jacoco.coverage.threshold}</minimum>
+                                        </limit>
+                                    </limits>
+                                </rule>
+                            </rules>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- JVM locale determinism (Locale.getDefault() is an
+                      environment input, not code): -Duser.language/country
+                      pin the forked test JVM to en regardless of the OS
+                      locale. Without it an ar_EG box lets locale-sensitive
+                      library code (JDK ResourceBundle candidates, Stripe
+                      SDK String.format HMAC input) diverge from CI. The
+                      @{argLine} late-replacement preserves JaCoCo's
+                      prepare-agent (official JaCoCo+Surefire pattern). -->
+                    <!-- spring.test.context.cache.maxSize: the TestContext
+                      framework's own documented knob (Spring Framework
+                      reference, Context Caching): the default cache of 32
+                      live ApplicationContexts measured ~10GB across this
+                      reactor's 122 integration classes on the 16GB CI
+                      runner — the kernel's OOM killer then takes dockerd
+                      and every Testcontainer dies mid-run (the measured
+                      cascade: Redis event loops terminate, PostgreSQL
+                      refuses 3800+ connections, Kafka cannot start). The
+                      cap bounds the cached-context memory; LRU closes the
+                      least recently used context beyond it. -->
+                    <argLine>-Duser.language=en -Duser.country=US
+                        -Dspring.test.context.cache.maxSize=12 @{argLine}</argLine>
+                    <includes>
+                        <include>**/*Test.java</include>
+                    </includes>
+                    <excludes>
+                        <exclude>**/*IT.java</exclude>
+                        <exclude>**/*IntegrationTest.java</exclude>
+                    </excludes>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <configuration>
+                    <!-- Same JVM locale pin as surefire above: integration
+                      tests fork their own JVMs (Stripe webhook signature
+                      tests verify HMAC over SDK-formatted bytes). -->
+                    <!-- Same context-cache cap as surefire above — the
+                      Integration workflow forks the same heavy contexts
+                      (the measured dockerd cascade hit BOTH workflows). -->
+                    <argLine>-Duser.language=en -Duser.country=US
+                        -Dspring.test.context.cache.maxSize=12 @{argLine}</argLine>
+                    <includes>
+                        <include>**/*IT.java</include>
+                        <include>**/*IntegrationTest.java</include>
+                    </includes>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>run-integration-tests</id>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <failOnWarning>true</failOnWarning>
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>org.mapstruct</groupId>
+                            <artifactId>mapstruct-processor</artifactId>
+                            <version>${mapstruct.version}</version>
+                        </path>
+                    </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>analyze</id>
+                        <goals>
+                            <goal>analyze-only</goal>
+                        </goals>
+                        <configuration>
+                            <failOnWarning>false</failOnWarning>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+    <!-- CI sharded-coverage profile (activated ONLY by -P ci-coverage-merge;
+         never active in a normal local or CI build): the 2026-10-14 app-suite
+         sharding fans marketplace-app's 227 failsafe classes across 8 CI jobs,
+         so the module's JaCoCo execution data arrives as 9 partial *.exec
+         files (8 IT shards + the unit pass). The merge mojo is the plugin's
+         own documented way to combine them (jacoco merge-mojo fileSets —
+         "Merging execution data"); it is bound to the initialize phase so it
+         runs BEFORE the default report/check executions (verify-bound),
+         writing the merged bundle to the default target/jacoco.exec the
+         check already reads. The 0.70 INSTRUCTION gate then enforces the
+         SAME merged bundle the single-job era measured — sharding cannot
+         dilute the gate. The check's documented skip-on-missing-data
+         behavior keeps ordinary builds (no target/shards) untouched. -->
+    <profiles>
+        <profile>
+            <id>ci-coverage-merge</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.jacoco</groupId>
+                        <artifactId>jacoco-maven-plugin</artifactId>
+                        <version>${jacoco.version}</version>
+                        <executions>
+                            <execution>
+                                <id>merge-app-exec-data</id>
+                                <phase>initialize</phase>
+                                <goals>
+                                    <goal>merge</goal>
+                                </goals>
+                                <configuration>
+                                    <fileSets>
+                                        <fileSet>
+                                            <directory>${project.build.directory}/shards</directory>
+                                            <includes>
+                                                <include>*.exec</include>
+                                            </includes>
+                                        </fileSet>
+                                    </fileSets>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+            <!-- OpenRewrite's source-based governance toolchain is deliberately opt-in:
+             ordinary application builds and the production dependency graph do not
+             acquire recipe libraries. Code Genome credentials belong in Maven
+             settings (CI secrets), never in this POM. -->
+        <profile>
+            <id>openrewrite</id>
+            <repositories>
+                <repository>
+                    <id>codegenome</id>
+                    <url>https://artifacts.codegenomeproject.org/maven</url>
+                </repository>
+            </repositories>
+            <pluginRepositories>
+                <pluginRepository>
+                    <id>codegenome</id>
+                    <url>https://artifacts.codegenomeproject.org/maven</url>
+                </pluginRepository>
+            </pluginRepositories>
+            <!-- External recipe packs belong on the Rewrite Maven plugin classpath.
+                 Maven does not apply project dependencyManagement/BOMs to plugin dependencies.
+                 Their versions are explicit properties checked against effective versions from
+                 the official BOM by the isolated audit project before recipe discovery in CI. -->
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.openrewrite.maven</groupId>
+                        <artifactId>rewrite-maven-plugin</artifactId>
+                        <version>${openrewrite.maven-plugin.version}</version>
+                        <dependencies>
+                            <dependency>
+                                <groupId>org.openrewrite.recipe</groupId>
+                                <artifactId>rewrite-java-dependencies</artifactId>
+                                <version>${openrewrite.java-dependencies.version}</version>
+                            </dependency>
+                            <dependency>
+                                <groupId>org.openrewrite.recipe</groupId>
+                                <artifactId>rewrite-jackson</artifactId>
+                                <version>${openrewrite.jackson-recipes.version}</version>
+                            </dependency>
+                            <dependency>
+                                <groupId>org.openrewrite.recipe</groupId>
+                                <artifactId>rewrite-netty</artifactId>
+                                <version>${openrewrite.netty-recipes.version}</version>
+                            </dependency>
+                            <dependency>
+                                <groupId>org.openrewrite.recipe</groupId>
+                                <artifactId>rewrite-openapi</artifactId>
+                                <version>${openrewrite.openapi-recipes.version}</version>
+                            </dependency>
+                        </dependencies>
+                        <configuration>
+                            <activeRecipes>
+                                <recipe>org.openrewrite.java.RemoveUnusedImports</recipe>
+                            </activeRecipes>
+                            <activeStyles>
+                                <style>com.marketplace.OpenRewriteBaselineStyle</style>
+                            </activeStyles>
+                            <failOnInvalidActiveRecipes>true</failOnInvalidActiveRecipes>
+                            <!-- Keep the catalog gate blocking. The auto-apply workflow converges the active
+                                 recipe set before publishing generated Java and fails closed on residual diffs. -->
+                            <failOnDryRunResults>${openrewrite.dry-run.fail-on-results}</failOnDryRunResults>
+                            <exportDatatables>true</exportDatatables>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!-- Optional broad Java catalog. Source-available language parser modules are
+             excluded because this profile is intended to stay within the Java/Maven
+             service's no-subscription boundary. Third-party recipes are isolated in a
+             separate profile because their published dependency graph pulls subscription-
+             restricted recipe packs in the current catalog. -->
+        <!-- Third-party recipes are independently Apache-licensed, but their current
+             published runtime graph includes MSAL-only modules (verified by HTTP 403
+             without a customer entitlement). Keep the pack separate and exclude those
+             modules in the no-subscription profile; run discovery/dry-run to report any
+             composites that need one of the excluded recipe packs. -->
+        <profile>
+            <id>openrewrite-third-party-free-catalog</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.openrewrite.maven</groupId>
+                        <artifactId>rewrite-maven-plugin</artifactId>
+                        <dependencies>
+                            <dependency>
+                                <groupId>org.openrewrite.recipe</groupId>
+                                <artifactId>rewrite-third-party</artifactId>
+                                <version>${openrewrite.third-party-recipes.version}</version>
+                                <exclusions>
+                                    <exclusion><groupId>org.openrewrite.recipe</groupId><artifactId>rewrite-migrate-java</artifactId></exclusion>
+                                    <exclusion><groupId>org.openrewrite.recipe</groupId><artifactId>rewrite-github-actions</artifactId></exclusion>
+                                    <exclusion><groupId>org.openrewrite.recipe</groupId><artifactId>rewrite-static-analysis</artifactId></exclusion>
+                                    <exclusion><groupId>org.openrewrite.recipe</groupId><artifactId>rewrite-joda</artifactId></exclusion>
+                                    <exclusion><groupId>org.openrewrite.recipe</groupId><artifactId>rewrite-jenkins</artifactId></exclusion>
+                                </exclusions>
+                            </dependency>
+                        </dependencies>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <profile>
+            <id>openrewrite-all-catalog</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.openrewrite.maven</groupId>
+                        <artifactId>rewrite-maven-plugin</artifactId>
+                        <dependencies>
+                            <dependency>
+                                <groupId>org.openrewrite.recipe</groupId>
+                                <artifactId>rewrite-all</artifactId>
+                                <version>${openrewrite.all-recipes.version}</version>
+                                <exclusions>
+                                    <exclusion><groupId>org.openrewrite</groupId><artifactId>rewrite-csharp</artifactId></exclusion>
+                                    <exclusion><groupId>org.openrewrite</groupId><artifactId>rewrite-javascript</artifactId></exclusion>
+                                    <exclusion><groupId>org.openrewrite</groupId><artifactId>rewrite-python</artifactId></exclusion>
+                                    <exclusion><groupId>org.openrewrite</groupId><artifactId>rewrite-mainframe</artifactId></exclusion>
+                                </exclusions>
+                            </dependency>
+                        </dependencies>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!-- The Spring recipe set is Moderne Source Available. This profile resolves
+             rewrite-spring from the local Maven repository after the pinned upstream
+             source has been built with scripts/openrewrite/build-spring-recipes.sh; the
+             discovery invocation passes the coordinate the script actually published
+             (the tag's build version can differ from the tag number). It is
+             intentionally not downloaded as a precompiled subscription artifact. -->
+        <profile>
+            <id>openrewrite-spring-source</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.openrewrite.maven</groupId>
+                        <artifactId>rewrite-maven-plugin</artifactId>
+                        <dependencies>
+                            <dependency>
+                                <groupId>org.openrewrite.recipe</groupId>
+                                <artifactId>rewrite-spring</artifactId>
+                                <version>${openrewrite.spring-recipes.version}</version>
+                            </dependency>
+                        </dependencies>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+</project>
