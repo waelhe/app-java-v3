@@ -468,22 +468,77 @@ def mask_closed_markdown_fences(body):
     return "".join(masked)
 
 
+def mask_inline_code_spans(body):
+    """Mask Markdown inline-code spans without changing source offsets.
+
+    Closed block fences have already been masked. If the first remaining
+    block-fence opener is unclosed, the rest of the body deliberately stays
+    visible: an unclosed fence must not hide a real skipped-file declaration.
+    """
+    body = body or ""
+    limit = len(body)
+    offset = 0
+    for line in body.splitlines(keepends=True):
+        opening = re.match(
+            r"^ {0,3}(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$", line)
+        if opening is not None:
+            marker = opening.group(1)[0]
+            if not (marker == chr(96) and chr(96) in opening.group(2)):
+                limit = offset
+                break
+        offset += len(line)
+
+    masked = list(body)
+    index = 0
+    while index < limit:
+        if body[index] != chr(96):
+            index += 1
+            continue
+        run_end = index
+        while run_end < limit and body[run_end] == chr(96):
+            run_end += 1
+        run_length = run_end - index
+        cursor = run_end
+        close_end = None
+        while cursor < limit:
+            next_tick = body.find(chr(96), cursor, limit)
+            if next_tick < 0:
+                break
+            candidate_end = next_tick
+            while candidate_end < limit and body[candidate_end] == chr(96):
+                candidate_end += 1
+            if candidate_end - next_tick == run_length:
+                close_end = candidate_end
+                break
+            cursor = candidate_end
+        if close_end is None:
+            # An unmatched inline delimiter is literal text, not a code span.
+            index = run_end
+            continue
+        for position in range(index, close_end):
+            if body[position] not in "\r\n":
+                masked[position] = " "
+        index = close_end
+    return "".join(masked)
+
+
 def processed_files(body, *, with_skipped=False, pre_masked=False):
     body = body or ""
     scan_body = body if pre_masked else mask_closed_markdown_fences(body)
+    markup_body = mask_inline_code_spans(scan_body)
 
     # Only a real HTML summary title is a declaration. Count sections, not
     # raw phrase occurrences in prose or examples. Each section is bounded by
     # its own summary/details tags so duplicate declarations cannot be hidden.
-    summary_openings = list(re.finditer(r"<summary\b[^>]*>", scan_body, re.I))
+    summary_openings = list(re.finditer(r"<summary\b[^>]*>", markup_body, re.I))
     selected_sections = []
     for index, opening in enumerate(summary_openings):
         next_open = (summary_openings[index + 1].start()
-                     if index + 1 < len(summary_openings) else len(scan_body))
-        segment = scan_body[opening.end():next_open]
+                     if index + 1 < len(summary_openings) else len(markup_body))
+        segment = markup_body[opening.end():next_open]
         details_close = re.search(r"</details\s*>", segment, re.I)
         boundary = opening.end() + details_close.start() if details_close else next_open
-        before_boundary = scan_body[opening.end():boundary]
+        before_boundary = markup_body[opening.end():boundary]
         closing = re.search(r"</summary\s*>", before_boundary, re.I)
         if closing is None:
             partial_text = " ".join(
@@ -526,15 +581,15 @@ def processed_files(body, *, with_skipped=False, pre_masked=False):
     # so malformed headers cannot consume text from later sections.
     # Parse every <summary> opening separately. A malformed earlier summary
     # must never consume the closing tag (or the title) of a later summary.
-    summary_openings = list(re.finditer(r"<summary\b[^>]*>", scan_body, re.I))
+    summary_openings = list(re.finditer(r"<summary\b[^>]*>", markup_body, re.I))
     skipped_headers = []
     for index, opening in enumerate(summary_openings):
         next_open = (summary_openings[index + 1].start()
-                     if index + 1 < len(summary_openings) else len(scan_body))
-        segment = scan_body[opening.end():next_open]
+                     if index + 1 < len(summary_openings) else len(markup_body))
+        segment = markup_body[opening.end():next_open]
         details_close = re.search(r"</details\s*>", segment, re.I)
         boundary = opening.end() + details_close.start() if details_close else next_open
-        before_boundary = scan_body[opening.end():boundary]
+        before_boundary = markup_body[opening.end():boundary]
         closing = re.search(r"</summary\s*>", before_boundary, re.I)
         if closing is None:
             partial_text = " ".join(unescape(re.sub(r"<[^>]*>", "", before_boundary)).split())
@@ -570,10 +625,10 @@ def processed_files(body, *, with_skipped=False, pre_masked=False):
          "CodeRabbit skipped-file section is present but malformed (unparseable count or structure)")
     skipped_expected = int(count_match.group(1))
 
-    details_start = enclosing_details_start(scan_body, summary["start"])
+    details_start = enclosing_details_start(markup_body, summary["start"])
     depth = 0
     details_end = None
-    for tag in re.finditer(r"</?details\b[^>]*>", scan_body[details_start:], re.I | re.S):
+    for tag in re.finditer(r"</?details\b[^>]*>", markup_body[details_start:], re.I | re.S):
         token = tag.group(0)
         if token.startswith("</"):
             depth -= 1
@@ -1002,7 +1057,7 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         final_shard_push = _head_pushed_at(
             client, shard["head_sha"], final_shard)
         need(final_shard_push == declaration["head_pushed_at"],
-             f"shard PR #{shard_number} branch activity changed after final shard review-history read; re-run this gate")
+             f"shard PR #{shard_number} branch activity changed after final shard review-history verification; re-run this gate")
 
     # This is deliberately the final remote request before PASS.
     final_pull = client.pull(number)
@@ -1018,17 +1073,28 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
              == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
          "candidate PR head changed after the final review-history read; re-run this gate")
 
-# The header is matched WITHOUT requiring a numeric count: a body whose
-# header carries an unparseable count (e.g. "Files selected for processing:
-# unknown") is a malformed declaration and must reach ``processed_files``,
-# which fails closed — never be silently skipped in favour of an older
-# declaration on the same head.
-DECLARATION_HEADER = re.compile(r"Files selected for processing:", re.I)
-
-
 def declares_processed_files(body):
-    """Whether a review body opens a real declaration outside closed Markdown fences."""
-    return DECLARATION_HEADER.search(mask_closed_markdown_fences(body or "")) is not None
+    """Detect real selected-file summary headings, including malformed ones.
+
+    Detection uses the same normalized title semantics as processed_files but
+    does not require a colon or numeric count. A malformed newest declaration
+    must be sent to the strict parser and fail closed instead of falling back.
+    """
+    scan_body = mask_inline_code_spans(mask_closed_markdown_fences(body or ""))
+    openings = list(re.finditer(r"<summary\b[^>]*>", scan_body, re.I))
+    for index, opening in enumerate(openings):
+        next_open = (openings[index + 1].start()
+                     if index + 1 < len(openings) else len(scan_body))
+        segment = scan_body[opening.end():next_open]
+        details_close = re.search(r"</details\s*>", segment, re.I)
+        boundary = opening.end() + details_close.start() if details_close else next_open
+        before_boundary = scan_body[opening.end():boundary]
+        closing = re.search(r"</summary\s*>", before_boundary, re.I)
+        title_source = before_boundary[:closing.start()] if closing else before_boundary
+        title = " ".join(unescape(re.sub(r"<[^>]*>", "", title_source)).split())
+        if re.match(r"^Files\s+selected\s+for\s+processing\b", title, re.I):
+            return True
+    return False
 
 
 def declaring_review(reviews, sha, login, states, *, with_skipped=False):
@@ -1132,7 +1198,8 @@ def head_bound_block(body, head_sha):
     # Preserve offsets while masking closed code examples before choosing a
     # review-range block for this head.
     scan_text = mask_closed_markdown_fences(text)
-    ranges = list(REVIEWED_HEAD_RANGE.finditer(scan_text))
+    markup_text = mask_inline_code_spans(scan_text)
+    ranges = list(REVIEWED_HEAD_RANGE.finditer(markup_text))
     matching = [match for match in ranges if match.group(2) == head_sha]
     if not matching:
         return None
@@ -1842,11 +1909,11 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     # No file or executable from the untrusted candidate checkout is used.
     manifest = client.file_json(manifest_path, head_sha, candidate_head_repo)
     validate_manifest(manifest)
-    if len(candidate_by_name) > MAX_FILES:
-        need(bool(manifest["reviewShards"]),
-             "oversized candidate requires at least one independent CodeRabbit review shard")
     validate_alternative_config(alternative_config)
     obligation, gate_metadata = coverage_obligation(candidate_changes, manifest_path)
+    if obligation and not (direct & obligation):
+        need(bool(manifest["reviewShards"]),
+             "candidate with no direct CodeRabbit-reviewed obligation paths requires at least one independent review shard")
     if gate_metadata:
         print(f"Gate metadata excluded from the coverage obligation (inert schema-validated JSON, "
               f"never silently omitted): {', '.join(gate_metadata)}")
@@ -1953,8 +2020,15 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         for path in paths:
             verify_path_content(path, candidate_changes, shard_base, shard_head_tree,
                                 base_tree, head_tree)
+        direct_overlap = {
+            path for path in paths
+            if reviewed.get(path) == "candidate direct review"
+        }
         add_reviewed_paths(
-            reviewed, paths, f"PR #{number_for_shard} review {r['id']}")
+            reviewed,
+            paths - direct_overlap,
+            f"PR #{number_for_shard} review {r['id']}",
+        )
 
     for item in manifest.get("alternativeCoverage", []):
         paths = verify_alternative(item, candidate, candidate_reviews, client, alternative_config)

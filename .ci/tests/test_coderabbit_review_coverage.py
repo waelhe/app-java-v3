@@ -182,6 +182,57 @@ class ParserTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "exactly one processed-file section"):
             gate.processed_files(body)
 
+    def test_inline_code_html_examples_do_not_create_fake_sections(self):
+        body = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
+            "* " + BT + "file-b.py" + BT + "\n</dd></dl></details>\n"
+            "The parser accepts " + BT + "<summary>Files selected for processing: 1</summary>" + BT + ".\n"
+            + BT + "<details><summary>Fake skipped section: 1</summary>" + BT + "\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-b.py\n</dd></dl></details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            (["file-a.py"], {"file-b.py"}),
+        )
+
+    def test_declares_processed_files_ignores_inline_code_only_heading(self):
+        body = (
+            "The parser accepts " + BT
+            + "<summary>Files selected for processing: 1</summary>" + BT + "."
+        )
+        self.assertFalse(gate.declares_processed_files(body))
+
+    def test_declares_processed_files_detects_malformed_heading_without_colon(self):
+        malformed = (
+            "<details><summary>Files selected for processing 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>"
+        )
+        self.assertTrue(gate.declares_processed_files(malformed))
+        with self.assertRaisesRegex(gate.GateError, "unparseable count"):
+            gate.processed_files(malformed)
+
+    def test_declaring_review_does_not_fall_back_after_malformed_heading_without_colon(self):
+        older = {
+            "id": 10, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T10:00:00Z",
+            "body": (
+                "<details><summary>Files selected for processing: 1</summary>\n"
+                "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>"
+            ),
+        }
+        malformed = {
+            "id": 11, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T10:01:00Z",
+            "body": (
+                "<details><summary>Files selected for processing 1</summary>\n"
+                "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>"
+            ),
+        }
+        with self.assertRaisesRegex(gate.GateError, "unparseable count"):
+            gate.declaring_review([older, malformed], "head-A", gate.BOT, {"COMMENTED"})
+
     def test_declares_processed_files_ignores_closed_fenced_examples(self):
         body = (
             "Review summary follows.\n"
@@ -1619,6 +1670,56 @@ class FinalCandidateStateTests(unittest.TestCase):
         # A changed branch activity must fail before any later candidate read.
         self.assertEqual(calls[-1][0], "branch_push_time")
 
+    def test_manifest_rechecks_shard_branch_activity_after_final_shard_verification(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+        push_reads = 0
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                nonlocal push_reads
+                push_reads += 1
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return (app_declaration["head_pushed_at"] if push_reads <= 3
+                        else "2026-12-12T18:42:00Z")
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "branch activity changed after final shard review-history verification"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
+        self.assertEqual(push_reads, 4)
+        self.assertEqual(calls[-1][0], "branch_push_time")
+
     def test_manifest_keeps_final_candidate_pr_read_after_shard_activity(self):
         (candidate, candidate_review, shard_review, shard_pull,
          app_declaration, comment, shard_item) = self.shard_app_state()
@@ -2565,12 +2666,11 @@ class RunPathTests(ManifestTests):
         self.assertIn(("issue_comments", 51), client.calls)
         self.assertIn(("comment_editors", ("IC_shard_review_declaration",)), client.calls)
 
-    def test_partial_direct_coverage_rejects_overlapping_shard_paths(self):
+    def test_partial_direct_coverage_deduplicates_redundant_shard_overlap(self):
         client = self._partial_direct_candidate_with_shard(
             ["src/A.java", "src/B.java"])
-        with self.assertRaisesRegex(
-                gate.GateError, "overlapping CodeRabbit review evidence"):
-            self.run_gate(client)
+        self.assertIsNone(self.run_gate(client))
+        # src/A.java is validated on both exact review heads but counted once.
 
     def test_candidate_skipped_path_must_belong_to_the_candidate_diff(self):
         client = self._partial_direct_candidate_with_shard(["src/B.java"])
@@ -2980,6 +3080,31 @@ class RunPathTests(ManifestTests):
             [("pull", 50)],
             "the final candidate verification must not start after failed alternative evidence",
         )
+
+    def test_no_direct_coderabbit_paths_requires_a_review_shard_even_with_manual_alternative(self):
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        client._reviews[50][0]["body"] = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT2 + "src/A.java" + BT2 + "\n"
+            "* " + BT2 + "src/B.java" + BT2 + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review: 2</summary>\n"
+            "<dl><dd>\n* src/A.java\n* src/B.java\n</dd></dl></details>"
+        )
+        manifest = dict(client._manifests[(MANIFEST_PATH, "head-A")])
+        manifest["reviewShards"] = []
+        manifest["alternativeCoverage"] = [{
+            "kind": "manual-review",
+            "paths": ["src/A.java", "src/B.java"],
+            "reason": "independent reviewer inspected the complete candidate diff",
+            "evidenceUrl": "https://github.com/example/repo/pull/50#pullrequestreview-91",
+            "reviewerLogin": "independent-reviewer",
+            "reviewId": 91,
+        }]
+        client._manifests[(MANIFEST_PATH, "head-A")] = manifest
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "no direct CodeRabbit-reviewed obligation paths requires at least one independent review shard"):
+            self.run_gate(client)
 
     def test_direct_review_and_dependency_check_can_cover_without_review_shards(self):
         source_path = "src/A.java"
