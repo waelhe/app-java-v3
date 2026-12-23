@@ -186,9 +186,9 @@ class ParserTests(unittest.TestCase):
         body = (
             "<details><summary>Files selected for processing: 2</summary>\n"
             "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
-            "* " + BT + "file-b.py" + BT + "\n</dd></dl></details>\n"
+            "* " + BT + "file-b.py" + BT + "\n</dd></dl></details>\n\n"
             "The parser accepts " + BT + "<summary>Files selected for processing: 1</summary>" + BT + ".\n"
-            + BT + "<details><summary>Fake skipped section: 1</summary>" + BT + "\n"
+            + BT + "<details><summary>Fake skipped section: 1</summary>" + BT + "\n\n"
             "<details><summary>Files skipped from review: 1</summary>\n"
             "<dl><dd>\n* file-b.py\n</dd></dl></details>"
         )
@@ -214,8 +214,8 @@ class ParserTests(unittest.TestCase):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
             "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
-            "<dl><dd> " + BT + "<summary>Files skipped from review: 1</summary>" + BT + "\n"
-            "* file-a.py\n</dd></dl>"
+            "<details> " + BT + "<summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
         )
         self.assertEqual(
             gate.processed_files(body, with_skipped=True),
@@ -226,9 +226,9 @@ class ParserTests(unittest.TestCase):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
             "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
-            "<dl><dd>\nraw HTML continuation " + BT + "\n"
+            "<details>\n<dl><dd>\nraw HTML continuation " + BT + "\n"
             "<summary>Files skipped from review: 1</summary>\n"
-            "raw HTML continuation " + BT + "\n</dd></dl>"
+            "raw HTML continuation " + BT + "\n</dd></dl>\n</details>"
         )
         self.assertEqual(
             gate.processed_files(body, with_skipped=True),
@@ -245,7 +245,7 @@ class ParserTests(unittest.TestCase):
     def test_ordered_list_starting_at_two_does_not_end_inline_code_block(self):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
-            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
             "Example " + BT + "<summary>Files selected for processing: 0</summary>\n"
             "2. end" + BT + "."
         )
