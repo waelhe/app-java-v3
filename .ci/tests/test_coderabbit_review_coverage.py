@@ -1523,9 +1523,9 @@ class FinalCandidateStateTests(unittest.TestCase):
             index for index, call in enumerate(calls) if call == ("pull", 51))
         final_activity_read = max(
             index for index, call in enumerate(calls) if call[0] == "branch_push_time")
-        self.assertLess(final_shard_reviews, final_candidate_pull)
-        self.assertLess(final_candidate_pull, final_shard_pull)
+        self.assertLess(final_shard_reviews, final_shard_pull)
         self.assertLess(final_shard_pull, final_activity_read)
+        self.assertLess(final_activity_read, final_candidate_pull)
 
     def test_manifest_rechecks_shard_review_verdict_after_app_declaration_read(self):
         (candidate, candidate_review, shard_review, shard_pull,

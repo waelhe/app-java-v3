@@ -646,9 +646,9 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
     branch activity are checked next. If an App comment supplied any part of
     the declaration, its REST/GraphQL snapshot is re-read immediately before
     the final candidate review-history query. After validating the verdict
-    and manual approvals, the candidate PR is checked again, then App-backed
-    shard PR identities and branch activity are revalidated as the final
-    remote evidence before PASS.
+    and manual approvals, App-backed shard PR identities and branch
+    activity are revalidated. The candidate PR is then read last, immediately
+    before PASS.
     """
     for shard in shard_review_items or []:
         shard_number = shard["pr_number"]
@@ -885,24 +885,11 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
              "manual review evidence URL does not identify the recorded review")
 
-    # This is deliberately the final remote request before PASS.
-    final_pull = client.pull(number)
-    need(final_pull.get("state") == "open",
-         "candidate PR closed after the final review-history read; re-run this gate")
-    need(final_pull.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
-         and final_pull.get("base", {}).get("sha") == candidate["base"]["sha"],
-         "candidate PR base changed after the final review-history read; re-run this gate")
-    final_head = final_pull.get("head") or {}
-    need(final_head.get("sha") == candidate["head"]["sha"]
-         and final_head.get("ref") == candidate["head"].get("ref")
-         and (final_head.get("repo") or {}).get("full_name")
-             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
-         "candidate PR head changed after the final review-history read; re-run this gate")
-
-    # Re-read App-backed shard branch activity only after the final review
-    # history and candidate checks. A shard can move away from its reviewed
-    # SHA and return to the same SHA while the review-history request is in
-    # flight; this last activity snapshot must observe that later push round.
+    # Re-read App-backed shard branch activity after the final review
+    # history. A shard can move away from its reviewed SHA and return to the
+    # same SHA while the review-history request is in flight. Keep this check
+    # BEFORE the final candidate PR read, which must remain the last remote
+    # request before PASS.
     for shard in shard_review_items or []:
         declaration = shard.get("app_declaration")
         if declaration is None:
@@ -924,6 +911,19 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(final_shard_push == declaration["head_pushed_at"],
              f"shard PR #{shard_number} branch activity changed after final shard review-history read; re-run this gate")
 
+    # This is deliberately the final remote request before PASS.
+    final_pull = client.pull(number)
+    need(final_pull.get("state") == "open",
+         "candidate PR closed after the final review-history read; re-run this gate")
+    need(final_pull.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
+         and final_pull.get("base", {}).get("sha") == candidate["base"]["sha"],
+         "candidate PR base changed after the final review-history read; re-run this gate")
+    final_head = final_pull.get("head") or {}
+    need(final_head.get("sha") == candidate["head"]["sha"]
+         and final_head.get("ref") == candidate["head"].get("ref")
+         and (final_head.get("repo") or {}).get("full_name")
+             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
+         "candidate PR head changed after the final review-history read; re-run this gate")
 
 # The header is matched WITHOUT requiring a numeric count: a body whose
 # header carries an unparseable count (e.g. "Files selected for processing:
