@@ -110,6 +110,34 @@ class ParserTests(unittest.TestCase):
         )
         self.assertEqual(gate.processed_files(body), ["file-a.py"])
 
+    def test_ignores_skipped_file_example_inside_a_closed_fenced_code_block(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "\`\`\`html\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>\n"
+            "\`\`\`\n"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            (["file-a.py"], set()),
+        )
+
+    def test_unclosed_fence_does_not_hide_a_following_real_skipped_declaration(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "\`\`\`html\n"
+            "An unfinished example follows.\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
     def test_rejects_skipped_file_count_that_does_not_match_the_declared_count(self):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
@@ -1448,6 +1476,56 @@ class FinalCandidateStateTests(unittest.TestCase):
             declaration_read + 1,
         )
         self.assertLess(declaration_read, post_declaration_push_read)
+
+    def test_manifest_rechecks_shard_branch_activity_after_final_review_history_read(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+        push_reads = 0
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                nonlocal push_reads
+                push_reads += 1
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return (app_declaration["head_pushed_at"] if push_reads <= 2
+                        else "2026-12-12T18:41:00Z")
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "branch activity changed after final shard review-history read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
+        final_shard_reviews = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 51))
+        final_candidate_pull = max(
+            index for index, call in enumerate(calls) if call == ("pull", 50))
+        final_shard_pull = max(
+            index for index, call in enumerate(calls) if call == ("pull", 51))
+        final_activity_read = max(
+            index for index, call in enumerate(calls) if call[0] == "branch_push_time")
+        self.assertLess(final_shard_reviews, final_candidate_pull)
+        self.assertLess(final_candidate_pull, final_shard_pull)
+        self.assertLess(final_shard_pull, final_activity_read)
 
     def test_manifest_rechecks_shard_review_verdict_after_app_declaration_read(self):
         (candidate, candidate_review, shard_review, shard_pull,

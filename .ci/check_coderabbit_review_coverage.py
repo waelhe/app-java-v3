@@ -427,11 +427,54 @@ def enclosing_details_start(body, position):
     return stack[-1]
 
 
+def mask_closed_markdown_fences(body):
+    """Hide closed Markdown code fences while preserving source offsets.
+
+    An unclosed fence is deliberately left untouched: deleting the remainder
+    of a review body could hide a real skipped-file declaration and turn
+    missing review evidence into apparent direct coverage.
+    """
+    lines = body.splitlines(keepends=True)
+    masked = list(lines)
+    index = 0
+    while index < len(lines):
+        opening = re.match(
+            r"^ {0,3}(\`{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$", lines[index])
+        if opening is None:
+            index += 1
+            continue
+        fence = opening.group(1)
+        marker = fence[0]
+        if marker == chr(96) and chr(96) in opening.group(2):
+            index += 1
+            continue
+        closing = re.compile(
+            r"^ {0,3}" + re.escape(marker) + "{" + str(len(fence))
+            + r",}[ \t]*(?:\r\n|\n|\r)?$")
+        close_index = next(
+            (cursor for cursor in range(index + 1, len(lines))
+             if closing.fullmatch(lines[cursor])),
+            None,
+        )
+        if close_index is None:
+            index += 1
+            continue
+        for cursor in range(index, close_index + 1):
+            line = lines[cursor]
+            ending = ("\r\n" if line.endswith("\r\n") else
+                      "\n" if line.endswith("\n") else
+                      "\r" if line.endswith("\r") else "")
+            masked[cursor] = ending
+        index = close_index + 1
+    return "".join(masked)
+
+
 def processed_files(body, *, with_skipped=False):
     body = body or ""
+    scan_body = mask_closed_markdown_fences(body)
     match = re.search(
         r"Files selected for processing:\s*(\d+).*?</summary>(.*?)(?:</details>|$)",
-        body, re.I | re.S,
+        scan_body, re.I | re.S,
     )
     need(match is not None, "CodeRabbit omitted its explicit processed-file list")
     expected = int(match.group(1))
@@ -452,15 +495,15 @@ def processed_files(body, *, with_skipped=False):
     # so malformed headers cannot consume text from later sections.
     # Parse every <summary> opening separately. A malformed earlier summary
     # must never consume the closing tag (or the title) of a later summary.
-    summary_openings = list(re.finditer(r"<summary\b[^>]*>", body, re.I))
+    summary_openings = list(re.finditer(r"<summary\b[^>]*>", scan_body, re.I))
     skipped_headers = []
     for index, opening in enumerate(summary_openings):
         next_open = (summary_openings[index + 1].start()
-                     if index + 1 < len(summary_openings) else len(body))
-        segment = body[opening.end():next_open]
+                     if index + 1 < len(summary_openings) else len(scan_body))
+        segment = scan_body[opening.end():next_open]
         details_close = re.search(r"</details\s*>", segment, re.I)
         boundary = opening.end() + details_close.start() if details_close else next_open
-        before_boundary = body[opening.end():boundary]
+        before_boundary = scan_body[opening.end():boundary]
         closing = re.search(r"</summary\s*>", before_boundary, re.I)
         if closing is None:
             partial_text = " ".join(unescape(re.sub(r"<[^>]*>", "", before_boundary)).split())
@@ -496,10 +539,10 @@ def processed_files(body, *, with_skipped=False):
          "CodeRabbit skipped-file section is present but malformed (unparseable count or structure)")
     skipped_expected = int(count_match.group(1))
 
-    details_start = enclosing_details_start(body, summary["start"])
+    details_start = enclosing_details_start(scan_body, summary["start"])
     depth = 0
     details_end = None
-    for tag in re.finditer(r"</?details\b[^>]*>", body[details_start:], re.I | re.S):
+    for tag in re.finditer(r"</?details\b[^>]*>", scan_body[details_start:], re.I | re.S):
         token = tag.group(0)
         if token.startswith("</"):
             depth -= 1
@@ -512,7 +555,7 @@ def processed_files(body, *, with_skipped=False):
          "CodeRabbit skipped-file section is present but malformed (unterminated details section)")
 
     skipped = []
-    for line in body[summary["end"]:details_end].splitlines():
+    for line in scan_body[summary["end"]:details_end].splitlines():
         found = re.match(r"^\s*[*-]\s+(.+?)\s*$", line)
         if found:
             skipped.append(found.group(1).strip().strip(chr(96)))
@@ -858,6 +901,31 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
          and (final_head.get("repo") or {}).get("full_name")
              == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
          "candidate PR head changed after the final review-history read; re-run this gate")
+
+    # Re-read App-backed shard branch activity only after the final review
+    # history and candidate checks. A shard can move away from its reviewed
+    # SHA and return to the same SHA while the review-history request is in
+    # flight; this last activity snapshot must observe that later push round.
+    for shard in shard_review_items or []:
+        declaration = shard.get("app_declaration")
+        if declaration is None:
+            continue
+        shard_number = shard["pr_number"]
+        final_shard = client.pull(shard_number)
+        need(final_shard.get("state") == "open",
+             f"shard PR #{shard_number} closed after final review-history verification")
+        need(final_shard.get("base", {}).get("ref") == shard["base_ref"] == "main"
+             and final_shard.get("base", {}).get("sha") == shard["base_sha"],
+             f"shard PR #{shard_number} base changed after final review-history verification")
+        final_shard_head = final_shard.get("head") or {}
+        need(final_shard_head.get("sha") == shard["head_sha"]
+             and final_shard_head.get("ref") == shard["head_ref"]
+             and (final_shard_head.get("repo") or {}).get("full_name") == shard["head_repo"],
+             f"shard PR #{shard_number} head changed after final review-history verification")
+        final_shard_push = _head_pushed_at(
+            client, shard["head_sha"], final_shard)
+        need(final_shard_push == declaration["head_pushed_at"],
+             f"shard PR #{shard_number} branch activity changed after final shard review-history read; re-run this gate")
 
 
 # The header is matched WITHOUT requiring a numeric count: a body whose
