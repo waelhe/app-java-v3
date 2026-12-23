@@ -487,112 +487,194 @@ def mask_closed_markdown_fences(body):
     return "".join(masked)
 
 
-def markdown_block_end(body, position, limit):
-    """Return (block_end, is_html) for the Markdown block containing position.
+class MarkdownLineIndex:
+    """Precompute line, raw-HTML, and list context in one pass over the body."""
 
-    Inline code may contain soft line breaks, but cannot cross blank lines or
-    interrupting block starts. CommonMark type-6 HTML blocks remain raw through
-    their first blank line, including the opening line and all continuation
-    lines. Callers skip inline-code masking throughout those raw HTML blocks.
-    """
-    line_start = max(
-        body.rfind("\n", 0, position),
-        body.rfind("\r", 0, position),
-    ) + 1
-
-    def line_end_at(start):
-        endings = [
-            point for point in (
-                body.find("\n", start, limit),
-                body.find("\r", start, limit),
-            )
-            if point >= 0
-        ]
-        return min(endings) if endings else limit
-
-    def next_line_start(start):
-        end = line_end_at(start)
-        if end == limit:
-            return limit
-        if body[end] == "\r" and end + 1 < limit and body[end + 1] == "\n":
-            return end + 2
-        return end + 1
-
-    def previous_line_start(start):
-        if start <= 0:
-            return None
-        end = start
-        if body[end - 1] == "\n":
-            end -= 1
-            if end > 0 and body[end - 1] == "\r":
-                end -= 1
-        elif body[end - 1] == "\r":
-            end -= 1
-        previous_ending = max(
-            body.rfind("\n", 0, end),
-            body.rfind("\r", 0, end),
-        )
-        return previous_ending + 1
-
-    block_html = re.compile(
-        r"^ {0,3}(?:<!--|<\?|<!\[CDATA\[|</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)\b)",
+    LINE_BREAK = re.compile(r"\r\n|\r|\n")
+    LIST_MARKER = re.compile(
+        r"^(?P<indent> {0,3})(?:(?P<bullet>[*+-])|(?P<ordered>[0-9]{1,9}[.)]))[ \t]+"
+    )
+    BLOCK_HTML = re.compile(
+        r"^ {0,3}(?:</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)\b)",
         re.I,
     )
+    RAW_TAG_OPEN = re.compile(r"^ {0,3}<\s*(?:script|pre|style|textarea)\b", re.I)
+    RAW_TAG_END = re.compile(r"</\s*(?:script|pre|style|textarea)\s*>", re.I)
+    BLOCK_INTERRUPT = re.compile(
+        r"^ {0,3}(?:\x60{3,}|~{3,}|>|#{1,6}(?:[ \t]+|$)|"
+        r"(?:\*{3,}|-{3,}|_{3,})[ \t]*$|"
+        r"(?:[*+-]|1[.)])[ \t]+)"
+    )
 
-    # A type-6 HTML block can have started on an earlier line in the same
-    # nonblank run. Scan back to that run's beginning instead of examining
-    # only the line on which the current backtick happens to occur.
-    scan = line_start
-    inside_html = False
-    while True:
-        scan_end = line_end_at(scan)
-        line = body[scan:scan_end]
+    def __init__(self, body, limit):
+        self.body = body
+        self.limit = limit
+        self.lines = []
+        cursor = 0
+        for separator in self.LINE_BREAK.finditer(body, 0, limit):
+            self.lines.append((cursor, separator.start(), separator.end()))
+            cursor = separator.end()
+        self.lines.append((cursor, limit, limit))
+        self.html_block_end = [None] * len(self.lines)
+        self.list_item_marker = [False] * len(self.lines)
+        self.list_context = [False] * len(self.lines)
+        self._index_html_blocks()
+        self._index_list_context()
+
+    @staticmethod
+    def _html_kind(line):
+        if re.match(r"^ {0,3}<!--", line):
+            return "comment"
+        if re.match(r"^ {0,3}<\?", line):
+            return "processing-instruction"
+        if re.match(r"^ {0,3}<!\[CDATA\[", line):
+            return "cdata"
+        if re.match(r"^ {0,3}<![A-Z]", line):
+            return "declaration"
+        if MarkdownLineIndex.RAW_TAG_OPEN.match(line):
+            return "raw-tag"
+        if MarkdownLineIndex.BLOCK_HTML.match(line):
+            return "type6"
+        return None
+
+    @classmethod
+    def _html_terminator(cls, kind, line):
+        if kind == "comment":
+            return "-->" in line
+        if kind == "processing-instruction":
+            return "?>" in line
+        if kind == "cdata":
+            return "]]>" in line
+        if kind == "declaration":
+            return ">" in line
+        if kind == "raw-tag":
+            return cls.RAW_TAG_END.search(line) is not None
+        return False
+
+    def _index_html_blocks(self):
+        active_kind = None
+        block_start = 0
+
+        for index, (start, end, next_start) in enumerate(self.lines):
+            line = self.body[start:end]
+
+            if active_kind == "type6":
+                if not line.strip(" \t"):
+                    for covered in range(block_start, index):
+                        self.html_block_end[covered] = start
+                    active_kind = None
+                continue
+
+            if active_kind is not None:
+                if self._html_terminator(active_kind, line):
+                    for covered in range(block_start, index + 1):
+                        self.html_block_end[covered] = next_start
+                    active_kind = None
+                continue
+
+            kind = self._html_kind(line)
+            if kind is None:
+                continue
+            block_start = index
+            if kind == "type6":
+                active_kind = kind
+            elif self._html_terminator(kind, line):
+                self.html_block_end[index] = next_start
+            else:
+                active_kind = kind
+
+        if active_kind is not None:
+            for covered in range(block_start, len(self.lines)):
+                self.html_block_end[covered] = self.limit
+
+    def _index_list_context(self):
+        active_list = False
+        paragraph_open = False
+
+        for index, (start, end, _next_start) in enumerate(self.lines):
+            line = self.body[start:end]
+            if not line.strip(" \t"):
+                active_list = False
+                paragraph_open = False
+                continue
+
+            if self.html_block_end[index] is not None:
+                active_list = False
+                paragraph_open = False
+                continue
+
+            marker = self.LIST_MARKER.match(line)
+            if marker is not None:
+                ordered = marker.group("ordered")
+                starts_item = (
+                    marker.group("bullet") is not None
+                    or active_list
+                    or not paragraph_open
+                    or (ordered is not None and int(ordered[:-1]) == 1)
+                )
+                if starts_item:
+                    self.list_item_marker[index] = True
+                    self.list_context[index] = True
+                    active_list = True
+                    paragraph_open = False
+                else:
+                    # An ordered marker other than 1 does not interrupt an
+                    # already-open paragraph under CommonMark 0.31.2.
+                    paragraph_open = True
+                continue
+
+            if active_list:
+                self.list_context[index] = True
+                if self.BLOCK_INTERRUPT.match(line):
+                    self.list_context[index] = False
+                    active_list = False
+                    paragraph_open = False
+            elif self.BLOCK_INTERRUPT.match(line):
+                paragraph_open = False
+            else:
+                paragraph_open = True
+
+    def line_number(self, position):
+        low, high = 0, len(self.lines)
+        while low < high:
+            middle = (low + high) // 2
+            if self.lines[middle][0] <= position:
+                low = middle + 1
+            else:
+                high = middle
+        return max(0, low - 1)
+
+
+def markdown_block_end(body, position, limit, line_index=None, line_number=None):
+    """Return (block_end, is_html) for the Markdown block containing position.
+
+    Inline code may contain soft line breaks, but cannot cross blank lines,
+    sibling list items, or interrupting block starts. Raw HTML blocks use
+    their CommonMark terminators: comments end at the closing marker while
+    type-6 blocks end at the first blank line. Their ranges are indexed once.
+    """
+    line_index = line_index or MarkdownLineIndex(body, limit)
+    if line_number is None:
+        line_number = line_index.line_number(position)
+
+    html_end = line_index.html_block_end[line_number]
+    if html_end is not None:
+        return html_end, True
+
+    current_is_list = line_index.list_context[line_number]
+    for index in range(line_number + 1, len(line_index.lines)):
+        start, end, _next_start = line_index.lines[index]
+        if start >= limit:
+            break
+        line = body[start:end]
         if not line.strip(" \t"):
-            break
-        if block_html.match(line):
-            inside_html = True
-            break
-        previous = previous_line_start(scan)
-        if previous is None:
-            break
-        scan = previous
-
-    if inside_html:
-        cursor = next_line_start(line_start)
-        while cursor < limit:
-            end = line_end_at(cursor)
-            if not body[cursor:end].strip(" \t"):
-                return cursor, True
-            if end == limit:
-                break
-            cursor = next_line_start(cursor)
-        return limit, True
-
-    cursor = next_line_start(line_start)
-    while cursor < limit:
-        line_end = line_end_at(cursor)
-        line = body[cursor:line_end]
-        if not line.strip(" \t"):
-            return cursor, False
-
-        # HTML block openers end the preceding paragraph. Inline tags such as
-        # <span> do not match this list and remain part of the paragraph.
-        if block_html.match(line):
-            return cursor, False
-
-        # An ordered list interrupts a paragraph only when its marker starts
-        # at 1; e.g. "2. end" is paragraph continuation (CommonMark 0.31.2).
-        if re.match(
-            r"^ {0,3}(?:\x60{3,}|~{3,}|>|#{1,6}(?:[ \t]+|$)|"
-            r"(?:\*{3,}|-{3,}|_{3,})[ \t]*$|"
-            r"(?:[*+-]|1[.)])[ \t]+)",
-            line,
-        ):
-            return cursor, False
-
-        if line_end == limit:
-            break
-        cursor = next_line_start(cursor)
+            return start, False
+        if line_index.html_block_end[index] is not None:
+            return start, False
+        if current_is_list and line_index.list_item_marker[index]:
+            return start, False
+        if MarkdownLineIndex.BLOCK_INTERRUPT.match(line):
+            return start, False
     return limit, False
 
 
@@ -617,10 +699,15 @@ def mask_inline_code_spans(body):
         offset += len(line)
 
     masked = list(body)
+    line_index = MarkdownLineIndex(body, limit)
+    line_number = 0
     index = 0
     cached_block_end = -1
     cached_html_block = False
     while index < limit:
+        while (line_number + 1 < len(line_index.lines)
+               and line_index.lines[line_number + 1][0] <= index):
+            line_number += 1
         if body[index] != chr(96):
             index += 1
             continue
@@ -631,7 +718,8 @@ def mask_inline_code_spans(body):
         cursor = run_end
         close_end = None
         if index >= cached_block_end:
-            cached_block_end, cached_html_block = markdown_block_end(body, index, limit)
+            cached_block_end, cached_html_block = markdown_block_end(
+                body, index, limit, line_index, line_number)
         if cached_html_block:
             # Inline delimiters inside raw HTML are literal text, not code spans.
             index = cached_block_end
@@ -1576,13 +1664,12 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         # stale comment from aborting the editor lookup for a newer valid one.
         created = item.get("created_at") or ""
         updated = item.get("updated_at") or ""
-        # GitHub exposes lastEditedAt for the whole comment, not for each
-        # declaration block. A comment created before this exact branch push
-        # can retain an old block when the branch is pushed back to a previously
-        # reviewed SHA. A later edit cannot date that block. Require the comment
-        # itself to be created strictly after the server-recorded push timestamp;
-        # equal-second timestamps are ambiguous and fail closed.
-        if not created or created <= head_pushed_at:
+        # Do not filter on creation time alone: CodeRabbit can reuse the App
+        # comment and update its head-bound declaration after a new push.
+        # GraphQL editor + lastEditedAt below prove whether the update is
+        # authentic and strictly newer than the push. An untouched old
+        # comment remains ineligible because its effective time is created_at.
+        if not created or not updated:
             continue
         if newest_blocking and created <= newest_blocking:
             continue
@@ -1666,7 +1753,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         # same-second review does not prove event ordering at GitHub's
         # timestamp precision; a new formal review on this exact head must
         # strictly follow the edit before the declaration can be accepted.
-        if (effective < head_pushed_at
+        if (effective <= head_pushed_at
                 or (newest_review_time and effective >= newest_review_time)):
             continue
         # A declaration that TIMESTAMPS equal to the newest blocking review

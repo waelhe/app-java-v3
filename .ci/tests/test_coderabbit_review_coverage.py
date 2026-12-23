@@ -259,6 +259,52 @@ class ParserTests(unittest.TestCase):
             gate.mask_inline_code_spans(body)
         self.assertEqual(block_end.call_count, 1)
 
+    def test_closed_html_comment_does_not_make_following_paragraph_raw_html(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "<!-- note -->\n"
+            "Example " + BT + "<summary>Files selected for processing: 0</summary>" + BT + "."
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_multiline_html_comment_ends_at_its_closing_delimiter(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "<!-- note\ncontinued comment -->\n"
+            "Example " + BT + "<summary>Files selected for processing: 0</summary>" + BT + "."
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_inline_code_does_not_cross_sibling_ordered_list_items(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "1. unmatched " + BT + "\n"
+            "2. <details><summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "   <dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_markdown_line_index_is_built_once_for_many_list_items(self):
+        body = "\n".join(
+            "* " + BT + f"file-{index}.py" + BT
+            for index in range(200)
+        )
+        with patch.object(
+            gate, "MarkdownLineIndex", wraps=gate.MarkdownLineIndex
+        ) as line_index:
+            with patch.object(
+                gate, "markdown_block_end", wraps=gate.markdown_block_end
+            ) as block_end:
+                gate.mask_inline_code_spans(body)
+        self.assertEqual(line_index.call_count, 1)
+        self.assertEqual(block_end.call_count, 200)
+
     def test_declares_processed_files_ignores_inline_code_only_heading(self):
         body = (
             "The parser accepts " + BT
@@ -4604,10 +4650,10 @@ class RunPathTests(ManifestTests):
             client.calls)
 
 
-    def test_reused_app_comment_created_before_current_push_is_not_fresh_evidence(self):
-        """A new push to a previously reviewed SHA cannot reuse an old App
-        comment merely because the App edits it after the push. lastEditedAt
-        dates the whole comment, not the current-head declaration block."""
+    def test_reused_app_comment_updated_by_coderabbit_after_current_push_is_fresh(self):
+        """A reused App comment is fresh when the verified Bot edit is after
+        the push, the body is stable across REST/GraphQL, and the same-head
+        formal review follows that edit."""
         body = self.app_declaration_body("mb-1", 1, ["src/A.java"])
         client = self.client_with_ordered_app_comment_rounds(body, body)
         old = client._comments[50][0]
@@ -4619,10 +4665,24 @@ class RunPathTests(ManifestTests):
             "last_edited_at": "2026-12-12T17:50:00Z",
         }
         client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+        self.assertIsNone(self.run_gate(client))
+        self.assertIn(("comment_editors", ("IC_old_valid_76",)), client.calls)
+
+    def test_untouched_app_comment_created_before_current_push_is_still_rejected(self):
+        body = self.app_declaration_body("mb-1", 1, ["src/A.java"])
+        client = self.client_with_ordered_app_comment_rounds(body, body)
+        old = client._comments[50][0]
+        old["created_at"] = "2026-12-12T17:30:00Z"
+        old["updated_at"] = "2026-12-12T17:30:00Z"
+        client._comments[50] = [old]
+        client._comment_editors["IC_old_valid_76"] = {
+            "editor": None,
+            "last_edited_at": None,
+        }
+        client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(client)
-        self.assertNotIn(
-            ("comment_editors", ("IC_old_valid_76",)), client.calls)
+        self.assertIn(("comment_editors", ("IC_old_valid_76",)), client.calls)
 
     def test_newer_code_rabbit_comment_with_missing_last_edited_at_blocks_older_fallback(self):
         """A CodeRabbit editor with lastEditedAt=null is contradictory edit
