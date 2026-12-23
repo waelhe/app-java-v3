@@ -128,7 +128,7 @@ class ParserTests(unittest.TestCase):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
             "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
-            "\`\`\`html\n"
+            BT * 3 + "html\n"
             "An unfinished example follows.\n"
             "<details><summary>Files skipped from review: 1</summary>\n"
             "<dl><dd>\n* file-a.py\n</dd></dl></details>"

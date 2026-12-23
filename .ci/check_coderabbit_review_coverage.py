@@ -461,9 +461,6 @@ def mask_closed_markdown_fences(body):
             continue
         for cursor in range(index, close_index + 1):
             line = lines[cursor]
-            ending = ("\r\n" if line.endswith("\r\n") else
-                      "\n" if line.endswith("\n") else
-                      "\r" if line.endswith("\r") else "")
             masked[cursor] = "".join(char if char in "\r\n" else " " for char in line)
         index = close_index + 1
     return "".join(masked)
