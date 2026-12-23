@@ -210,6 +210,55 @@ class ParserTests(unittest.TestCase):
             ([], {"file-a.py"}),
         )
 
+    def test_inline_backticks_on_html_block_opening_line_do_not_hide_skipped_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<dl><dd> " + BT + "<summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "* file-a.py\n</dd></dl>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_inline_backticks_on_html_block_continuation_do_not_hide_skipped_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<dl><dd>\nraw HTML continuation " + BT + "\n"
+            "<summary>Files skipped from review: 1</summary>\n"
+            "raw HTML continuation " + BT + "\n</dd></dl>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_inline_code_in_normal_paragraph_is_still_masked(self):
+        body = (
+            "A paragraph with " + BT
+            + "<summary>Files skipped from review: 1</summary>" + BT + " remains prose."
+        )
+        self.assertNotIn("<summary>", gate.mask_inline_code_spans(body))
+
+    def test_ordered_list_starting_at_two_does_not_end_inline_code_block(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "Example " + BT + "<summary>Files selected for processing: 0</summary>\n"
+            "2. end" + BT + "."
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_inline_code_block_end_is_computed_once_per_markdown_block(self):
+        body = " ".join((BT + "x" + BT) for _ in range(200))
+        with patch.object(
+            gate, "markdown_block_end", wraps=gate.markdown_block_end
+        ) as block_end:
+            gate.mask_inline_code_spans(body)
+        self.assertEqual(block_end.call_count, 1)
+
     def test_declares_processed_files_ignores_inline_code_only_heading(self):
         body = (
             "The parser accepts " + BT

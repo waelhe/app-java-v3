@@ -488,18 +488,19 @@ def mask_closed_markdown_fences(body):
 
 
 def markdown_block_end(body, position, limit):
-    """End the current Markdown block before searching for an inline-code closer.
+    """Return (block_end, is_html) for the Markdown block containing position.
 
-    Inline code can contain soft line breaks, but its delimiters cannot pair
-    across blank lines or into a new block such as raw HTML, a list item,
-    heading, quote, or fenced block.
+    Inline code may contain soft line breaks, but cannot cross blank lines or
+    interrupting block starts. CommonMark type-6 HTML blocks remain raw through
+    their first blank line, including the opening line and all continuation
+    lines. Callers skip inline-code masking throughout those raw HTML blocks.
     """
     line_start = max(
         body.rfind("\n", 0, position),
         body.rfind("\r", 0, position),
     ) + 1
 
-    def next_line_start(start):
+    def line_end_at(start):
         endings = [
             point for point in (
                 body.find("\n", start, limit),
@@ -507,48 +508,92 @@ def markdown_block_end(body, position, limit):
             )
             if point >= 0
         ]
-        if not endings:
+        return min(endings) if endings else limit
+
+    def next_line_start(start):
+        end = line_end_at(start)
+        if end == limit:
             return limit
-        point = min(endings)
-        if body[point] == "\r" and point + 1 < limit and body[point + 1] == "\n":
-            return point + 2
-        return point + 1
+        if body[end] == "\r" and end + 1 < limit and body[end + 1] == "\n":
+            return end + 2
+        return end + 1
+
+    def previous_line_start(start):
+        if start <= 0:
+            return None
+        end = start
+        if body[end - 1] == "\n":
+            end -= 1
+            if end > 0 and body[end - 1] == "\r":
+                end -= 1
+        elif body[end - 1] == "\r":
+            end -= 1
+        previous_ending = max(
+            body.rfind("\n", 0, end),
+            body.rfind("\r", 0, end),
+        )
+        return previous_ending + 1
+
+    block_html = re.compile(
+        r"^ {0,3}(?:<!--|<\?|<!\[CDATA\[|</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)\b)",
+        re.I,
+    )
+
+    # A type-6 HTML block can have started on an earlier line in the same
+    # nonblank run. Scan back to that run's beginning instead of examining
+    # only the line on which the current backtick happens to occur.
+    scan = line_start
+    inside_html = False
+    while True:
+        scan_end = line_end_at(scan)
+        line = body[scan:scan_end]
+        if not line.strip(" \t"):
+            break
+        if block_html.match(line):
+            inside_html = True
+            break
+        previous = previous_line_start(scan)
+        if previous is None:
+            break
+        scan = previous
+
+    if inside_html:
+        cursor = next_line_start(line_start)
+        while cursor < limit:
+            end = line_end_at(cursor)
+            if not body[cursor:end].strip(" \t"):
+                return cursor, True
+            if end == limit:
+                break
+            cursor = next_line_start(cursor)
+        return limit, True
 
     cursor = next_line_start(line_start)
     while cursor < limit:
-        endings = [
-            point for point in (
-                body.find("\n", cursor, limit),
-                body.find("\r", cursor, limit),
-            )
-            if point >= 0
-        ]
-        line_end = min(endings) if endings else limit
+        line_end = line_end_at(cursor)
         line = body[cursor:line_end]
         if not line.strip(" \t"):
-            return cursor
+            return cursor, False
 
-        # CommonMark block HTML starts a new block even without a blank line.
-        # Keep inline tags (for example <span>) within their paragraph.
-        if re.match(
-            r"^ {0,3}(?:<!--|<\?|<!\[CDATA\[|</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)\b)",
-            line,
-            re.I,
-        ):
-            return cursor
+        # HTML block openers end the preceding paragraph. Inline tags such as
+        # <span> do not match this list and remain part of the paragraph.
+        if block_html.match(line):
+            return cursor, False
 
+        # An ordered list interrupts a paragraph only when its marker starts
+        # at 1; e.g. "2. end" is paragraph continuation (CommonMark 0.31.2).
         if re.match(
             r"^ {0,3}(?:\x60{3,}|~{3,}|>|#{1,6}(?:[ \t]+|$)|"
             r"(?:\*{3,}|-{3,}|_{3,})[ \t]*$|"
-            r"(?:[*+-]|[0-9]{1,9}[.)])[ \t]+)",
+            r"(?:[*+-]|1[.)])[ \t]+)",
             line,
         ):
-            return cursor
+            return cursor, False
 
         if line_end == limit:
             break
         cursor = next_line_start(cursor)
-    return limit
+    return limit, False
 
 
 def mask_inline_code_spans(body):
@@ -573,6 +618,8 @@ def mask_inline_code_spans(body):
 
     masked = list(body)
     index = 0
+    cached_block_end = -1
+    cached_html_block = False
     while index < limit:
         if body[index] != chr(96):
             index += 1
@@ -583,7 +630,13 @@ def mask_inline_code_spans(body):
         run_length = run_end - index
         cursor = run_end
         close_end = None
-        block_limit = markdown_block_end(body, index, limit)
+        if index >= cached_block_end:
+            cached_block_end, cached_html_block = markdown_block_end(body, index, limit)
+        if cached_html_block:
+            # Inline delimiters inside raw HTML are literal text, not code spans.
+            index = cached_block_end
+            continue
+        block_limit = cached_block_end
         while cursor < block_limit:
             next_tick = body.find(chr(96), cursor, block_limit)
             if next_tick < 0:
