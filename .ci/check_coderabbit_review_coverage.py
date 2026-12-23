@@ -414,6 +414,25 @@ def add_reviewed_paths(reviewed, paths, source):
         reviewed[path] = source
 
 
+def add_alternative_paths(reviewed, alternatives, alternative_claims, paths):
+    """Count redundant direct-review evidence once, keeping other overlap strict."""
+    paths = set(paths)
+    duplicate_alternatives = paths & alternative_claims
+    need(not duplicate_alternatives,
+         f"overlapping alternative evidence for paths: {sorted(duplicate_alternatives)}")
+    alternative_claims.update(paths)
+
+    direct_overlap = {
+        path for path in paths
+        if reviewed.get(path) == "candidate direct review"
+    }
+    newly_counted = paths - direct_overlap
+    shard_overlap = newly_counted & set(reviewed)
+    need(not shard_overlap,
+         f"alternative evidence overlaps CodeRabbit shard coverage for paths: {sorted(shard_overlap)}")
+    alternatives.update(newly_counted)
+
+
 def enclosing_details_start(body, position):
     """Return the innermost open <details> ancestor at position, case-insensitively."""
     stack = []
@@ -468,6 +487,70 @@ def mask_closed_markdown_fences(body):
     return "".join(masked)
 
 
+def markdown_block_end(body, position, limit):
+    """End the current Markdown block before searching for an inline-code closer.
+
+    Inline code can contain soft line breaks, but its delimiters cannot pair
+    across blank lines or into a new block such as raw HTML, a list item,
+    heading, quote, or fenced block.
+    """
+    line_start = max(
+        body.rfind("\n", 0, position),
+        body.rfind("\r", 0, position),
+    ) + 1
+
+    def next_line_start(start):
+        endings = [
+            point for point in (
+                body.find("\n", start, limit),
+                body.find("\r", start, limit),
+            )
+            if point >= 0
+        ]
+        if not endings:
+            return limit
+        point = min(endings)
+        if body[point] == "\r" and point + 1 < limit and body[point + 1] == "\n":
+            return point + 2
+        return point + 1
+
+    cursor = next_line_start(line_start)
+    while cursor < limit:
+        endings = [
+            point for point in (
+                body.find("\n", cursor, limit),
+                body.find("\r", cursor, limit),
+            )
+            if point >= 0
+        ]
+        line_end = min(endings) if endings else limit
+        line = body[cursor:line_end]
+        if not line.strip(" \t"):
+            return cursor
+
+        # CommonMark block HTML starts a new block even without a blank line.
+        # Keep inline tags (for example <span>) within their paragraph.
+        if re.match(
+            r"^ {0,3}(?:<!--|<\?|<!\[CDATA\[|</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)\b)",
+            line,
+            re.I,
+        ):
+            return cursor
+
+        if re.match(
+            r"^ {0,3}(?:\x60{3,}|~{3,}|>|#{1,6}(?:[ \t]+|$)|"
+            r"(?:\*{3,}|-{3,}|_{3,})[ \t]*$|"
+            r"(?:[*+-]|[0-9]{1,9}[.)])[ \t]+)",
+            line,
+        ):
+            return cursor
+
+        if line_end == limit:
+            break
+        cursor = next_line_start(cursor)
+    return limit
+
+
 def mask_inline_code_spans(body):
     """Mask Markdown inline-code spans without changing source offsets.
 
@@ -500,12 +583,13 @@ def mask_inline_code_spans(body):
         run_length = run_end - index
         cursor = run_end
         close_end = None
-        while cursor < limit:
-            next_tick = body.find(chr(96), cursor, limit)
+        block_limit = markdown_block_end(body, index, limit)
+        while cursor < block_limit:
+            next_tick = body.find(chr(96), cursor, block_limit)
             if next_tick < 0:
                 break
             candidate_end = next_tick
-            while candidate_end < limit and body[candidate_end] == chr(96):
+            while candidate_end < block_limit and body[candidate_end] == chr(96):
                 candidate_end += 1
             if candidate_end - next_tick == run_length:
                 close_end = candidate_end
@@ -1930,7 +2014,7 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         print(f"Gate metadata excluded from the coverage obligation (inert schema-validated JSON, "
               f"never silently omitted): {', '.join(gate_metadata)}")
 
-    reviewed, alternatives = {}, set()
+    reviewed, alternatives, alternative_claims = {}, set(), set()
     # Preserve valid direct-review evidence when skipped paths are completed
     # through the trusted manifest. The same overlap guard applies to all
     # candidate, shard, and alternative evidence.
@@ -2044,9 +2128,8 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
 
     for item in manifest.get("alternativeCoverage", []):
         paths = verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
-        need(not (paths & (set(reviewed) | alternatives)), "alternative evidence overlaps existing coverage")
         need(paths <= set(candidate_changes), f"alternative evidence outside candidate: {sorted(paths-set(candidate_changes))}")
-        alternatives.update(paths)
+        add_alternative_paths(reviewed, alternatives, alternative_claims, paths)
 
     ensure_exact_coverage(obligation, reviewed, alternatives)
 

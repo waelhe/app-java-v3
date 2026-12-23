@@ -197,6 +197,19 @@ class ParserTests(unittest.TestCase):
             (["file-a.py"], {"file-b.py"}),
         )
 
+    def test_unmatched_inline_backtick_cannot_hide_skipped_section_in_later_block(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "\nAn unmatched " + BT + " delimiter.\n"
+            "\n<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
     def test_declares_processed_files_ignores_inline_code_only_heading(self):
         body = (
             "The parser accepts " + BT
@@ -728,6 +741,30 @@ class TreeTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "no review evidence"):
             gate.ensure_exact_coverage(changed, {"Resolver.java": "review-1"}, set())
 
+
+
+class AlternativeCoverageAccumulatorTests(unittest.TestCase):
+    def test_deduplicates_alternative_path_already_covered_by_direct_review(self):
+        reviewed = {"src/A.java": "candidate direct review"}
+        alternatives = set()
+        alternative_claims = set()
+
+        gate.add_alternative_paths(
+            reviewed, alternatives, alternative_claims, {"src/A.java", "src/B.java"})
+
+        self.assertEqual(alternatives, {"src/B.java"})
+        self.assertEqual(alternative_claims, {"src/A.java", "src/B.java"})
+
+    def test_rejects_alternative_overlap_with_shard_review(self):
+        reviewed = {"src/B.java": "PR #51 review 9"}
+        with self.assertRaisesRegex(gate.GateError, "overlaps CodeRabbit shard coverage"):
+            gate.add_alternative_paths(reviewed, set(), set(), {"src/B.java"})
+
+    def test_rejects_duplicate_alternative_claims(self):
+        claims = {"src/A.java"}
+        with self.assertRaisesRegex(gate.GateError, "overlapping alternative evidence"):
+            gate.add_alternative_paths(
+                {"src/A.java": "candidate direct review"}, set(), claims, {"src/A.java"})
 
 
 class CoverageObligationTests(unittest.TestCase):
@@ -3105,6 +3142,36 @@ class RunPathTests(ManifestTests):
                 gate.GateError,
                 "no direct CodeRabbit-reviewed obligation paths requires at least one independent review shard"):
             self.run_gate(client)
+
+    def test_manual_alternative_can_restate_a_direct_reviewed_path_once(self):
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        manual_review_url = "https://github.com/example/repo/pull/50#pullrequestreview-91"
+        manual_review = {
+            "id": 91,
+            "user": {"login": "independent-reviewer"},
+            "commit_id": "head-A",
+            "state": "APPROVED",
+            "submitted_at": "2026-12-12T12:00:00Z",
+            "author_association": "COLLABORATOR",
+            "html_url": manual_review_url,
+        }
+        client._reviews[50].append(manual_review)
+        client._manifests[(MANIFEST_PATH, "head-A")] = {
+            "schemaVersion": 1,
+            "maxFilesPerReview": 100,
+            "reviewShards": [],
+            "alternativeCoverage": [{
+                "kind": "manual-review",
+                "paths": ["src/A.java", "src/B.java"],
+                "reason": "independent collaborator review supplements the skipped direct path",
+                "evidenceUrl": manual_review_url,
+                "reviewerLogin": "independent-reviewer",
+                "reviewId": 91,
+            }],
+        }
+
+        self.assertIsNone(self.run_gate(client))
+        self.assertIn(("reviews", 50), client.calls)
 
     def test_direct_review_and_dependency_check_can_cover_without_review_shards(self):
         source_path = "src/A.java"
