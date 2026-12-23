@@ -228,7 +228,7 @@ class ParserTests(unittest.TestCase):
             "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
             "<details>\n<dl><dd>\nraw HTML continuation " + BT + "\n"
             "<summary>Files skipped from review: 1</summary>\n"
-            "raw HTML continuation " + BT + "\n</dd></dl>\n</details>"
+            "raw HTML continuation " + BT + "\n* file-a.py\n</dd></dl>\n</details>"
         )
         self.assertEqual(
             gate.processed_files(body, with_skipped=True),
