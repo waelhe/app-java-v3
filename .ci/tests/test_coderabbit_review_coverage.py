@@ -1517,15 +1517,58 @@ class FinalCandidateStateTests(unittest.TestCase):
 
         final_shard_reviews = max(
             index for index, call in enumerate(calls) if call == ("reviews", 51))
-        final_candidate_pull = max(
-            index for index, call in enumerate(calls) if call == ("pull", 50))
         final_shard_pull = max(
             index for index, call in enumerate(calls) if call == ("pull", 51))
         final_activity_read = max(
             index for index, call in enumerate(calls) if call[0] == "branch_push_time")
         self.assertLess(final_shard_reviews, final_shard_pull)
         self.assertLess(final_shard_pull, final_activity_read)
+        # A changed branch activity must fail before any later candidate read.
+        self.assertEqual(calls[-1][0], "branch_push_time")
+
+    def test_manifest_keeps_final_candidate_pr_read_after_shard_activity(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            gate.verify_final_candidate_state(
+                Client(), 50, candidate, [candidate_review], True,
+                shard_review_items=[shard_item])
+
+        final_shard_reviews = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 51))
+        final_shard_pull = max(
+            index for index, call in enumerate(calls) if call == ("pull", 51))
+        final_activity_read = max(
+            index for index, call in enumerate(calls) if call[0] == "branch_push_time")
+        final_candidate_pull = max(
+            index for index, call in enumerate(calls) if call == ("pull", 50))
+        self.assertLess(final_shard_reviews, final_shard_pull)
+        self.assertLess(final_shard_pull, final_activity_read)
         self.assertLess(final_activity_read, final_candidate_pull)
+        self.assertEqual(calls[-1], ("pull", 50))
 
     def test_manifest_rechecks_shard_review_verdict_after_app_declaration_read(self):
         (candidate, candidate_review, shard_review, shard_pull,
