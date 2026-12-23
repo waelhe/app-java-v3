@@ -138,6 +138,41 @@ class ParserTests(unittest.TestCase):
             ([], {"file-a.py"}),
         )
 
+    def test_first_unclosed_fence_keeps_later_fence_examples_visible(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            + BT * 3 + "python\n"
+            "An unclosed first fence owns the rest of the comment.\n"
+            "~~~html\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>\n"
+            "~~~\n"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_rejects_more_than_one_selected_file_summary(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-b.py" + BT + "\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "exactly one processed-file section"):
+            gate.processed_files(body)
+
+    def test_declares_processed_files_ignores_closed_fenced_examples(self):
+        body = (
+            "Review summary follows.\n"
+            + BT * 3 + "html\n"
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            + BT * 3 + "\n"
+        )
+        self.assertFalse(gate.declares_processed_files(body))
+
     def test_rejects_skipped_file_count_that_does_not_match_the_declared_count(self):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
@@ -1104,6 +1139,28 @@ class AppCommentHeadBindingTests(unittest.TestCase):
         )
         self.assertIsNone(gate.processed_files_for_head(old, "head-A"))
 
+    def test_head_range_inside_closed_fence_does_not_bind_to_current_head(self):
+        fake = (
+            BT * 3 + "markdown\n"
+            "Reviewing files that changed from the base of the PR and between fake-base and head-A.\n"
+            BT * 3 + "\n"
+        )
+        real = (
+            "Reviewing files that changed from the base of the PR and between real-base and head-A.\n"
+            + shard_review_body(["src/A.java"])
+        )
+        block = gate.head_bound_block(fake + real, "head-A")
+        self.assertIsNotNone(block)
+        self.assertEqual(block[0].group(1), "real-base")
+
+    def test_head_range_only_inside_closed_fence_is_not_found(self):
+        body = (
+            BT * 3 + "markdown\n"
+            "Reviewing files that changed from the base of the PR and between fake-base and head-A.\n"
+            BT * 3 + "\n"
+        )
+        self.assertIsNone(gate.head_bound_block(body, "head-A"))
+
     def test_malformed_current_head_declaration_fails_closed(self):
         body = (
             "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\\n"
@@ -1450,6 +1507,15 @@ class FinalCandidateStateTests(unittest.TestCase):
                 calls.append(("issue_comments", number))
                 return [comment]
 
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
             def reviews(self, number):
                 calls.append(("reviews", number))
                 return [shard_review] if number == 51 else [candidate_review]
@@ -1491,6 +1557,15 @@ class FinalCandidateStateTests(unittest.TestCase):
             def issue_comments(self, number):
                 calls.append(("issue_comments", number))
                 return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
 
             def reviews(self, number):
                 calls.append(("reviews", number))
@@ -1540,6 +1615,15 @@ class FinalCandidateStateTests(unittest.TestCase):
                 calls.append(("issue_comments", number))
                 return [comment]
 
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
             def reviews(self, number):
                 calls.append(("reviews", number))
                 return [shard_review] if number == 51 else [candidate_review]
@@ -1559,16 +1643,126 @@ class FinalCandidateStateTests(unittest.TestCase):
 
         final_shard_reviews = max(
             index for index, call in enumerate(calls) if call == ("reviews", 51))
+        final_app_comment = max(
+            index for index, call in enumerate(calls) if call == ("issue_comments", 51))
         final_shard_pull = max(
             index for index, call in enumerate(calls) if call == ("pull", 51))
         final_activity_read = max(
             index for index, call in enumerate(calls) if call[0] == "branch_push_time")
         final_candidate_pull = max(
             index for index, call in enumerate(calls) if call == ("pull", 50))
-        self.assertLess(final_shard_reviews, final_shard_pull)
+        self.assertLess(final_shard_reviews, final_app_comment)
+        self.assertLess(final_app_comment, final_shard_pull)
         self.assertLess(final_shard_pull, final_activity_read)
         self.assertLess(final_activity_read, final_candidate_pull)
+        self.assertLess(calls.index(("checks", "shard-A", None)), final_shard_reviews)
         self.assertEqual(calls[-1], ("pull", 50))
+
+    def test_manifest_rejects_failed_coderabbit_check_on_app_shard_head(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "failure",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "latest CodeRabbit check run on candidate head shard-A is not successful"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
+        self.assertIn(("checks", "shard-A", None), calls)
+        self.assertEqual(calls[-1], ("checks", "shard-A", None))
+        self.assertEqual(
+            len([call for call in calls if call == ("reviews", 51)]),
+            1,
+            "a failed shard CodeRabbit check must stop before final review-history read",
+        )
+
+    def test_manifest_rejects_app_declaration_changed_after_final_review_history_read(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+        changed_comment = {"id": 78}
+        declarations = iter([
+            (comment, (["src/A.java"], set())),
+            (changed_comment, (["src/B.java"], set())),
+        ])
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return next(declarations)
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "App declaration changed after final shard review-history read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
+        final_reviews = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 51))
+        final_app_read = max(
+            index for index, call in enumerate(calls) if call[0] == "app_declaration_read")
+        self.assertLess(final_reviews, final_app_read)
+        self.assertEqual(calls[-1], ("app_declaration_read",))
 
     def test_manifest_rechecks_shard_review_verdict_after_app_declaration_read(self):
         (candidate, candidate_review, shard_review, shard_pull,
@@ -1588,6 +1782,15 @@ class FinalCandidateStateTests(unittest.TestCase):
             def issue_comments(self, number):
                 calls.append(("issue_comments", number))
                 return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
 
             def reviews(self, number):
                 calls.append(("reviews", number))
@@ -2669,6 +2872,76 @@ class RunPathTests(ManifestTests):
             [call for call in client.calls if call == ("pull", 50)],
             [("pull", 50)],
             "the final candidate verification must not start after failed alternative evidence",
+        )
+
+    def test_direct_review_and_dependency_check_can_cover_without_review_shards(self):
+        source_path = "src/A.java"
+        lock_path = "package-lock.json"
+        workflow_path = ".github/workflows/ci.yml"
+        base_tree = {
+            source_path: ("source-base", "100644", "blob"),
+            lock_path: ("lock-base", "100644", "blob"),
+            workflow_path: ("trusted-ci-workflow", "100644", "blob"),
+        }
+        head_tree = {
+            source_path: ("source-head", "100644", "blob"),
+            lock_path: ("lock-head", "100644", "blob"),
+            MANIFEST_PATH: ("manifest-blob", "100644", "blob"),
+            workflow_path: ("trusted-ci-workflow", "100644", "blob"),
+        }
+        manifest = {
+            "schemaVersion": 1,
+            "maxFilesPerReview": 100,
+            "reviewShards": [],
+            "alternativeCoverage": [{
+                "kind": "check",
+                "paths": [lock_path],
+                "reason": "Dependency Review covers the lockfile outside the direct source review",
+                "evidenceUrl": "https://github.com/example/repo/actions/runs/100",
+                "checkName": "Dependency Review (PR dependency changes)",
+            }],
+        }
+        review = {
+            "id": 90,
+            "user": {"login": gate.BOT},
+            "commit_id": "head-A",
+            "state": "COMMENTED",
+            "submitted_at": "2026-12-12T19:00:00Z",
+            "body": shard_review_body([source_path]),
+        }
+        client = self.client(
+            pulls={50: self.candidate_pull},
+            files={50: [{"filename": source_path}, {"filename": lock_path},
+                        {"filename": MANIFEST_PATH}]},
+            reviews={50: [review]},
+            trees={"mb-1": base_tree, self.trusted_base: base_tree, "head-A": head_tree},
+            manifests={(MANIFEST_PATH, "head-A"): manifest},
+            merge_bases={(self.trusted_base, "head-A"): "mb-1"},
+        )
+        code_review_check = client.checks("head-A")[0]
+        dependency_check = {
+            "name": "Dependency Review (PR dependency changes)",
+            "head_sha": "head-A",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-12T18:00:00Z",
+            "completed_at": "2026-12-12T18:01:00Z",
+            "html_url": "https://github.com/example/repo/actions/runs/100",
+            "details_url": "https://github.com/example/repo/actions/runs/100/job/900",
+            "app": {"slug": "github-actions"},
+        }
+        client.checks = lambda sha, source_repo=None: [code_review_check, dependency_check]
+        client.workflow_run = lambda details_url: {
+            "path": workflow_path,
+            "event": "pull_request",
+            "head_sha": "head-A",
+        }
+
+        self.assertIsNone(self.run_gate(client))
+        self.assertIn(("file_json", MANIFEST_PATH, "head-A"), client.calls)
+        self.assertEqual(
+            [call for call in client.calls if call[0] == "reviews"],
+            [("reviews", 50), ("reviews", 50)],
         )
 
     def test_oversized_passes_without_any_candidate_head_review(self):
