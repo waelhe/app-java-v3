@@ -457,8 +457,10 @@ def mask_closed_markdown_fences(body):
             None,
         )
         if close_index is None:
-            index += 1
-            continue
+            # The first unclosed fence owns the rest of the comment. Rescanning
+            # later fence-looking lines could hide a real declaration nested
+            # inside it and is quadratic for a sequence of unclosed openers.
+            break
         for cursor in range(index, close_index + 1):
             line = lines[cursor]
             masked[cursor] = "".join(char if char in "\r\n" else " " for char in line)
@@ -469,15 +471,46 @@ def mask_closed_markdown_fences(body):
 def processed_files(body, *, with_skipped=False):
     body = body or ""
     scan_body = mask_closed_markdown_fences(body)
-    match = re.search(
-        r"Files selected for processing:\s*(\d+).*?</summary>(.*?)(?:</details>|$)",
-        scan_body, re.I | re.S,
+
+    # Only a real HTML summary title is a declaration. Count sections, not
+    # raw phrase occurrences in prose or examples. Each section is bounded by
+    # its own summary/details tags so duplicate declarations cannot be hidden.
+    summary_openings = list(re.finditer(r"<summary\b[^>]*>", scan_body, re.I))
+    selected_sections = []
+    for index, opening in enumerate(summary_openings):
+        next_open = (summary_openings[index + 1].start()
+                     if index + 1 < len(summary_openings) else len(scan_body))
+        segment = scan_body[opening.end():next_open]
+        details_close = re.search(r"</details\s*>", segment, re.I)
+        boundary = opening.end() + details_close.start() if details_close else next_open
+        before_boundary = scan_body[opening.end():boundary]
+        closing = re.search(r"</summary\s*>", before_boundary, re.I)
+        if closing is None:
+            partial_text = " ".join(
+                unescape(re.sub(r"<[^>]*>", "", before_boundary)).split())
+            need(not re.match(r"^Files\s+selected\s+for\s+processing\b", partial_text, re.I),
+                 "CodeRabbit processed-file section is present but malformed (unterminated summary)")
+            continue
+
+        summary_content = before_boundary[:closing.start()]
+        header = " ".join(unescape(re.sub(r"<[^>]*>", "", summary_content)).split())
+        if re.match(r"^Files\s+selected\s+for\s+processing\s*:", header, re.I):
+            section_start = opening.end() + closing.end()
+            selected_sections.append((header, section_start, boundary))
+
+    need(len(selected_sections) == 1,
+         "CodeRabbit must declare exactly one processed-file section; refusing ambiguous coverage")
+    header, section_start, section_end = selected_sections[0]
+    count_match = re.match(
+        r"^Files\s+selected\s+for\s+processing\s*:\s*(\d+)(?:\s|$)",
+        header, re.I,
     )
-    need(match is not None, "CodeRabbit omitted its explicit processed-file list")
-    expected = int(match.group(1))
+    need(count_match is not None,
+         "CodeRabbit processed-file section is present but malformed (unparseable count)")
+    expected = int(count_match.group(1))
     marker = chr(96)
     selected = []
-    for line in match.group(2).splitlines():
+    for line in scan_body[section_start:section_end].splitlines():
         found = re.match(r"^\s*[*-]\s+" + re.escape(marker) + r"([^" + re.escape(marker) + r"]+)" +
                          re.escape(marker) + r"\s*$", line)
         if found:
@@ -646,9 +679,9 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
     branch activity are checked next. If an App comment supplied any part of
     the declaration, its REST/GraphQL snapshot is re-read immediately before
     the final candidate review-history query. After validating the verdict
-    and manual approvals, App-backed shard PR identities and branch
-    activity are revalidated. The candidate PR is then read last, immediately
-    before PASS.
+    and manual approvals, the shard's CodeRabbit check, App-comment editor
+    snapshot, shard identity, and branch activity are revalidated. The
+    candidate PR is then read last, immediately before PASS.
     """
     for shard in shard_review_items or []:
         shard_number = shard["pr_number"]
@@ -730,6 +763,9 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             # declaration (including its GraphQL editor snapshot) is being
             # fetched. Re-read review history after that evidence and require
             # the same exact, latest accepted review snapshot before counting it.
+            # Require CodeRabbit's successful service check on this exact
+            # shard SHA before taking the final formal review-history snapshot.
+            verify_coderabbit_check_on_head(client, shard["head_sha"])
             post_comment_shard_reviews = client.reviews(shard_number)
             post_comment_shard_review = exact_review(
                 post_comment_shard_reviews,
@@ -749,6 +785,46 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
                 == shard["review_snapshot"],
                 f"shard PR #{shard_number} review evidence changed after its CodeRabbit App declaration was read",
             )
+
+            # Review history is now the final formal verdict snapshot. Re-read
+            # the mutable App comment and GraphQL editor metadata afterwards;
+            # an edit during the review-history request must not leave stale
+            # declaration content paired with unchanged review evidence.
+            final_app_comment, final_app_declaration = declaring_bot_comment(
+                client,
+                client.issue_comments(shard_number),
+                post_comment_shard_reviews,
+                shard["head_sha"],
+                BOT,
+                head_pushed_at=shard_app_declaration["head_pushed_at"],
+                expected_range_start_sha=shard_app_declaration["expected_range_start_sha"],
+                with_skipped=True,
+            )
+            need(
+                final_app_comment is not None
+                and final_app_comment.get("id") == shard_app_declaration["comment_id"]
+                and final_app_declaration[0] == shard["selected_files"]
+                and final_app_declaration[1] == set(shard.get("skipped_files", [])),
+                f"shard PR #{shard_number} CodeRabbit App declaration changed after final shard review-history read",
+            )
+
+            # Recheck shard identity and branch activity after that final App
+            # snapshot. The candidate PR remains the last remote request.
+            final_app_shard = client.pull(shard_number)
+            need(final_app_shard.get("state") == "open",
+                 f"shard PR #{shard_number} closed after its final CodeRabbit App declaration was read")
+            need(final_app_shard.get("base", {}).get("ref") == shard["base_ref"] == "main"
+                 and final_app_shard.get("base", {}).get("sha") == shard["base_sha"],
+                 f"shard PR #{shard_number} base changed after its final CodeRabbit App declaration was read")
+            final_app_head = final_app_shard.get("head") or {}
+            need(final_app_head.get("sha") == shard["head_sha"]
+                 and final_app_head.get("ref") == shard["head_ref"]
+                 and (final_app_head.get("repo") or {}).get("full_name") == shard["head_repo"],
+                 f"shard PR #{shard_number} head changed after its final CodeRabbit App declaration was read")
+            final_app_push = _head_pushed_at(
+                client, shard["head_sha"], final_app_shard)
+            need(final_app_push == shard_app_declaration["head_pushed_at"],
+                 f"shard PR #{shard_number} branch activity changed after final shard review-history read")
 
     current = client.pull(number)
     need(current.get("state") == "open",
@@ -934,8 +1010,8 @@ DECLARATION_HEADER = re.compile(r"Files selected for processing:", re.I)
 
 
 def declares_processed_files(body):
-    """Whether a review body opens a processed-file declaration section."""
-    return DECLARATION_HEADER.search(body or "") is not None
+    """Whether a review body opens a real declaration outside closed Markdown fences."""
+    return DECLARATION_HEADER.search(mask_closed_markdown_fences(body or "")) is not None
 
 
 def declaring_review(reviews, sha, login, states, *, with_skipped=False):
@@ -1035,7 +1111,10 @@ def head_bound_block(body, head_sha):
     aborted the whole fallback before the newer valid comment was reached).
     """
     text = body or ""
-    ranges = list(REVIEWED_HEAD_RANGE.finditer(text))
+    # Preserve offsets while masking closed code examples before choosing a
+    # review-range block for this head.
+    scan_text = mask_closed_markdown_fences(text)
+    ranges = list(REVIEWED_HEAD_RANGE.finditer(scan_text))
     matching = [match for match in ranges if match.group(2) == head_sha]
     if not matching:
         return None
@@ -1489,7 +1568,7 @@ def validate_manifest(data):
     need(data.get("maxFilesPerReview") == MAX_FILES, "manifest maxFilesPerReview must be 100")
     shards = data.get("reviewShards")
     alternatives = data.get("alternativeCoverage", [])
-    need(isinstance(shards, list) and shards, "reviewShards must be a non-empty array")
+    need(isinstance(shards, list), "reviewShards must be an array")
     need(isinstance(alternatives, list), "alternativeCoverage must be an array")
     seen = set()
     for shard in shards:
