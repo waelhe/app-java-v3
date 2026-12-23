@@ -468,9 +468,9 @@ def mask_closed_markdown_fences(body):
     return "".join(masked)
 
 
-def processed_files(body, *, with_skipped=False):
+def processed_files(body, *, with_skipped=False, pre_masked=False):
     body = body or ""
-    scan_body = mask_closed_markdown_fences(body)
+    scan_body = body if pre_masked else mask_closed_markdown_fences(body)
 
     # Only a real HTML summary title is a declaration. Count sections, not
     # raw phrase occurrences in prose or examples. Each section is bounded by
@@ -494,7 +494,7 @@ def processed_files(body, *, with_skipped=False):
 
         summary_content = before_boundary[:closing.start()]
         header = " ".join(unescape(re.sub(r"<[^>]*>", "", summary_content)).split())
-        if re.match(r"^Files\s+selected\s+for\s+processing\s*:", header, re.I):
+        if re.match(r"^Files\s+selected\s+for\s+processing\b", header, re.I):
             section_start = opening.end() + closing.end()
             selected_sections.append((header, section_start, boundary))
 
@@ -502,8 +502,8 @@ def processed_files(body, *, with_skipped=False):
     need(len(selected_sections) == 1,
          "CodeRabbit must declare exactly one processed-file section; refusing ambiguous coverage")
     header, section_start, section_end = selected_sections[0]
-    count_match = re.match(
-        r"^Files\s+selected\s+for\s+processing\s*:\s*(\d+)(?:\s|$)",
+    count_match = re.fullmatch(
+        r"Files\s+selected\s+for\s+processing\s*:\s*(\d+)",
         header, re.I,
     )
     need(count_match is not None,
@@ -807,6 +807,22 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
                 and final_app_declaration[0] == shard["selected_files"]
                 and final_app_declaration[1] == set(shard.get("skipped_files", [])),
                 f"shard PR #{shard_number} CodeRabbit App declaration changed after final shard review-history read",
+            )
+
+            # The final App declaration read is mutable. Re-read the formal
+            # review history AFTER it so a dismissal or superseding verdict
+            # during the comment/editor lookup cannot retain stale shard approval.
+            final_app_reviews = client.reviews(shard_number)
+            final_app_review = exact_review(
+                final_app_reviews, shard["review_id"], shard["head_sha"], BOT, GOOD_STATES)
+            final_app_latest = latest_review(final_app_reviews, shard["head_sha"], BOT)
+            need(final_app_latest is not None
+                 and final_app_latest.get("id") == final_app_review["id"],
+                 f"shard PR #{shard_number} review is no longer the latest accepted review after final CodeRabbit App declaration read")
+            need(
+                candidate_review_snapshot(final_app_reviews, shard["head_sha"], BOT)
+                == shard["review_snapshot"],
+                f"shard PR #{shard_number} review evidence changed after final CodeRabbit App declaration read",
             )
 
             # Recheck shard identity and branch activity after that final App
@@ -1122,8 +1138,8 @@ def head_bound_block(body, head_sha):
     selected_range = matching[-1]
     next_range = next((match for match in ranges
                        if match.start() > selected_range.start()), None)
-    section_end = next_range.start() if next_range else len(text)
-    return selected_range, section_end
+    section_end = next_range.start() if next_range else len(scan_text)
+    return selected_range, section_end, scan_text
 
 
 def processed_files_from_head_bound_block(body, block, expected_start_sha=None, *, with_skipped=False):
@@ -1133,13 +1149,17 @@ def processed_files_from_head_bound_block(body, block, expected_start_sha=None, 
     become a fallback source. Both review-body and App-comment paths share
     this exact baseline and file-list validation.
     """
-    selected_range, section_end = block
+    selected_range, section_end, scan_text = block
     if expected_start_sha is not None:
         need(selected_range.group(1) == expected_start_sha,
              "CodeRabbit review range starts at "
              f"{selected_range.group(1)!r}, expected the trusted review baseline "
              f"{expected_start_sha!r}")
-    return processed_files((body or "")[selected_range.end():section_end], with_skipped=with_skipped)
+    return processed_files(
+        scan_text[selected_range.end():section_end],
+        with_skipped=with_skipped,
+        pre_masked=True,
+    )
 
 
 def processed_files_for_head(body, head_sha, expected_start_sha=None, *, with_skipped=False):
@@ -1538,7 +1558,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
          f"{len(tied)} CodeRabbit declarations share the same effective second "
          f"{newest_effective}; coverage cannot order them — fresh evidence required")
     _, comment, block = candidates[-1]
-    selected_range, section_end = block
+    selected_range, section_end, _scan_text = block
     # Stage 2 — the fail-closed checks run only on the ONE newest surviving
     # candidate: the derived-baseline start check (raises on mismatch, never
     # falling back to an older comment) and the actual file-list parse.
@@ -1821,6 +1841,9 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     # No file or executable from the untrusted candidate checkout is used.
     manifest = client.file_json(manifest_path, head_sha, candidate_head_repo)
     validate_manifest(manifest)
+    if len(candidate_by_name) > MAX_FILES:
+        need(bool(manifest["reviewShards"]),
+             "oversized candidate requires at least one independent CodeRabbit review shard")
     validate_alternative_config(alternative_config)
     obligation, gate_metadata = coverage_obligation(candidate_changes, manifest_path)
     if gate_metadata:
