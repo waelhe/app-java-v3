@@ -1142,8 +1142,8 @@ class AppCommentHeadBindingTests(unittest.TestCase):
     def test_head_range_inside_closed_fence_does_not_bind_to_current_head(self):
         fake = (
             BT * 3 + "markdown\n"
-            "Reviewing files that changed from the base of the PR and between fake-base and head-A.\n"
-            BT * 3 + "\n"
+            + "Reviewing files that changed from the base of the PR and between fake-base and head-A.\n"
+            + BT * 3 + "\n"
         )
         real = (
             "Reviewing files that changed from the base of the PR and between real-base and head-A.\n"
@@ -1156,8 +1156,8 @@ class AppCommentHeadBindingTests(unittest.TestCase):
     def test_head_range_only_inside_closed_fence_is_not_found(self):
         body = (
             BT * 3 + "markdown\n"
-            "Reviewing files that changed from the base of the PR and between fake-base and head-A.\n"
-            BT * 3 + "\n"
+            + "Reviewing files that changed from the base of the PR and between fake-base and head-A.\n"
+            + BT * 3 + "\n"
         )
         self.assertIsNone(gate.head_bound_block(body, "head-A"))
 
