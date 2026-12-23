@@ -522,10 +522,11 @@ def mask_inline_code_spans(body):
     return "".join(masked)
 
 
-def processed_files(body, *, with_skipped=False, pre_masked=False):
+def processed_files(body, *, with_skipped=False, pre_masked=False, markup_body=None):
     body = body or ""
     scan_body = body if pre_masked else mask_closed_markdown_fences(body)
-    markup_body = mask_inline_code_spans(scan_body)
+    if markup_body is None:
+        markup_body = mask_inline_code_spans(scan_body)
 
     # Only a real HTML summary title is a declaration. Count sections, not
     # raw phrase occurrences in prose or examples. Each section is bounded by
@@ -1223,10 +1224,18 @@ def processed_files_from_head_bound_block(body, block, expected_start_sha=None, 
              "CodeRabbit review range starts at "
              f"{selected_range.group(1)!r}, expected the trusted review baseline "
              f"{expected_start_sha!r}")
+    section_start = selected_range.end()
+    section_body = scan_text[section_start:section_end]
+    # Mask inline-code spans on the FULL comment before slicing. Otherwise an
+    # unclosed outer fence can be lost at the range boundary, causing an inner
+    # fence-like example to hide a real skipped-file declaration.
+    full_markup = mask_inline_code_spans(scan_text)
+    section_markup = full_markup[section_start:section_end]
     return processed_files(
-        scan_text[selected_range.end():section_end],
+        section_body,
         with_skipped=with_skipped,
         pre_masked=True,
+        markup_body=section_markup,
     )
 
 
