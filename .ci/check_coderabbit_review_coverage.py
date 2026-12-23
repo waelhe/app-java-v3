@@ -1920,7 +1920,10 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     validate_manifest(manifest)
     validate_alternative_config(alternative_config)
     obligation, gate_metadata = coverage_obligation(candidate_changes, manifest_path)
-    if obligation and not (direct & obligation):
+    if obligation and len(candidate_by_name) > MAX_FILES:
+        need(bool(manifest["reviewShards"]),
+             "oversized candidate requires at least one independent CodeRabbit review shard")
+    elif obligation and not (direct & obligation):
         need(bool(manifest["reviewShards"]),
              "candidate with no direct CodeRabbit-reviewed obligation paths requires at least one independent review shard")
     if gate_metadata:
