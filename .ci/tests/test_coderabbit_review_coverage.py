@@ -1669,8 +1669,11 @@ class FinalCandidateStateTests(unittest.TestCase):
             index for index, call in enumerate(calls) if call[0] == "branch_push_time")
         final_candidate_pull = max(
             index for index, call in enumerate(calls) if call == ("pull", 50))
-        self.assertLess(final_shard_reviews, final_app_comment)
-        self.assertLess(final_app_comment, final_shard_pull)
+        # The final App-comment/editor read is mutable evidence. Re-read
+        # formal shard review history afterwards so a dismissal or newer
+        # blocking verdict during that lookup cannot leave stale approval.
+        self.assertLess(final_app_comment, final_shard_reviews)
+        self.assertLess(final_shard_reviews, final_shard_pull)
         self.assertLess(final_shard_pull, final_activity_read)
         self.assertLess(final_activity_read, final_candidate_pull)
         self.assertLess(calls.index(("checks", "shard-A", None)), final_shard_reviews)

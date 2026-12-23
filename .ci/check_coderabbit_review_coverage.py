@@ -1117,9 +1117,10 @@ REVIEWED_HEAD_RANGE = re.compile(
 def head_bound_block(body, head_sha):
     """Select the declaration block bound to this exact head WITHOUT validating it.
 
-    Returns the (start, end) block bounds of the newest REVIEWED_HEAD_RANGE
-    match ending at ``head_sha`` (the raw material for later parsing), or
-    ``None`` when the comment carries no block for this head. This is the
+    Returns the newest REVIEWED_HEAD_RANGE match ending at ``head_sha``,
+    its section end offset, and the full-body Markdown-masked text. Carrying
+    the masked body through later slicing preserves the original fence context.
+    Returns ``None`` when the comment carries no block for this head. This is the
     pre-filter stage: it must NOT raise on a stale baseline start — the
     published start SHA is only checked later, against the one comment that
     survived the editor/time/blocking filters (CodeRabbit full-review round
