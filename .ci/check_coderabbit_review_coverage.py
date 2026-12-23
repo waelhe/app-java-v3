@@ -439,7 +439,7 @@ def mask_closed_markdown_fences(body):
     index = 0
     while index < len(lines):
         opening = re.match(
-            r"^ {0,3}(\`{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$", lines[index])
+            r"^ {0,3}(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$", lines[index])
         if opening is None:
             index += 1
             continue
@@ -464,7 +464,7 @@ def mask_closed_markdown_fences(body):
             ending = ("\r\n" if line.endswith("\r\n") else
                       "\n" if line.endswith("\n") else
                       "\r" if line.endswith("\r") else "")
-            masked[cursor] = ending
+            masked[cursor] = "".join(char if char in "\r\n" else " " for char in line)
         index = close_index + 1
     return "".join(masked)
 
