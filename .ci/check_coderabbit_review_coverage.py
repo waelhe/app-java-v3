@@ -498,6 +498,7 @@ def processed_files(body, *, with_skipped=False):
             section_start = opening.end() + closing.end()
             selected_sections.append((header, section_start, boundary))
 
+    need(selected_sections, "CodeRabbit omitted its explicit processed-file list")
     need(len(selected_sections) == 1,
          "CodeRabbit must declare exactly one processed-file section; refusing ambiguous coverage")
     header, section_start, section_end = selected_sections[0]
@@ -506,7 +507,7 @@ def processed_files(body, *, with_skipped=False):
         header, re.I,
     )
     need(count_match is not None,
-         "CodeRabbit processed-file section is present but malformed (unparseable count)")
+         "CodeRabbit omitted its explicit processed-file list: processed-file section has an unparseable count")
     expected = int(count_match.group(1))
     marker = chr(96)
     selected = []
