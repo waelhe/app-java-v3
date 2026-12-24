@@ -235,6 +235,58 @@ class ParserTests(unittest.TestCase):
             ([], {"file-a.py"}),
         )
 
+    def test_nested_list_sibling_is_an_inline_code_boundary(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- outer\n"
+            "    - unmatched " + BT + "\n"
+            "    - <details><summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "      * file-a.py\n"
+            "      </details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_type7_html_block_does_not_mask_skipped_declaration(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "<a>\n"
+            + BT + "<details><summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "* file-a.py\n"
+            "</a>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_type7_html_tag_does_not_interrupt_an_open_paragraph(self):
+        body = (
+            "A paragraph is already open.\n"
+            "<a>\n"
+            + BT + "<summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "* file-a.py"
+        )
+        self.assertNotIn("<summary>", gate.mask_inline_code_spans(body))
+
+    def test_escaped_backtick_cannot_open_an_inline_code_span(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "Escaped \\" + BT
+            + "<details><summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "* file-a.py\n"
+            "</details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
     def test_inline_code_in_normal_paragraph_is_still_masked(self):
         body = (
             "A paragraph with " + BT
@@ -1908,7 +1960,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         self.assertLess(final_app_comment, final_shard_reviews)
         self.assertLess(final_shard_reviews, final_shard_pull)
         self.assertLess(final_shard_pull, final_activity_read)
-        self.assertLess(final_activity_read, final_candidate_pull)
+        self.assertLess(final_activity_read, final_shard_reviews)
+        self.assertLess(final_shard_reviews, final_candidate_pull)
         self.assertLess(calls.index(("checks", "shard-A", None)), final_shard_reviews)
         self.assertEqual(calls[-1], ("pull", 50))
 
@@ -2103,7 +2156,7 @@ class FinalCandidateStateTests(unittest.TestCase):
                     self.review_reads += 1
                     # The review is dismissed while the final App comment and
                     # its GraphQL editor snapshot are being fetched.
-                    return [shard_review] if self.review_reads <= 2 else [shard_review, blocker]
+                    return [shard_review] if self.review_reads <= 3 else [shard_review, blocker]
                 return [candidate_review]
 
             def branch_push_time(self, branch, head_sha, source_repo=None):
@@ -2117,16 +2170,19 @@ class FinalCandidateStateTests(unittest.TestCase):
         with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
             with self.assertRaisesRegex(
                     gate.GateError,
-                    "review is no longer the latest accepted review after final CodeRabbit App declaration read"):
+                    "review is no longer the latest accepted review after final branch activity verification"):
                 gate.verify_final_candidate_state(
                     Client(), 50, candidate, [candidate_review], True,
                     shard_review_items=[shard_item])
 
         final_app_read = max(
             index for index, call in enumerate(calls) if call == ("app_declaration_read",))
+        final_activity_read = max(
+            index for index, call in enumerate(calls) if call[0] == "branch_push_time")
         final_review_read = max(
             index for index, call in enumerate(calls) if call == ("reviews", 51))
-        self.assertLess(final_app_read, final_review_read)
+        self.assertLess(final_app_read, final_activity_read)
+        self.assertLess(final_activity_read, final_review_read)
 
     def test_manifest_rechecks_partial_app_declaration_after_shard_validation(self):
         candidate = self.candidate()
@@ -2794,9 +2850,23 @@ class RunPathTests(ManifestTests):
             shard_skipped=["src/A.java"],
             unclosed_outer_fence=True,
         )
-        self.assertIsNone(self.run_gate(client))
+        outcomes = []
+        real_declaring = gate.declaring_bot_comment
+
+        def spy(*args, **kwargs):
+            outcome = real_declaring(*args, **kwargs)
+            outcomes.append(outcome)
+            return outcome
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=spy):
+            self.assertIsNone(self.run_gate(client))
         self.assertIn(("issue_comments", 51), client.calls)
         self.assertIn(("comment_editors", ("IC_shard_review_declaration",)), client.calls)
+        self.assertTrue(
+            any(outcome[1] is not None and outcome[1][1] == {"src/A.java"}
+                for outcome in outcomes),
+            "the shard declaration must preserve src/A.java as explicitly skipped",
+        )
 
     def test_partial_direct_coverage_deduplicates_redundant_shard_overlap(self):
         client = self._partial_direct_candidate_with_shard(
@@ -4650,10 +4720,9 @@ class RunPathTests(ManifestTests):
             client.calls)
 
 
-    def test_reused_app_comment_updated_by_coderabbit_after_current_push_is_fresh(self):
-        """A reused App comment is fresh when the verified Bot edit is after
-        the push, the body is stable across REST/GraphQL, and the same-head
-        formal review follows that edit."""
+    def test_reused_app_comment_created_before_current_push_is_rejected_even_after_bot_edit(self):
+        """A comment-wide edit timestamp cannot prove that its head-bound
+        declaration block was rewritten, so a pre-push comment is ineligible."""
         body = self.app_declaration_body("mb-1", 1, ["src/A.java"])
         client = self.client_with_ordered_app_comment_rounds(body, body)
         old = client._comments[50][0]
@@ -4665,8 +4734,9 @@ class RunPathTests(ManifestTests):
             "last_edited_at": "2026-12-12T17:50:00Z",
         }
         client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
-        self.assertIsNone(self.run_gate(client))
-        self.assertIn(("comment_editors", ("IC_old_valid_76",)), client.calls)
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(client)
+        self.assertNotIn(("comment_editors", ("IC_old_valid_76",)), client.calls)
 
     def test_untouched_app_comment_created_before_current_push_is_still_rejected(self):
         body = self.app_declaration_body("mb-1", 1, ["src/A.java"])
@@ -4682,7 +4752,7 @@ class RunPathTests(ManifestTests):
         client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(client)
-        self.assertIn(("comment_editors", ("IC_old_valid_76",)), client.calls)
+        self.assertNotIn(("comment_editors", ("IC_old_valid_76",)), client.calls)
 
     def test_newer_code_rabbit_comment_with_missing_last_edited_at_blocks_older_fallback(self):
         """A CodeRabbit editor with lastEditedAt=null is contradictory edit
