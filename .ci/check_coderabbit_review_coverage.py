@@ -8,6 +8,7 @@ path needs a named, independently verifiable alternative check or review.
 """
 from __future__ import annotations
 from html import unescape
+from html.parser import HTMLParser
 import argparse
 import base64
 import fnmatch
@@ -493,6 +494,22 @@ def mask_closed_markdown_fences(body):
     return "".join(masked)
 
 
+class DetailsDepthParser(HTMLParser):
+    """Track nested <details> tags while ignoring tag-like text in comments."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "details":
+            self.depth += 1
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "details":
+            self.depth = max(0, self.depth - 1)
+
+
 class MarkdownLineIndex:
     """Precompute line, raw-HTML, and list context in one pass over the body."""
 
@@ -557,6 +574,8 @@ class MarkdownLineIndex:
             return "declaration"
         if MarkdownLineIndex.RAW_TAG_OPEN.match(line):
             return "raw-tag"
+        if re.match(r"^ {0,3}<details\\b", line, re.I):
+            return "details"
         if MarkdownLineIndex.BLOCK_HTML.match(line):
             return "type6"
         # CommonMark HTML block type 7 starts with a complete standalone
@@ -582,6 +601,7 @@ class MarkdownLineIndex:
     def _index_html_blocks(self):
         active_kind = None
         active_fence = None
+        details_parser = None
         block_start = 0
         paragraph_open = False
 
@@ -589,10 +609,20 @@ class MarkdownLineIndex:
             line = self.body[start:end]
 
             if active_kind in {"type6", "type7"}:
-                if not line.strip(" \t"):
+                if not line.strip(" \\t"):
                     for covered in range(block_start, index):
                         self.html_block_end[covered] = start
                     active_kind = None
+                    paragraph_open = False
+                continue
+
+            if active_kind == "details":
+                details_parser.feed(line)
+                if details_parser.depth == 0:
+                    for covered in range(block_start, index + 1):
+                        self.html_block_end[covered] = next_start
+                    active_kind = None
+                    details_parser = None
                     paragraph_open = False
                 continue
 
@@ -643,7 +673,15 @@ class MarkdownLineIndex:
 
             block_start = index
             paragraph_open = False
-            if kind in {"type6", "type7"}:
+            if kind == "details":
+                details_parser = DetailsDepthParser()
+                details_parser.feed(html_line)
+                if details_parser.depth == 0:
+                    self.html_block_end[index] = next_start
+                    details_parser = None
+                else:
+                    active_kind = "details"
+            elif kind in {"type6", "type7"}:
                 active_kind = kind
             elif self._html_terminator(kind, html_line):
                 self.html_block_end[index] = next_start
