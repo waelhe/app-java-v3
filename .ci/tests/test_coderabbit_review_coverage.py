@@ -1946,6 +1946,8 @@ class FinalCandidateStateTests(unittest.TestCase):
 
         final_shard_reviews = max(
             index for index, call in enumerate(calls) if call == ("reviews", 51))
+        first_shard_review = min(
+            index for index, call in enumerate(calls) if call == ("reviews", 51))
         final_app_comment = max(
             index for index, call in enumerate(calls) if call == ("issue_comments", 51))
         final_shard_pull = max(
@@ -1954,11 +1956,11 @@ class FinalCandidateStateTests(unittest.TestCase):
             index for index, call in enumerate(calls) if call[0] == "branch_push_time")
         final_candidate_pull = max(
             index for index, call in enumerate(calls) if call == ("pull", 50))
-        # The final App-comment/editor read is mutable evidence. Re-read
-        # formal shard review history afterwards so a dismissal or newer
-        # blocking verdict during that lookup cannot leave stale approval.
-        self.assertLess(final_app_comment, final_shard_reviews)
-        self.assertLess(final_shard_reviews, final_shard_pull)
+        # The final App-comment/editor read is mutable evidence. The final
+        # formal verdict read must happen after the last branch-activity read;
+        # the candidate PR is still the last remote request before PASS.
+        self.assertLess(first_shard_review, final_app_comment)
+        self.assertLess(final_app_comment, final_shard_pull)
         self.assertLess(final_shard_pull, final_activity_read)
         self.assertLess(final_activity_read, final_shard_reviews)
         self.assertLess(final_shard_reviews, final_candidate_pull)
