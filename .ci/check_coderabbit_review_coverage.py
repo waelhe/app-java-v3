@@ -455,8 +455,14 @@ def mask_closed_markdown_fences(body):
     """
     lines = body.splitlines(keepends=True)
     masked = list(lines)
+    line_index = MarkdownLineIndex(body, len(body))
     index = 0
     while index < len(lines):
+        # Backticks inside raw HTML blocks are literal text, not Markdown
+        # fences. They must not hide a real skipped-file declaration.
+        if line_index.html_block_end[index] is not None:
+            index += 1
+            continue
         opening = re.match(
             r"^ {0,3}(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$", lines[index])
         if opening is None:
@@ -530,7 +536,13 @@ class MarkdownLineIndex:
         self.html_block_end = [None] * len(self.lines)
         self.list_item_marker = [False] * len(self.lines)
         self.list_context = [False] * len(self.lines)
+        # Identify Markdown list containers before HTML classification so a
+        # block beginning after a list marker is recognized at item content.
+        self._index_list_context()
         self._index_html_blocks()
+        # Rebuild list context with raw HTML ranges excluded.
+        self.list_item_marker = [False] * len(self.lines)
+        self.list_context = [False] * len(self.lines)
         self._index_list_context()
 
     @staticmethod
@@ -591,12 +603,15 @@ class MarkdownLineIndex:
                     paragraph_open = False
                 continue
 
-            kind = self._html_kind(line, paragraph_open)
+            # A block may begin in a list item's content, e.g. "- <details>".
+            # Strip only markers accepted by the list-container pass; blindly
+            # stripping indented markers could misclassify indented code.
+            marker = self.LIST_MARKER.match(line) if self.list_item_marker[index] else None
+            html_line = line[marker.end():] if marker is not None else line
+            kind = self._html_kind(html_line, False if marker is not None else paragraph_open)
             if kind is None:
-                marker = self.LIST_MARKER.match(line)
-                if marker is not None and len(marker.group("indent")) <= 3:
-                    # Text after a list marker opens a paragraph inside its item.
-                    paragraph_open = bool(line[marker.end():].strip())
+                if marker is not None:
+                    paragraph_open = bool(html_line.strip())
                 elif self.BLOCK_INTERRUPT.match(line):
                     paragraph_open = False
                 else:
@@ -607,7 +622,7 @@ class MarkdownLineIndex:
             paragraph_open = False
             if kind in {"type6", "type7"}:
                 active_kind = kind
-            elif self._html_terminator(kind, line):
+            elif self._html_terminator(kind, html_line):
                 self.html_block_end[index] = next_start
             else:
                 active_kind = kind
@@ -627,7 +642,8 @@ class MarkdownLineIndex:
         for index, (start, end, _next_start) in enumerate(self.lines):
             line = self.body[start:end]
             if not line.strip(" \t"):
-                containers.clear()
+                # A blank line makes a list loose; it does not end its
+                # container. A later indented marker may still be nested.
                 paragraph_open = False
                 continue
 
@@ -689,13 +705,16 @@ class MarkdownLineIndex:
                 continue
 
             if containers:
-                self.list_context[index] = True
-                if self.BLOCK_INTERRUPT.match(line) and len(line) - len(line.lstrip(" ")) <= 3:
-                    self.list_context[index] = False
-                    containers.clear()
+                indentation = len(line) - len(line.lstrip(" "))
+                while containers and indentation < containers[-1]["content_indent"]:
+                    containers.pop()
+                if containers:
+                    self.list_context[index] = True
+                    paragraph_open = not bool(self.BLOCK_INTERRUPT.match(line))
+                elif self.BLOCK_INTERRUPT.match(line):
                     paragraph_open = False
                 else:
-                    paragraph_open = True
+                    paragraph_open = not line.startswith("    ")
             elif self.BLOCK_INTERRUPT.match(line):
                 paragraph_open = False
             else:
@@ -1286,58 +1305,6 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(final_head_pushed_at == app_declaration["head_pushed_at"],
              "candidate branch push activity changed after the final App declaration read; re-run this gate")
 
-        # Read the CodeRabbit service check BEFORE the final verdict snapshot.
-        # A review may be cancelled while the check-run API call is in flight;
-        # the subsequent post-evidence review read must observe that newer
-        # blocking verdict before this verifier can return PASS.
-        verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
-
-        # A blocking review can arrive while the final REST/GraphQL declaration
-        # snapshot or the preceding check-run query is in flight. Fetch the
-        # verdict AFTER those reads and compare it with the original snapshot.
-        # GitHub reads are not atomic, but this ordering minimizes the window
-        # in which a stale successful check could outlive a cancelled review.
-        post_evidence_reviews = client.reviews(number)
-        post_evidence_latest = latest_review(
-            post_evidence_reviews, candidate["head"]["sha"], BOT)
-        if require_head_review:
-            need(post_evidence_latest is not None
-                 and post_evidence_latest.get("state") in GOOD_STATES,
-                 "the latest CodeRabbit review changed after the final App declaration read; re-run this gate")
-        else:
-            need(post_evidence_latest is None
-                 or post_evidence_latest.get("state") in GOOD_STATES,
-                 "a blocking CodeRabbit verdict arrived after the final App declaration read; re-run this gate")
-        need(
-            candidate_review_snapshot(
-                post_evidence_reviews, candidate["head"]["sha"], BOT)
-            == candidate_review_snapshot(
-                initial_reviews, candidate["head"]["sha"], BOT),
-            "CodeRabbit review evidence changed after the final App declaration read; re-run this gate",
-        )
-    else:
-        post_evidence_reviews = final_reviews
-
-    # Manual approvals are checked against the same post-evidence review
-    # snapshot, so a dismissal or superseding review during the final
-    # declaration read cannot leave stale manual evidence in the result.
-    for item in manual_review_items or []:
-        if item.get("kind") != "manual-review":
-            continue
-        reviewer = item["reviewerLogin"]
-        author = (candidate.get("user") or {}).get("login", "")
-        need(reviewer not in {author, BOT}, "manual reviewer must be independent")
-        review = exact_review(
-            post_evidence_reviews, item["reviewId"], candidate["head"]["sha"],
-            reviewer, {"APPROVED"})
-        need(review.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"},
-             "manual reviewer must be a repository owner, member, or collaborator")
-        latest = latest_review(post_evidence_reviews, candidate["head"]["sha"], reviewer)
-        need(latest and latest.get("id") == review["id"],
-             "manual review is not latest on candidate head")
-        need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
-             "manual review evidence URL does not identify the recorded review")
-
     # Re-read App-backed shard branch activity after the final review
     # history. A shard can move away from its reviewed SHA and return to the
     # same SHA while the review-history request is in flight. Then re-read
@@ -1378,6 +1345,51 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             == shard["review_snapshot"],
             f"shard PR #{shard_number} review evidence changed after final branch activity verification",
         )
+
+    # Re-read the candidate's formal verdict only after every App-backed
+    # shard has completed its final mutable evidence checks. A new blocking
+    # CodeRabbit verdict or revoked manual approval must not survive to PASS.
+    if app_declaration is not None:
+        verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
+
+    post_evidence_reviews = client.reviews(number)
+    post_evidence_latest = latest_review(
+        post_evidence_reviews, candidate["head"]["sha"], BOT)
+    if require_head_review:
+        need(post_evidence_latest is not None
+             and post_evidence_latest.get("state") in GOOD_STATES,
+             "the latest CodeRabbit review changed after final shard verification; re-run this gate")
+    else:
+        need(post_evidence_latest is None
+             or post_evidence_latest.get("state") in GOOD_STATES,
+             "a blocking CodeRabbit verdict arrived after final shard verification; re-run this gate")
+    need(
+        candidate_review_snapshot(
+            post_evidence_reviews, candidate["head"]["sha"], BOT)
+        == candidate_review_snapshot(
+            initial_reviews, candidate["head"]["sha"], BOT),
+        "CodeRabbit review evidence changed after final shard verification; re-run this gate",
+    )
+
+    # Manual approvals are checked against the same post-evidence review
+    # snapshot, so a dismissal or superseding review during the final
+    # declaration read cannot leave stale manual evidence in the result.
+    for item in manual_review_items or []:
+        if item.get("kind") != "manual-review":
+            continue
+        reviewer = item["reviewerLogin"]
+        author = (candidate.get("user") or {}).get("login", "")
+        need(reviewer not in {author, BOT}, "manual reviewer must be independent")
+        review = exact_review(
+            post_evidence_reviews, item["reviewId"], candidate["head"]["sha"],
+            reviewer, {"APPROVED"})
+        need(review.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"},
+             "manual reviewer must be a repository owner, member, or collaborator")
+        latest = latest_review(post_evidence_reviews, candidate["head"]["sha"], reviewer)
+        need(latest and latest.get("id") == review["id"],
+             "manual review is not latest on candidate head")
+        need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
+             "manual review evidence URL does not identify the recorded review")
 
     # This is deliberately the final remote request before PASS.
     final_pull = client.pull(number)
