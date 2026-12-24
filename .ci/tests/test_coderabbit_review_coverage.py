@@ -2698,7 +2698,7 @@ class FinalCandidateStateTests(unittest.TestCase):
         review_read_indices = [
             index for index, call in enumerate(calls) if call == ("reviews", 50)
         ]
-        self.assertEqual(len(review_read_indices), 2)
+        self.assertEqual(len(review_read_indices), 3)
         self.assertLess(
             calls.index(("checks", "head-A", None)),
             review_read_indices[-1],
@@ -3364,7 +3364,8 @@ class RunPathTests(ManifestTests):
         self.assertIsNone(self.run_gate(stable_client))
         self.assertEqual(
             [call for call in stable_client.calls if call == ("issue_comments", 50)],
-            [("issue_comments", 50), ("issue_comments", 50), ("issue_comments", 50)],
+            [("issue_comments", 50), ("issue_comments", 50),
+             ("issue_comments", 50), ("issue_comments", 50)],
         )
 
         disappearing_client = self.client(**common)

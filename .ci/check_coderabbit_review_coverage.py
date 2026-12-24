@@ -1439,7 +1439,7 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         if require_head_review:
             need(post_shard_candidate_latest is not None
                  and post_shard_candidate_latest.get("state") in GOOD_STATES,
-                 "the latest CodeRabbit review changed after final shard verification; re-run this gate")
+                 "latest CodeRabbit review changed after the final App declaration read or final shard verification; re-run this gate")
         else:
             need(post_shard_candidate_latest is None
                  or post_shard_candidate_latest.get("state") in GOOD_STATES,
