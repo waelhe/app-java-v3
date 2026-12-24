@@ -501,10 +501,16 @@ class MarkdownLineIndex:
     RAW_TAG_OPEN = re.compile(r"^ {0,3}<\s*(?:script|pre|style|textarea)\b", re.I)
     RAW_TAG_END = re.compile(r"</\s*(?:script|pre|style|textarea)\s*>", re.I)
     TYPE7_HTML = re.compile(
-        r"""^ {0,3}(?:</[A-Za-z][A-Za-z0-9-]*[ \t]*>|<[A-Za-z][A-Za-z0-9-]*"
-        r"(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"
-        r"(?:[ \t]*=[ \t]*(?:[^\s"'=<>\\x60]+|'[^']*'|"[^"]*"))?)*"
-        r"[ \t]*/?>)[ \t]*$"""
+        r"""^ {0,3} (?:
+            </[A-Za-z][A-Za-z0-9-]*[ \t]*
+            |
+            <[A-Za-z][A-Za-z0-9-]*
+            (?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*
+                (?:[ \t]*=[ \t]*(?:[^\s"'=<>\x60]+|'[^']*'|"[^"]*"))?
+            )*
+            [ \t]*/?>
+        ) [ \t]*$""",
+        re.X | re.I,
     )
     BLOCK_INTERRUPT = re.compile(
         r"^ {0,3}(?:\x60{3,}|~{3,}|>|#{1,6}(?:[ \t]+|$)|"
