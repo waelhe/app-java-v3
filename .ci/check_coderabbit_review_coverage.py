@@ -1758,11 +1758,10 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         # stale comment from aborting the editor lookup for a newer valid one.
         created = item.get("created_at") or ""
         updated = item.get("updated_at") or ""
-        # Do not filter on creation time alone: CodeRabbit can reuse the App
-        # comment and update its head-bound declaration after a new push.
-        # GraphQL editor + lastEditedAt below prove whether the update is
-        # authentic and strictly newer than the push. An untouched old
-        # comment remains ineligible because its effective time is created_at.
+        # The comment must be newly created after this exact push. GitHub
+        # exposes lastEditedAt for the whole comment, not for an individual
+        # review-range block, so editing an older comment cannot prove that
+        # the block for this head was refreshed.
         if not created or not updated:
             continue
         # A GitHub App comment can be reused and edited, but lastEditedAt
