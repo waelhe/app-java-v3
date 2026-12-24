@@ -1992,7 +1992,7 @@ class FinalCandidateStateTests(unittest.TestCase):
         with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
             with self.assertRaisesRegex(
                     gate.GateError,
-                    "blocking CodeRabbit verdict arrived after final shard verification"):
+                    "latest CodeRabbit review changed after the final App declaration read or final shard verification"):
                 gate.verify_final_candidate_state(
                     Client(), 50, candidate, [candidate_review], True,
                     shard_review_items=[shard_item])
