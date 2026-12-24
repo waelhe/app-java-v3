@@ -1675,8 +1675,7 @@ class FinalCandidateStateTests(unittest.TestCase):
                 "candidate PR head changed after the final review-history read"):
             gate.verify_final_candidate_state(
                 Client(), 50, candidate, [self_review], True)
-        self.assertEqual(calls, [
-            ("pull", 50), ("reviews", 50), ("reviews", 50), ("pull", 50)])
+        self.assertEqual(calls, [("pull", 50), ("reviews", 50), ("pull", 50)])
 
     def test_manifest_revalidates_every_shard_review_before_final_candidate_verdict(self):
         candidate = self.candidate()
@@ -1714,8 +1713,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         gate.verify_final_candidate_state(
             Client(), 50, candidate, [bot_review], True, shard_review_items=[item])
         self.assertEqual(calls, [
-            ("pull", 51), ("reviews", 51), ("pull", 50),
-            ("reviews", 50), ("reviews", 50), ("pull", 50)])
+            ("pull", 51), ("reviews", 51), ("pull", 50), ("reviews", 50),
+            ("pull", 50)])
 
     def test_manifest_rejects_a_shard_review_changed_after_coverage_read(self):
         candidate = self.candidate()
