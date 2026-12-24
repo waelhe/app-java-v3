@@ -574,7 +574,7 @@ class MarkdownLineIndex:
             return "declaration"
         if MarkdownLineIndex.RAW_TAG_OPEN.match(line):
             return "raw-tag"
-        if re.match(r"^ {0,3}<details\\b", line, re.I):
+        if re.match(r"^ {0,3}<details\b", line, re.I):
             return "details"
         if MarkdownLineIndex.BLOCK_HTML.match(line):
             return "type6"
@@ -609,7 +609,7 @@ class MarkdownLineIndex:
             line = self.body[start:end]
 
             if active_kind in {"type6", "type7"}:
-                if not line.strip(" \\t"):
+                if not line.strip(" \t"):
                     for covered in range(block_start, index):
                         self.html_block_end[covered] = start
                     active_kind = None
