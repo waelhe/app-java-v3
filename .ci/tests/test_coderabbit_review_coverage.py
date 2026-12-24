@@ -266,6 +266,35 @@ class ParserTests(unittest.TestCase):
             ([], {"file-a.py"}),
         )
 
+    def test_literal_fence_inside_raw_html_does_not_limit_inline_code_scan(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "<details>\n"
+            + BT * 3 + "text\n"
+            "literal\n"
+            + BT * 3 + "\n"
+            "</details>\n\n"
+            "Example " + BT
+            + "<summary>Files selected for processing: 0</summary>" + BT + "."
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_details_html_block_continues_past_matching_close_until_blank_line(self):
+        # A CommonMark type-6 block does not stop at </details>; the apparent
+        # skipped heading remains literal HTML text and must still be parsed.
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            + BT + "<details><summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "* file-a.py\n"
+            "</details>\n"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
     def test_html_started_after_list_marker_is_raw_html_not_inline_code(self):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
@@ -1932,7 +1961,7 @@ class FinalCandidateStateTests(unittest.TestCase):
                 nonlocal push_reads
                 push_reads += 1
                 calls.append(("branch_push_time", branch, head_sha, source_repo))
-                return (app_declaration["head_pushed_at"] if push_reads <= 3
+                return (app_declaration["head_pushed_at"] if push_reads <= 4
                         else "2026-12-12T18:42:00Z")
 
         def read_declaration(*args, **kwargs):
@@ -1942,12 +1971,12 @@ class FinalCandidateStateTests(unittest.TestCase):
         with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
             with self.assertRaisesRegex(
                     gate.GateError,
-                    "branch activity changed after final shard review-history verification"):
+                    "branch activity changed during final shard review-history read"):
                 gate.verify_final_candidate_state(
                     Client(), 50, candidate, [candidate_review], True,
                     shard_review_items=[shard_item])
 
-        self.assertEqual(push_reads, 4)
+        self.assertEqual(push_reads, 5)
         self.assertEqual(calls[-1][0], "branch_push_time")
 
     def test_candidate_blocking_review_arriving_during_final_shard_reads_is_rejected(self):
@@ -3358,7 +3387,8 @@ class RunPathTests(ManifestTests):
 
         def checks_after_coverage(sha, source_repo=None):
             check_reads.append((sha, source_repo))
-            return [good_check] if len(check_reads) == 1 else [failed_later_check]
+            client.calls.append(("checks", sha, source_repo))
+            return [good_check] if len(check_reads) <= 2 else [failed_later_check]
 
         client.checks = checks_after_coverage
         client.workflow_run = lambda details_url: {
@@ -3372,13 +3402,19 @@ class RunPathTests(ManifestTests):
                 "latest trusted Dependency Review .* is not successful"):
             self.run_gate(client)
 
-        self.assertEqual(check_reads, [("head-A", None), ("head-A", None)])
-        self.assertIn(("reviews", 51), client.calls)
         self.assertEqual(
-            [call for call in client.calls if call == ("pull", 50)],
-            [("pull", 50)],
-            "the final candidate verification must not start after failed alternative evidence",
+            check_reads, [("head-A", None), ("head-A", None), ("head-A", None)])
+        self.assertIn(("reviews", 51), client.calls)
+        third_check_read = max(
+            index for index, call in enumerate(client.calls) if call == ("checks", "head-A", None))
+        final_candidate_review_read = max(
+            index for index, call in enumerate(client.calls) if call == ("reviews", 50))
+        self.assertLess(final_candidate_review_read, third_check_read)
+        self.assertEqual(
+            len([call for call in client.calls if call == ("pull", 50)]), 3,
+            "the candidate identity must have been checked before final alternative evidence",
         )
+        self.assertEqual(client.calls[-1], ("checks", "head-A", None))
 
     def test_no_direct_coderabbit_paths_requires_a_review_shard_even_with_manual_alternative(self):
         client = self._partial_direct_candidate_with_shard(["src/B.java"])

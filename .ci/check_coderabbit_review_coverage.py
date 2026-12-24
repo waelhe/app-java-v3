@@ -601,7 +601,6 @@ class MarkdownLineIndex:
     def _index_html_blocks(self):
         active_kind = None
         active_fence = None
-        details_parser = None
         block_start = 0
         paragraph_open = False
 
@@ -613,16 +612,6 @@ class MarkdownLineIndex:
                     for covered in range(block_start, index):
                         self.html_block_end[covered] = start
                     active_kind = None
-                    paragraph_open = False
-                continue
-
-            if active_kind == "details":
-                details_parser.feed(line)
-                if details_parser.depth == 0:
-                    for covered in range(block_start, index + 1):
-                        self.html_block_end[covered] = next_start
-                    active_kind = None
-                    details_parser = None
                     paragraph_open = False
                 continue
 
@@ -673,16 +662,11 @@ class MarkdownLineIndex:
 
             block_start = index
             paragraph_open = False
-            if kind == "details":
-                details_parser = DetailsDepthParser()
-                details_parser.feed(html_line)
-                if details_parser.depth == 0:
-                    self.html_block_end[index] = next_start
-                    details_parser = None
-                else:
-                    active_kind = "details"
-            elif kind in {"type6", "type7"}:
-                active_kind = kind
+            if kind in {"details", "type6", "type7"}:
+                # CommonMark type-6 HTML blocks terminate at a blank line,
+                # not at a matching </details> tag. Markdown resumes after
+                # that blank line even when the HTML element remains open.
+                active_kind = "type6" if kind == "details" else kind
             elif self._html_terminator(kind, html_line):
                 self.html_block_end[index] = next_start
             else:
@@ -845,17 +829,21 @@ def mask_inline_code_spans(body):
     visible: an unclosed fence must not hide a real skipped-file declaration.
     """
     body = body or ""
+    full_line_index = MarkdownLineIndex(body, len(body))
     limit = len(body)
-    offset = 0
-    for line in body.splitlines(keepends=True):
+    for line_number, (start, end, _next_start) in enumerate(full_line_index.lines):
+        # Fence-looking text inside raw HTML blocks is literal HTML content,
+        # not a Markdown fence and must not truncate the later declaration scan.
+        if full_line_index.html_block_end[line_number] is not None:
+            continue
+        line = body[start:end]
         opening = re.match(
             r"^ {0,3}(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$", line)
         if opening is not None:
             marker = opening.group(1)[0]
             if not (marker == chr(96) and chr(96) in opening.group(2)):
-                limit = offset
+                limit = start
                 break
-        offset += len(line)
 
     masked = list(body)
     line_index = MarkdownLineIndex(body, limit)
@@ -1406,6 +1394,13 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             == shard["review_snapshot"],
             f"shard PR #{shard_number} review evidence changed after final branch activity verification",
         )
+        # The review-history request is itself a race window: the branch may
+        # move away from the reviewed SHA and return while GitHub serves the
+        # review snapshot. Re-read activity after that snapshot as well.
+        post_review_shard_push = _head_pushed_at(
+            client, shard["head_sha"], final_shard)
+        need(post_review_shard_push == declaration["head_pushed_at"],
+             f"shard PR #{shard_number} branch activity changed during final shard review-history read; re-run this gate")
 
     # Only App-backed shards add mutable remote reads after the first
     # candidate review snapshot. Re-read the candidate verdict after those
@@ -1439,6 +1434,11 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             initial_reviews, candidate["head"]["sha"], BOT),
         "CodeRabbit review evidence changed after final shard verification; re-run this gate",
     )
+    if app_declaration is not None:
+        post_review_candidate_push = _head_pushed_at(
+            client, candidate["head"]["sha"], current)
+        need(post_review_candidate_push == app_declaration["head_pushed_at"],
+             "candidate branch activity changed during final review-history read; re-run this gate")
 
     # Manual approvals are checked against the same post-evidence review
     # snapshot, so a dismissal or superseding review during the final
@@ -2472,6 +2472,28 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         app_declaration=app_declaration,
         manual_review_items=manifest.get("alternativeCoverage", []),
         shard_review_items=shard_review_items)
+
+    # Check runs are mutable independently of the PR/review history. Validate
+    # every trusted check once more after all shard, App-comment, branch-
+    # activity, and candidate-review reads; a newly failed Dependency Review
+    # must not leave an earlier successful run authoritative at PASS time.
+    for item in manifest.get("alternativeCoverage", []):
+        if item.get("kind") == "check":
+            verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
+
+    # Keep the live candidate PR identity as the final remote read before PASS.
+    final_candidate = client.pull(number)
+    need(final_candidate.get("state") == "open",
+         "candidate PR closed after final alternative-check verification; re-run this gate")
+    need(final_candidate.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
+         and final_candidate.get("base", {}).get("sha") == candidate["base"]["sha"],
+         "candidate PR base changed after final alternative-check verification; re-run this gate")
+    final_candidate_head = final_candidate.get("head") or {}
+    need(final_candidate_head.get("sha") == candidate["head"]["sha"]
+         and final_candidate_head.get("ref") == candidate["head"].get("ref")
+         and (final_candidate_head.get("repo") or {}).get("full_name")
+             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
+         "candidate PR head changed after final alternative-check verification; re-run this gate")
     print(f"PASS — candidate {head_sha}; paths={len(candidate_changes)} "
           f"(coverage obligation {len(obligation)} + gate metadata {len(gate_metadata)}), "
           f"CodeRabbit={len(reviewed)}, alternatives={len(alternatives)}, "
