@@ -581,6 +581,7 @@ class MarkdownLineIndex:
 
     def _index_html_blocks(self):
         active_kind = None
+        active_fence = None
         block_start = 0
         paragraph_open = False
 
@@ -603,11 +604,33 @@ class MarkdownLineIndex:
                     paragraph_open = False
                 continue
 
-            # A block may begin in a list item's content, e.g. "- <details>".
-            # Strip only markers accepted by the list-container pass; blindly
-            # stripping indented markers could misclassify indented code.
+            # Fenced code blocks take precedence over HTML blocks. Without
+            # this state, a literal <details> example inside a fence can mark
+            # subsequent real declarations as raw HTML during the pre-scan.
+            # Raw HTML handling above takes precedence over fences: backticks
+            # inside an HTML block are literal text.
             marker = self.LIST_MARKER.match(line) if self.list_item_marker[index] else None
             html_line = line[marker.end():] if marker is not None else line
+            if active_fence is not None:
+                fence_marker, fence_length = active_fence
+                closing = re.compile(
+                    r"^ {0,3}" + re.escape(fence_marker) + "{" + str(fence_length)
+                    + r",}[ \t]*(?:\r\n|\n|\r)?$")
+                if closing.fullmatch(html_line):
+                    active_fence = None
+                continue
+
+            opening = re.match(
+                r"^ {0,3}(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$",
+                html_line,
+            )
+            if opening is not None:
+                fence = opening.group(1)
+                info = opening.group(2)
+                if fence[0] != chr(96) or chr(96) not in info:
+                    active_fence = (fence[0], len(fence))
+                    continue
+
             kind = self._html_kind(html_line, False if marker is not None else paragraph_open)
             if kind is None:
                 if marker is not None:
@@ -1346,23 +1369,31 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             f"shard PR #{shard_number} review evidence changed after final branch activity verification",
         )
 
-    # Re-read the candidate's formal verdict only after every App-backed
-    # shard has completed its final mutable evidence checks. A new blocking
-    # CodeRabbit verdict or revoked manual approval must not survive to PASS.
-    if app_declaration is not None:
-        verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
-
-    post_evidence_reviews = client.reviews(number)
+    # Only App-backed shards add mutable remote reads after the first
+    # candidate review snapshot. Re-read the candidate verdict after those
+    # reads (and after the candidate CodeRabbit check when using an App
+    # declaration), while avoiding an unnecessary duplicate request on the
+    # direct-review path with no App-backed shards.
+    has_app_backed_shards = any(
+        shard.get("app_declaration") is not None
+        for shard in (shard_review_items or [])
+    )
+    if app_declaration is not None or has_app_backed_shards:
+        if app_declaration is not None:
+            verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
+        post_evidence_reviews = client.reviews(number)
+    else:
+        post_evidence_reviews = final_reviews
     post_evidence_latest = latest_review(
         post_evidence_reviews, candidate["head"]["sha"], BOT)
     if require_head_review:
         need(post_evidence_latest is not None
              and post_evidence_latest.get("state") in GOOD_STATES,
-             "the latest CodeRabbit review changed after final shard verification; re-run this gate")
+             "the latest CodeRabbit review changed after the final App declaration read or final shard verification; re-run this gate")
     else:
         need(post_evidence_latest is None
              or post_evidence_latest.get("state") in GOOD_STATES,
-             "a blocking CodeRabbit verdict arrived after final shard verification; re-run this gate")
+             "a blocking CodeRabbit verdict arrived after the final App declaration read or final shard verification; re-run this gate")
     need(
         candidate_review_snapshot(
             post_evidence_reviews, candidate["head"]["sha"], BOT)
