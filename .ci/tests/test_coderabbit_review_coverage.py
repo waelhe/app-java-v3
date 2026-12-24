@@ -113,7 +113,7 @@ class ParserTests(unittest.TestCase):
     def test_ignores_skipped_file_example_inside_a_closed_fenced_code_block(self):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
-            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
             + BT * 3 + "html\n"
             "<details><summary>Files skipped from review: 1</summary>\n"
             "<dl><dd>\n* file-a.py\n</dd></dl></details>\n"
@@ -2084,9 +2084,11 @@ class FinalCandidateStateTests(unittest.TestCase):
         # the candidate PR is still the last remote request before PASS.
         self.assertLess(first_shard_review, final_app_comment)
         self.assertLess(final_app_comment, final_shard_pull)
-        self.assertLess(final_shard_pull, final_activity_read)
-        self.assertLess(final_activity_read, final_shard_reviews)
-        self.assertLess(final_shard_reviews, final_candidate_reviews)
+        self.assertLess(final_shard_pull, final_shard_reviews)
+        # Re-read the branch activity after the final review-history request,
+        # not before it, to detect an away-and-back push during that request.
+        self.assertLess(final_shard_reviews, final_activity_read)
+        self.assertLess(final_activity_read, final_candidate_reviews)
         self.assertLess(final_candidate_reviews, final_candidate_pull)
         self.assertLess(calls.index(("checks", "shard-A", None)), final_shard_reviews)
         self.assertEqual(calls[-1], ("pull", 50))

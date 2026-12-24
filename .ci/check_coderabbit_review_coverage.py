@@ -846,7 +846,8 @@ def mask_inline_code_spans(body):
                 break
 
     masked = list(body)
-    line_index = MarkdownLineIndex(body, limit)
+    line_index = (full_line_index if limit == len(body)
+                  else MarkdownLineIndex(body, limit))
     line_number = 0
     index = 0
     cached_block_end = -1
