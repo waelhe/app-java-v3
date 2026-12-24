@@ -502,7 +502,7 @@ class MarkdownLineIndex:
     RAW_TAG_END = re.compile(r"</\s*(?:script|pre|style|textarea)\s*>", re.I)
     TYPE7_HTML = re.compile(
         r"""^[ ]{0,3}(?:
-            </[A-Za-z][A-Za-z0-9-]*[ \t]*
+            </[A-Za-z][A-Za-z0-9-]*[ \t]*>
             |
             <[A-Za-z][A-Za-z0-9-]*
             (?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*
