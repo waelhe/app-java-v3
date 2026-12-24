@@ -492,7 +492,7 @@ class MarkdownLineIndex:
 
     LINE_BREAK = re.compile(r"\r\n|\r|\n")
     LIST_MARKER = re.compile(
-        r"^(?P<indent> {0,3})(?:(?P<bullet>[*+-])|(?P<ordered>[0-9]{1,9}[.)]))[ \t]+"
+        r"^(?P<indent> *)(?:(?P<bullet>[*+-])|(?P<ordered>[0-9]{1,9}[.)]))(?P<separator>[ \t]+)"
     )
     BLOCK_HTML = re.compile(
         r"^ {0,3}(?:</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)\b)",
@@ -500,6 +500,12 @@ class MarkdownLineIndex:
     )
     RAW_TAG_OPEN = re.compile(r"^ {0,3}<\s*(?:script|pre|style|textarea)\b", re.I)
     RAW_TAG_END = re.compile(r"</\s*(?:script|pre|style|textarea)\s*>", re.I)
+    TYPE7_HTML = re.compile(
+        r"""^ {0,3}(?:</[A-Za-z][A-Za-z0-9-]*[ \t]*>|<[A-Za-z][A-Za-z0-9-]*"
+        r"(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+        r"(?:[ \t]*=[ \t]*(?:[^\s"'=<>\\x60]+|'[^']*'|"[^"]*"))?)*"
+        r"[ \t]*/?>)[ \t]*$"""
+    )
     BLOCK_INTERRUPT = re.compile(
         r"^ {0,3}(?:\x60{3,}|~{3,}|>|#{1,6}(?:[ \t]+|$)|"
         r"(?:\*{3,}|-{3,}|_{3,})[ \t]*$|"
@@ -522,7 +528,7 @@ class MarkdownLineIndex:
         self._index_list_context()
 
     @staticmethod
-    def _html_kind(line):
+    def _html_kind(line, paragraph_open=False):
         if re.match(r"^ {0,3}<!--", line):
             return "comment"
         if re.match(r"^ {0,3}<\?", line):
@@ -535,6 +541,10 @@ class MarkdownLineIndex:
             return "raw-tag"
         if MarkdownLineIndex.BLOCK_HTML.match(line):
             return "type6"
+        # CommonMark HTML block type 7 starts with a complete standalone
+        # open/close tag, but unlike types 1-6 it cannot interrupt a paragraph.
+        if not paragraph_open and MarkdownLineIndex.TYPE7_HTML.fullmatch(line):
+            return "type7"
         return None
 
     @classmethod
@@ -554,15 +564,17 @@ class MarkdownLineIndex:
     def _index_html_blocks(self):
         active_kind = None
         block_start = 0
+        paragraph_open = False
 
         for index, (start, end, next_start) in enumerate(self.lines):
             line = self.body[start:end]
 
-            if active_kind == "type6":
+            if active_kind in {"type6", "type7"}:
                 if not line.strip(" \t"):
                     for covered in range(block_start, index):
                         self.html_block_end[covered] = start
                     active_kind = None
+                    paragraph_open = False
                 continue
 
             if active_kind is not None:
@@ -570,13 +582,24 @@ class MarkdownLineIndex:
                     for covered in range(block_start, index + 1):
                         self.html_block_end[covered] = next_start
                     active_kind = None
+                    paragraph_open = False
                 continue
 
-            kind = self._html_kind(line)
+            kind = self._html_kind(line, paragraph_open)
             if kind is None:
+                marker = self.LIST_MARKER.match(line)
+                if marker is not None and len(marker.group("indent")) <= 3:
+                    # Text after a list marker opens a paragraph inside its item.
+                    paragraph_open = bool(line[marker.end():].strip())
+                elif self.BLOCK_INTERRUPT.match(line):
+                    paragraph_open = False
+                else:
+                    paragraph_open = bool(line.strip()) and not line.startswith("    ")
                 continue
+
             block_start = index
-            if kind == "type6":
+            paragraph_open = False
+            if kind in {"type6", "type7"}:
                 active_kind = kind
             elif self._html_terminator(kind, line):
                 self.html_block_end[index] = next_start
@@ -588,51 +611,91 @@ class MarkdownLineIndex:
                 self.html_block_end[covered] = self.limit
 
     def _index_list_context(self):
-        active_list = False
+        # Each item records its marker column and the content column following
+        # its marker. A nested marker is recognized only in the CommonMark
+        # indentation window of its parent's content, not merely because it
+        # has four or more leading spaces (which could be indented code).
+        containers = []
         paragraph_open = False
 
         for index, (start, end, _next_start) in enumerate(self.lines):
             line = self.body[start:end]
             if not line.strip(" \t"):
-                active_list = False
+                containers.clear()
                 paragraph_open = False
                 continue
 
             if self.html_block_end[index] is not None:
-                active_list = False
+                containers.clear()
                 paragraph_open = False
                 continue
 
             marker = self.LIST_MARKER.match(line)
             if marker is not None:
-                ordered = marker.group("ordered")
-                starts_item = (
-                    marker.group("bullet") is not None
-                    or active_list
-                    or not paragraph_open
-                    or (ordered is not None and int(ordered[:-1]) == 1)
-                )
-                if starts_item:
+                indent = len(marker.group("indent"))
+                marker_text = marker.group("bullet") or marker.group("ordered")
+                column = indent + len(marker_text)
+                for char in marker.group("separator"):
+                    column += 4 - (column % 4) if char == "\t" else 1
+                item = {"marker_indent": indent, "content_indent": column}
+
+                while containers and indent < containers[-1]["marker_indent"]:
+                    containers.pop()
+
+                accepted = False
+                while containers:
+                    parent = containers[-1]
+                    if indent == parent["marker_indent"]:
+                        containers[-1] = item
+                        accepted = True
+                        break
+                    if parent["content_indent"] <= indent <= parent["content_indent"] + 3:
+                        containers.append(item)
+                        accepted = True
+                        break
+                    if indent < parent["content_indent"]:
+                        containers.pop()
+                        continue
+                    break
+
+                if not containers and not accepted:
+                    ordered = marker.group("ordered")
+                    starts_root_list = (
+                        indent <= 3
+                        and (
+                            not paragraph_open
+                            or marker.group("bullet") is not None
+                            or (ordered is not None and int(ordered[:-1]) == 1)
+                        )
+                    )
+                    if starts_root_list:
+                        containers.append(item)
+                        accepted = True
+
+                if accepted:
                     self.list_item_marker[index] = True
                     self.list_context[index] = True
-                    active_list = True
-                    paragraph_open = False
+                    paragraph_open = bool(line[marker.end():].strip())
                 else:
                     # An ordered marker other than 1 does not interrupt an
                     # already-open paragraph under CommonMark 0.31.2.
                     paragraph_open = True
                 continue
 
-            if active_list:
+            if containers:
                 self.list_context[index] = True
-                if self.BLOCK_INTERRUPT.match(line):
+                if self.BLOCK_INTERRUPT.match(line) and len(line) - len(line.lstrip(" ")) <= 3:
                     self.list_context[index] = False
-                    active_list = False
+                    containers.clear()
                     paragraph_open = False
+                else:
+                    paragraph_open = True
             elif self.BLOCK_INTERRUPT.match(line):
                 paragraph_open = False
             else:
-                paragraph_open = True
+                # Four-space indentation outside a list is an indented code
+                # block, not an open paragraph.
+                paragraph_open = not line.startswith("    ")
 
     def line_number(self, position):
         low, high = 0, len(self.lines)
@@ -678,6 +741,16 @@ def markdown_block_end(body, position, limit, line_index=None, line_number=None)
     return limit, False
 
 
+def _is_backslash_escaped(text, position):
+    """Return whether a punctuation character is escaped by an odd backslash run."""
+    cursor = position - 1
+    count = 0
+    while cursor >= 0 and text[cursor] == "\\":
+        count += 1
+        cursor -= 1
+    return count % 2 == 1
+
+
 def mask_inline_code_spans(body):
     """Mask Markdown inline-code spans without changing source offsets.
 
@@ -708,7 +781,7 @@ def mask_inline_code_spans(body):
         while (line_number + 1 < len(line_index.lines)
                and line_index.lines[line_number + 1][0] <= index):
             line_number += 1
-        if body[index] != chr(96):
+        if body[index] != chr(96) or _is_backslash_escaped(body, index):
             index += 1
             continue
         run_end = index
@@ -1261,9 +1334,10 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
 
     # Re-read App-backed shard branch activity after the final review
     # history. A shard can move away from its reviewed SHA and return to the
-    # same SHA while the review-history request is in flight. Keep this check
-    # BEFORE the final candidate PR read, which must remain the last remote
-    # request before PASS.
+    # same SHA while the review-history request is in flight. Then re-read
+    # that shard's formal verdict AFTER the activity lookup: a dismissal or
+    # newer blocking review must not survive the last evidence check.
+    # Keep the candidate PR read last, immediately before PASS.
     for shard in shard_review_items or []:
         declaration = shard.get("app_declaration")
         if declaration is None:
@@ -1284,6 +1358,20 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             client, shard["head_sha"], final_shard)
         need(final_shard_push == declaration["head_pushed_at"],
              f"shard PR #{shard_number} branch activity changed after final shard review-history verification; re-run this gate")
+
+        final_shard_reviews = client.reviews(shard_number)
+        final_shard_review = exact_review(
+            final_shard_reviews, shard["review_id"], shard["head_sha"], BOT, GOOD_STATES)
+        final_shard_latest = latest_review(
+            final_shard_reviews, shard["head_sha"], BOT)
+        need(final_shard_latest is not None
+             and final_shard_latest.get("id") == final_shard_review["id"],
+             f"shard PR #{shard_number} review is no longer the latest accepted review after final branch activity verification")
+        need(
+            candidate_review_snapshot(final_shard_reviews, shard["head_sha"], BOT)
+            == shard["review_snapshot"],
+            f"shard PR #{shard_number} review evidence changed after final branch activity verification",
+        )
 
     # This is deliberately the final remote request before PASS.
     final_pull = client.pull(number)
@@ -1670,6 +1758,12 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         # authentic and strictly newer than the push. An untouched old
         # comment remains ineligible because its effective time is created_at.
         if not created or not updated:
+            continue
+        # A GitHub App comment can be reused and edited, but lastEditedAt
+        # timestamps the entire comment, not the particular review-range
+        # block. A newer edit therefore cannot prove that this head's block
+        # was rewritten; accept only a comment created after this exact push.
+        if created <= head_pushed_at:
             continue
         if newest_blocking and created <= newest_blocking:
             continue
