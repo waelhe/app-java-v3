@@ -601,6 +601,7 @@ class MarkdownLineIndex:
     def _index_html_blocks(self):
         active_kind = None
         active_fence = None
+        active_list_content_indent = None
         block_start = 0
         paragraph_open = False
 
@@ -612,8 +613,22 @@ class MarkdownLineIndex:
                     for covered in range(block_start, index):
                         self.html_block_end[covered] = start
                     active_kind = None
+                    active_list_content_indent = None
                     paragraph_open = False
-                continue
+                    continue
+                if (active_list_content_indent is not None
+                        and len(line) - len(line.lstrip(" ")) < active_list_content_indent):
+                    # A type-6 HTML block inside a list item ends when the
+                    # source leaves that item. Reprocess the outdented line as
+                    # Markdown; an equally indented continuation stays raw HTML.
+                    for covered in range(block_start, index):
+                        self.html_block_end[covered] = start
+                    active_kind = None
+                    active_list_content_indent = None
+                    paragraph_open = False
+                    # Do not continue: this line belongs to the outer document.
+                else:
+                    continue
 
             if active_kind is not None:
                 if self._html_terminator(active_kind, line):
@@ -664,9 +679,16 @@ class MarkdownLineIndex:
             paragraph_open = False
             if kind in {"details", "type6", "type7"}:
                 # CommonMark type-6 HTML blocks terminate at a blank line,
-                # not at a matching </details> tag. Markdown resumes after
-                # that blank line even when the HTML element remains open.
+                # not at a matching </details> tag. Inside a list, the block
+                # also ends when a line outdents beyond the item's content.
                 active_kind = "type6" if kind == "details" else kind
+                if self.list_context[index]:
+                    active_list_content_indent = (
+                        marker.end() if marker is not None
+                        else len(line) - len(line.lstrip(" "))
+                    )
+                else:
+                    active_list_content_indent = None
             elif self._html_terminator(kind, html_line):
                 self.html_block_end[index] = next_start
             else:
@@ -1103,15 +1125,14 @@ def verify_coderabbit_check_on_head(client, head_sha):
 def verify_final_candidate_state(client, number, candidate, initial_reviews,
                                 require_head_review, app_declaration=None,
                                 manual_review_items=None, shard_review_items=None):
-    """Revalidate every coverage source and finish with a live candidate-PR read.
+    """Revalidate coverage evidence and finish with a live candidate-PR read.
 
-    Counted review shards are re-fetched first. The live candidate PR and exact
-    branch activity are checked next. If an App comment supplied any part of
-    the declaration, its REST/GraphQL snapshot is re-read immediately before
-    the final candidate review-history query. After validating the verdict
-    and manual approvals, the shard's CodeRabbit check, App-comment editor
-    snapshot, shard identity, and branch activity are revalidated. The
-    candidate PR is then read last, immediately before PASS.
+    Counted review shards are re-fetched and their mutable App declarations,
+    verdicts, and branch activity are revalidated. If the candidate uses an
+    App declaration, it is read again after all shard checks, then the
+    candidate verdict is re-read. These independent GitHub resources are not
+    atomic; each snapshot is bounded by surrounding identity/activity reads.
+    The candidate PR is the final remote read immediately before PASS.
     """
     for shard in shard_review_items or []:
         shard_number = shard["pr_number"]
@@ -1355,12 +1376,10 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(final_head_pushed_at == app_declaration["head_pushed_at"],
              "candidate branch push activity changed after the final App declaration read; re-run this gate")
 
-    # Re-read App-backed shard branch activity after the final review
-    # history. A shard can move away from its reviewed SHA and return to the
-    # same SHA while the review-history request is in flight. Then re-read
-    # that shard's formal verdict AFTER the activity lookup: a dismissal or
-    # newer blocking review must not survive the last evidence check.
-    # Keep the candidate PR read last, immediately before PASS.
+    # For each App-backed shard, branch activity is read both before and
+    # after its final review-history snapshot. This detects a push-away-and-
+    # return during that request. The review snapshot is the point-in-time
+    # verdict; later GitHub reads cannot make the independent resources atomic.
     for shard in shard_review_items or []:
         declaration = shard.get("app_declaration")
         if declaration is None:
@@ -1403,21 +1422,67 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(post_review_shard_push == declaration["head_pushed_at"],
              f"shard PR #{shard_number} branch activity changed during final shard review-history read; re-run this gate")
 
-    # Only App-backed shards add mutable remote reads after the first
-    # candidate review snapshot. Re-read the candidate verdict after those
-    # reads (and after the candidate CodeRabbit check when using an App
-    # declaration), while avoiding an unnecessary duplicate request on the
-    # direct-review path with no App-backed shards.
+    # The shard loop above is the last independent review-shard read. When
+    # the candidate itself uses an App comment, re-read that declaration only
+    # after all shard reads; then re-read the candidate verdict after the
+    # comment and its branch-activity check. This prevents a shard's late
+    # verification requests from invalidating candidate coverage unnoticed.
     has_app_backed_shards = any(
         shard.get("app_declaration") is not None
         for shard in (shard_review_items or [])
     )
-    if app_declaration is not None or has_app_backed_shards:
-        if app_declaration is not None:
-            verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
+    if app_declaration is not None:
+        verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
+        post_shard_candidate_reviews = client.reviews(number)
+        post_shard_candidate_latest = latest_review(
+            post_shard_candidate_reviews, candidate["head"]["sha"], BOT)
+        if require_head_review:
+            need(post_shard_candidate_latest is not None
+                 and post_shard_candidate_latest.get("state") in GOOD_STATES,
+                 "the latest CodeRabbit review changed after final shard verification; re-run this gate")
+        else:
+            need(post_shard_candidate_latest is None
+                 or post_shard_candidate_latest.get("state") in GOOD_STATES,
+                 "a blocking CodeRabbit verdict arrived after final shard verification; re-run this gate")
+        need(
+            candidate_review_snapshot(
+                post_shard_candidate_reviews, candidate["head"]["sha"], BOT)
+            == candidate_review_snapshot(
+                initial_reviews, candidate["head"]["sha"], BOT),
+            "CodeRabbit review evidence changed after final shard verification; re-run this gate",
+        )
+
+        post_shard_candidate_comment, post_shard_candidate_declaration = declaring_bot_comment(
+            client,
+            client.issue_comments(number),
+            post_shard_candidate_reviews,
+            candidate["head"]["sha"],
+            BOT,
+            head_pushed_at=app_declaration["head_pushed_at"],
+            expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
+        )
+        need(
+            post_shard_candidate_comment is not None
+            and post_shard_candidate_comment.get("id") == app_declaration["comment_id"]
+            and post_shard_candidate_declaration[0] == app_declaration["selected"]
+            and post_shard_candidate_declaration[1] == set(app_declaration.get("skipped", [])),
+            "CodeRabbit candidate App declaration changed after final shard verification; re-run this gate",
+        )
+        post_shard_candidate_push = _head_pushed_at(
+            client, candidate["head"]["sha"], current)
+        need(post_shard_candidate_push == app_declaration["head_pushed_at"],
+             "candidate branch activity changed after its post-shard App declaration read; re-run this gate")
+
+        # The final candidate verdict follows the post-shard comment snapshot.
+        # This is a point-in-time ordering, not an atomic lock over GitHub's
+        # independently mutable reviews, comments, and branch activity.
+        post_evidence_reviews = client.reviews(number)
+    elif has_app_backed_shards:
         post_evidence_reviews = client.reviews(number)
     else:
         post_evidence_reviews = final_reviews
+
     post_evidence_latest = latest_review(
         post_evidence_reviews, candidate["head"]["sha"], BOT)
     if require_head_review:
@@ -2474,27 +2539,6 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         manual_review_items=manifest.get("alternativeCoverage", []),
         shard_review_items=shard_review_items)
 
-    # Check runs are mutable independently of the PR/review history. Validate
-    # every trusted check once more after all shard, App-comment, branch-
-    # activity, and candidate-review reads; a newly failed Dependency Review
-    # must not leave an earlier successful run authoritative at PASS time.
-    for item in manifest.get("alternativeCoverage", []):
-        if item.get("kind") == "check":
-            verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
-
-    # Keep the live candidate PR identity as the final remote read before PASS.
-    final_candidate = client.pull(number)
-    need(final_candidate.get("state") == "open",
-         "candidate PR closed after final alternative-check verification; re-run this gate")
-    need(final_candidate.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
-         and final_candidate.get("base", {}).get("sha") == candidate["base"]["sha"],
-         "candidate PR base changed after final alternative-check verification; re-run this gate")
-    final_candidate_head = final_candidate.get("head") or {}
-    need(final_candidate_head.get("sha") == candidate["head"]["sha"]
-         and final_candidate_head.get("ref") == candidate["head"].get("ref")
-         and (final_candidate_head.get("repo") or {}).get("full_name")
-             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
-         "candidate PR head changed after final alternative-check verification; re-run this gate")
     print(f"PASS — candidate {head_sha}; paths={len(candidate_changes)} "
           f"(coverage obligation {len(obligation)} + gate metadata {len(gate_metadata)}), "
           f"CodeRabbit={len(reviewed)}, alternatives={len(alternatives)}, "

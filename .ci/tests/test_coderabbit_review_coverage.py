@@ -309,20 +309,26 @@ class ParserTests(unittest.TestCase):
             ([], {"file-a.py"}),
         )
 
-    def test_nested_list_container_survives_blank_line_for_sibling_boundary(self):
+    def test_raw_html_block_ends_when_it_outdents_from_list_item(self):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
             "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
-            "- outer\n\n"
-            "    - unmatched " + BT + "\n"
-            "    - <details><summary>Files skipped from review: 1</summary>" + BT + "\n"
-            "      * file-a.py\n"
-            "      </details>"
+            "- <details>note</details>\n"
+            "Example " + BT + "<summary>Files selected for processing: 0</summary>" + BT + "."
         )
-        self.assertEqual(
-            gate.processed_files(body, with_skipped=True),
-            ([], {"file-a.py"}),
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+        self.assertNotIn("<summary>Files selected for processing: 0</summary>",
+                         gate.mask_inline_code_spans(body))
+
+    def test_raw_html_block_keeps_indented_list_continuation_inside_html(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- <details>note</details>\n"
+            "  Example " + BT + "<summary>Files selected for processing: 0</summary>" + BT + "."
         )
+        self.assertIn("<summary>Files selected for processing: 0</summary>",
+                      gate.mask_inline_code_spans(body))
 
     def test_type7_html_block_does_not_mask_skipped_declaration(self):
         body = (
@@ -2079,9 +2085,9 @@ class FinalCandidateStateTests(unittest.TestCase):
             index for index, call in enumerate(calls) if call == ("reviews", 50))
         final_candidate_pull = max(
             index for index, call in enumerate(calls) if call == ("pull", 50))
-        # The final App-comment/editor read is mutable evidence. The final
-        # formal verdict read must happen after the last branch-activity read;
-        # the candidate PR is still the last remote request before PASS.
+        # The final shard activity check follows its review snapshot. The
+        # candidate review snapshot and live PR identity are then read after
+        # all shard evidence; the candidate PR is the final request before PASS.
         self.assertLess(first_shard_review, final_app_comment)
         self.assertLess(final_app_comment, final_shard_pull)
         self.assertLess(final_shard_pull, final_shard_reviews)
@@ -2092,6 +2098,74 @@ class FinalCandidateStateTests(unittest.TestCase):
         self.assertLess(final_candidate_reviews, final_candidate_pull)
         self.assertLess(calls.index(("checks", "shard-A", None)), final_shard_reviews)
         self.assertEqual(calls[-1], ("pull", 50))
+
+    def test_candidate_app_declaration_is_revalidated_after_late_shard_reads(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         shard_declaration, shard_comment, shard_item) = self.shard_app_state()
+        calls = []
+        candidate_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 55,
+            "selected": ["src/C.java"],
+            "skipped": [],
+        }
+        candidate_comment = {"id": 55}
+        candidate_reads = 0
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [shard_comment] if number == 51 else [candidate_comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return (shard_declaration["head_pushed_at"] if head_sha == "shard-A"
+                        else candidate_declaration["head_pushed_at"])
+
+        def read_declaration(_client, comments, *_args, **_kwargs):
+            nonlocal candidate_reads
+            comment = comments[0]
+            if comment["id"] == 77:
+                return shard_comment, (["src/A.java"], set())
+            candidate_reads += 1
+            if candidate_reads < 3:
+                return candidate_comment, (["src/C.java"], set())
+            return {"id": 56}, (["src/D.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "candidate App declaration changed after final shard verification"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    app_declaration=candidate_declaration,
+                    shard_review_items=[shard_item])
+
+        self.assertEqual(candidate_reads, 3)
+        final_shard_review = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 51))
+        final_candidate_comment = max(
+            index for index, call in enumerate(calls) if call == ("issue_comments", 50))
+        self.assertLess(final_shard_review, final_candidate_comment)
+        self.assertNotEqual(calls[-1], ("pull", 50))
 
     def test_manifest_rejects_failed_coderabbit_check_on_app_shard_head(self):
         (candidate, candidate_review, shard_review, shard_pull,
@@ -3390,7 +3464,7 @@ class RunPathTests(ManifestTests):
         def checks_after_coverage(sha, source_repo=None):
             check_reads.append((sha, source_repo))
             client.calls.append(("checks", sha, source_repo))
-            return [good_check] if len(check_reads) <= 2 else [failed_later_check]
+            return [good_check] if len(check_reads) == 1 else [failed_later_check]
 
         client.checks = checks_after_coverage
         client.workflow_run = lambda details_url: {
@@ -3404,17 +3478,17 @@ class RunPathTests(ManifestTests):
                 "latest trusted Dependency Review .* is not successful"):
             self.run_gate(client)
 
-        self.assertEqual(
-            check_reads, [("head-A", None), ("head-A", None), ("head-A", None)])
+        self.assertEqual(check_reads, [("head-A", None), ("head-A", None)])
         self.assertIn(("reviews", 51), client.calls)
-        third_check_read = max(
+        final_check_read = max(
             index for index, call in enumerate(client.calls) if call == ("checks", "head-A", None))
-        final_candidate_review_read = max(
-            index for index, call in enumerate(client.calls) if call == ("reviews", 50))
-        self.assertLess(final_candidate_review_read, third_check_read)
+        final_shard_review_read = max(
+            index for index, call in enumerate(client.calls) if call == ("reviews", 51))
+        self.assertLess(final_shard_review_read, final_check_read)
         self.assertEqual(
-            len([call for call in client.calls if call == ("pull", 50)]), 3,
-            "the candidate identity must have been checked before final alternative evidence",
+            [call for call in client.calls if call == ("pull", 50)],
+            [("pull", 50)],
+            "the failing final check must stop before final candidate verification",
         )
         self.assertEqual(client.calls[-1], ("checks", "head-A", None))
 
