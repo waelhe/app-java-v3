@@ -250,6 +250,51 @@ class ParserTests(unittest.TestCase):
             ([], {"file-a.py"}),
         )
 
+    def test_fence_looking_backticks_inside_raw_html_are_not_markdown_fences(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details>\n"
+            + BT * 3 + "html\n"
+            "<summary>Files skipped from review: 1</summary>\n"
+            "* file-a.py\n"
+            + BT * 3 + "\n"
+            "</details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_html_started_after_list_marker_is_raw_html_not_inline_code(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- <details>\n"
+            "  " + BT + "<summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "  * file-a.py\n"
+            "  </details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_nested_list_container_survives_blank_line_for_sibling_boundary(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- outer\n\n"
+            "    - unmatched " + BT + "\n"
+            "    - <details><summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "      * file-a.py\n"
+            "      </details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
     def test_type7_html_block_does_not_mask_skipped_declaration(self):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
@@ -1630,7 +1675,8 @@ class FinalCandidateStateTests(unittest.TestCase):
                 "candidate PR head changed after the final review-history read"):
             gate.verify_final_candidate_state(
                 Client(), 50, candidate, [self_review], True)
-        self.assertEqual(calls, [("pull", 50), ("reviews", 50), ("pull", 50)])
+        self.assertEqual(calls, [
+            ("pull", 50), ("reviews", 50), ("reviews", 50), ("pull", 50)])
 
     def test_manifest_revalidates_every_shard_review_before_final_candidate_verdict(self):
         candidate = self.candidate()
@@ -1668,8 +1714,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         gate.verify_final_candidate_state(
             Client(), 50, candidate, [bot_review], True, shard_review_items=[item])
         self.assertEqual(calls, [
-            ("pull", 51), ("reviews", 51), ("pull", 50), ("reviews", 50),
-            ("pull", 50)])
+            ("pull", 51), ("reviews", 51), ("pull", 50),
+            ("reviews", 50), ("reviews", 50), ("pull", 50)])
 
     def test_manifest_rejects_a_shard_review_changed_after_coverage_read(self):
         candidate = self.candidate()
@@ -1905,6 +1951,52 @@ class FinalCandidateStateTests(unittest.TestCase):
         self.assertEqual(push_reads, 4)
         self.assertEqual(calls[-1][0], "branch_push_time")
 
+    def test_candidate_blocking_review_arriving_during_final_shard_reads_is_rejected(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        blocker = dict(
+            candidate_review, id=93, state="CHANGES_REQUESTED",
+            submitted_at="2026-12-12T19:00:00Z", body="late blocker")
+
+        class Client:
+            candidate_review_reads = 0
+
+            def pull(self, number):
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                if number == 51:
+                    return [shard_review]
+                self.candidate_review_reads += 1
+                if self.candidate_review_reads == 1:
+                    return [candidate_review]
+                return [candidate_review, blocker]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "blocking CodeRabbit verdict arrived after final shard verification"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
     def test_manifest_keeps_final_candidate_pr_read_after_shard_activity(self):
         (candidate, candidate_review, shard_review, shard_pull,
          app_declaration, comment, shard_item) = self.shard_app_state()
@@ -1955,6 +2047,8 @@ class FinalCandidateStateTests(unittest.TestCase):
             index for index, call in enumerate(calls) if call == ("pull", 51))
         final_activity_read = max(
             index for index, call in enumerate(calls) if call[0] == "branch_push_time")
+        final_candidate_reviews = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 50))
         final_candidate_pull = max(
             index for index, call in enumerate(calls) if call == ("pull", 50))
         # The final App-comment/editor read is mutable evidence. The final
@@ -1964,7 +2058,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         self.assertLess(final_app_comment, final_shard_pull)
         self.assertLess(final_shard_pull, final_activity_read)
         self.assertLess(final_activity_read, final_shard_reviews)
-        self.assertLess(final_shard_reviews, final_candidate_pull)
+        self.assertLess(final_shard_reviews, final_candidate_reviews)
+        self.assertLess(final_candidate_reviews, final_candidate_pull)
         self.assertLess(calls.index(("checks", "shard-A", None)), final_shard_reviews)
         self.assertEqual(calls[-1], ("pull", 50))
 
