@@ -257,6 +257,7 @@ class ParserTests(unittest.TestCase):
             "<a>\n"
             + BT + "<details><summary>Files skipped from review: 1</summary>" + BT + "\n"
             "* file-a.py\n"
+            "</details>\n"
             "</a>"
         )
         self.assertEqual(
