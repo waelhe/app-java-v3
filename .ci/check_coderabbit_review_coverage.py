@@ -454,9 +454,12 @@ def mask_closed_markdown_fences(body):
     of a review body could hide a real skipped-file declaration and turn
     missing review evidence into apparent direct coverage.
     """
-    lines = body.splitlines(keepends=True)
-    masked = list(lines)
     line_index = MarkdownLineIndex(body, len(body))
+    # Keep the same CR/LF boundaries as MarkdownLineIndex. str.splitlines()
+    # also splits U+2028 and form feed, desynchronizing html_block_end indices.
+    lines = [body[start:next_start]
+             for start, _end, next_start in line_index.lines]
+    masked = list(lines)
     index = 0
     while index < len(lines):
         # Backticks inside raw HTML blocks are literal text, not Markdown
@@ -478,8 +481,24 @@ def mask_closed_markdown_fences(body):
         closing = re.compile(
             r"^ {0,3}" + re.escape(marker) + "{" + str(len(fence))
             + r",}[ \t]*(?:\r\n|\n|\r)?$")
+        # A list-owned fence cannot close outside its containing item, and a
+        # sibling item at the same or an ancestor indentation starts a new
+        # Markdown container. Do not let a later fence close this one.
+        search_limit = len(lines)
+        if line_index.list_context[index]:
+            opener_indent = line_index.list_marker_indent[index]
+            for cursor in range(index + 1, len(lines)):
+                if not lines[cursor].strip(" \t"):
+                    continue
+                if not line_index.list_context[cursor]:
+                    search_limit = cursor
+                    break
+                if (line_index.list_item_marker[cursor]
+                        and line_index.list_marker_indent[cursor] <= opener_indent):
+                    search_limit = cursor
+                    break
         close_index = next(
-            (cursor for cursor in range(index + 1, len(lines))
+            (cursor for cursor in range(index + 1, search_limit)
              if closing.fullmatch(lines[cursor])),
             None,
         )
@@ -555,6 +574,7 @@ class MarkdownLineIndex:
         self.list_item_marker = [False] * len(self.lines)
         self.list_context = [False] * len(self.lines)
         self.list_content_indent = [None] * len(self.lines)
+        self.list_marker_indent = [None] * len(self.lines)
         # Identify Markdown list containers before HTML classification so a
         # block beginning after a list marker is recognized at item content.
         self._index_list_context()
@@ -563,6 +583,7 @@ class MarkdownLineIndex:
         self.list_item_marker = [False] * len(self.lines)
         self.list_context = [False] * len(self.lines)
         self.list_content_indent = [None] * len(self.lines)
+        self.list_marker_indent = [None] * len(self.lines)
         self._index_list_context()
 
     @staticmethod
@@ -728,7 +749,12 @@ class MarkdownLineIndex:
                 continue
 
             if self.html_block_end[index] is not None:
-                containers.clear()
+                # Raw HTML inside a list item does not discard enclosing list
+                # containers. Only pop containers whose content indentation
+                # the HTML line has actually left.
+                indentation = self._indentation_columns(line)
+                while containers and indentation < containers[-1]["content_indent"]:
+                    containers.pop()
                 paragraph_open = False
                 continue
 
@@ -778,6 +804,7 @@ class MarkdownLineIndex:
                     self.list_item_marker[index] = True
                     self.list_context[index] = True
                     self.list_content_indent[index] = column
+                    self.list_marker_indent[index] = indent
                     paragraph_open = bool(line[marker.end():].strip())
                 else:
                     # An ordered marker other than 1 does not interrupt an
@@ -792,6 +819,7 @@ class MarkdownLineIndex:
                 if containers:
                     self.list_context[index] = True
                     self.list_content_indent[index] = containers[-1]["content_indent"]
+                    self.list_marker_indent[index] = containers[-1]["marker_indent"]
                     paragraph_open = not bool(self.BLOCK_INTERRUPT.match(line))
                 elif self.BLOCK_INTERRUPT.match(line):
                     paragraph_open = False
@@ -934,14 +962,18 @@ def mask_inline_code_spans(body):
 
 
 def mask_closed_html_comments(body):
-    """Blank closed HTML comments without changing offsets; leave unclosed ones visible."""
+    """Blank real HTML comments without starting inside Markdown code spans."""
     body = body or ""
-    return re.sub(
-        r"<!--.*?-->",
-        lambda match: re.sub(r"[^\r\n]", " ", match.group(0)),
-        body,
-        flags=re.S,
-    )
+    # A Markdown code span may contain literal HTML-comment markers. Use the
+    # inline-code scanner to identify real comment delimiters, then blank only
+    # those ranges in the original text to preserve offsets for later parsing.
+    markdown_text = mask_inline_code_spans(body)
+    masked = list(body)
+    for match in re.finditer(r"<!--.*?-->", markdown_text, re.S):
+        for position in range(match.start(), match.end()):
+            if body[position] not in "\r\n":
+                masked[position] = " "
+    return "".join(masked)
 
 
 def processed_files(body, *, with_skipped=False, pre_masked=False, markup_body=None):
@@ -1581,6 +1613,32 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
                 post_evidence_reviews, candidate["head"]["sha"], BOT),
             "CodeRabbit review evidence changed during the final App declaration read; re-run this gate",
         )
+
+        # The review snapshot above is the final verdict input. Re-read the
+        # App declaration AFTER that snapshot, then check the independent
+        # CodeRabbit service run AFTER the declaration.
+        final_snapshot_comment, final_snapshot_declaration = declaring_bot_comment(
+            client,
+            client.issue_comments(number),
+            final_candidate_reviews,
+            candidate["head"]["sha"],
+            BOT,
+            head_pushed_at=app_declaration["head_pushed_at"],
+            expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
+        )
+        need(
+            final_snapshot_comment is not None
+            and final_snapshot_comment.get("id") == app_declaration["comment_id"]
+            and final_snapshot_declaration[0] == app_declaration["selected"]
+            and final_snapshot_declaration[1] == set(app_declaration.get("skipped", [])),
+            "candidate App declaration changed after final review-history read; re-run this gate",
+        )
+        final_snapshot_push = _head_pushed_at(
+            client, candidate["head"]["sha"], current)
+        need(final_snapshot_push == app_declaration["head_pushed_at"],
+             "candidate branch activity changed after the final App declaration read; re-run this gate")
+        verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
     else:
         final_candidate_reviews = post_evidence_reviews
 
@@ -1675,11 +1733,23 @@ def declaring_review(reviews, sha, login, states, *, with_skipped=False):
     the #819/#820 review histories), and the escape if one ever appears is
     the proven one: a fresh review on the head.
     """
+    newest_blocking = max(
+        (item.get("submitted_at") or "" for item in reviews
+         if (item.get("user") or {}).get("login") == login
+         and item.get("commit_id") == sha
+         and item.get("state") not in GOOD_STATES
+         and item.get("state") != "PENDING"),
+        default="",
+    )
     candidates = [item for item in reviews
                   if (item.get("user") or {}).get("login") == login
                   and item.get("commit_id") == sha
                   and item.get("state") in states
-                  and declares_processed_files(item.get("body", ""))]
+                  and declares_processed_files(item.get("body", ""))
+                  # A later empty approval cannot revive a declaration that
+                  # predates a blocking same-head review. Equal timestamps
+                  # fail closed because GitHub timestamps have 1-second precision.
+                  and (item.get("submitted_at") or "") > newest_blocking]
     # CodeRabbit round 12 (2026-11-17T17:46Z, inline 4603504886): a
     # submitted_at TIE resolves to the LATER position in the response.
     # GitHub returns reviews chronologically, but Python's sort is stable —
@@ -2301,7 +2371,15 @@ def verify_alternative(item, candidate, candidate_reviews, client, alternative_c
                   and run.get("head_sha") == head
                   and (run.get("app") or {}).get("slug") in allowed_apps]
         need(checks, f"no candidate-head check {check_name!r} from a trusted GitHub App")
-        latest = max(checks, key=lambda run: (run.get("completed_at") or "", run.get("started_at") or ""))
+        # Select by launch time, not completion time: a newer in-progress
+        # run supersedes an older successful run and must keep the gate closed.
+        latest = max(
+            enumerate(checks),
+            key=lambda pair: (
+                pair[1].get("started_at") or pair[1].get("created_at") or "",
+                pair[1].get("id") if isinstance(pair[1].get("id"), int) else pair[0],
+            ),
+        )[1]
         need(latest.get("status") == "completed" and latest.get("conclusion") == "success",
              f"latest trusted {check_name} run is not successful")
         workflow_run = client.workflow_run(latest.get("details_url"))
