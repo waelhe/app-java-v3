@@ -2944,7 +2944,7 @@ class FinalCandidateStateTests(unittest.TestCase):
         review_read_indices = [
             index for index, call in enumerate(calls) if call == ("reviews", 50)
         ]
-        self.assertEqual(len(review_read_indices), 3)
+        self.assertEqual(len(review_read_indices), 4)
         self.assertLess(
             calls.index(("checks", "head-A", None)),
             review_read_indices[-1],
@@ -4395,7 +4395,7 @@ class RunPathTests(ManifestTests):
 
         def review_blocker_after_final_app_read(number):
             result = original_reviews(number)
-            if number == 50 and comment_reads >= 3:
+            if number == 50 and comment_reads >= 4:
                 return result + [blocker]
             return result
 
@@ -4407,7 +4407,7 @@ class RunPathTests(ManifestTests):
                 "latest CodeRabbit review changed during final App declaration read"):
             self.run_gate(client)
 
-        self.assertGreaterEqual(comment_reads, 3)
+        self.assertGreaterEqual(comment_reads, 4)
 
     def test_app_comment_requires_consistent_rest_graphql_snapshot(self):
         """A REST body and GraphQL editor metadata must describe one version.
