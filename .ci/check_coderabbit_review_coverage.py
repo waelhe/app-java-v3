@@ -478,9 +478,10 @@ def mask_closed_markdown_fences(body):
         if marker == chr(96) and chr(96) in opening.group(2):
             index += 1
             continue
-        closing = re.compile(
-            r"^ {0,3}" + re.escape(marker) + "{" + str(len(fence))
-            + r",}[ \t]*(?:\r\n|\n|\r)?$")
+        content_indent = (
+            line_index.list_content_indent[index]
+            if line_index.list_context[index] else None
+        )
         # A list-owned fence cannot close outside its containing item, and a
         # sibling item at the same or an ancestor indentation starts a new
         # Markdown container. Do not let a later fence close this one.
@@ -499,7 +500,8 @@ def mask_closed_markdown_fences(body):
                     break
         close_index = next(
             (cursor for cursor in range(index + 1, search_limit)
-             if closing.fullmatch(lines[cursor])),
+             if MarkdownLineIndex._fence_closes(
+                 lines[cursor], marker, len(fence), content_indent)),
             None,
         )
         if close_index is None:
@@ -670,13 +672,29 @@ class MarkdownLineIndex:
             marker = self.LIST_MARKER.match(line) if self.list_item_marker[index] else None
             html_line = line[marker.end():] if marker is not None else line
             if active_fence is not None:
-                fence_marker, fence_length = active_fence
-                closing = re.compile(
-                    r"^ {0,3}" + re.escape(fence_marker) + "{" + str(fence_length)
-                    + r",}[ \t]*(?:\r\n|\n|\r)?$")
-                if closing.fullmatch(html_line):
-                    active_fence = None
-                continue
+                fence_marker, fence_length, fence_content_indent, fence_marker_indent = active_fence
+                if fence_content_indent is not None:
+                    # A list-owned fence ends with its containing item. A
+                    # sibling item at the same or an ancestor indentation is
+                    # outside the fence even if it contains fence-looking text.
+                    left_container = (
+                        not self.list_context[index]
+                        or (
+                            self.list_item_marker[index]
+                            and self.list_marker_indent[index] <= fence_marker_indent
+                        )
+                    )
+                    if left_container:
+                        active_fence = None
+                    else:
+                        if self._fence_closes(
+                                line, fence_marker, fence_length, fence_content_indent):
+                            active_fence = None
+                        continue
+                else:
+                    if self._fence_closes(line, fence_marker, fence_length):
+                        active_fence = None
+                    continue
 
             opening = re.match(
                 r"^ {0,3}(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$",
@@ -686,7 +704,12 @@ class MarkdownLineIndex:
                 fence = opening.group(1)
                 info = opening.group(2)
                 if fence[0] != chr(96) or chr(96) not in info:
-                    active_fence = (fence[0], len(fence))
+                    active_fence = (
+                        fence[0],
+                        len(fence),
+                        self.list_content_indent[index] if self.list_context[index] else None,
+                        self.list_marker_indent[index] if self.list_context[index] else None,
+                    )
                     continue
 
             kind = self._html_kind(html_line, False if marker is not None else paragraph_open)
@@ -731,6 +754,23 @@ class MarkdownLineIndex:
             else:
                 break
         return column
+
+    @classmethod
+    def _fence_closes(cls, line, marker, length, content_indent=None):
+        """Match a closing fence relative to its enclosing list item's content column."""
+        if content_indent is not None:
+            leading = re.match(r"^[ \t]*", line).group(0)
+            indentation = cls._indentation_columns(leading)
+            relative_indent = indentation - content_indent
+            if relative_indent < 0 or relative_indent > 3:
+                return False
+            # Tabs are expanded to CommonMark columns before evaluating the
+            # fence's 0-3 spaces relative to the list item's content column.
+            line = " " * relative_indent + line[len(leading):]
+        closing = re.compile(
+            r"^ {0,3}" + re.escape(marker) + "{" + str(length)
+            + r",}[ \t]*(?:\r\n|\n|\r)?$")
+        return closing.fullmatch(line) is not None
 
     def _index_list_context(self):
         # Each item records its marker column and the content column following
@@ -922,6 +962,14 @@ def mask_inline_code_spans(body):
         while (line_number + 1 < len(line_index.lines)
                and line_index.lines[line_number + 1][0] <= index):
             line_number += 1
+        # Inline HTML comments take precedence over backticks which occur
+        # inside them. Conversely, a comment marker inside an already-open
+        # Markdown code span is hidden when that span is masked below.
+        if body.startswith("<!--", index):
+            comment_end = body.find("-->", index + 4, limit)
+            if comment_end >= 0:
+                index = comment_end + 3
+                continue
         if body[index] != chr(96) or _is_backslash_escaped(body, index):
             index += 1
             continue
@@ -1487,6 +1535,30 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(post_review_shard_push == declaration["head_pushed_at"],
              f"shard PR #{shard_number} branch activity changed during final shard review-history read; re-run this gate")
 
+        # Recheck the shard's independent CodeRabbit service status AFTER its
+        # final App declaration snapshot, then make the formal review verdict
+        # the later read. The service check cannot replace that verdict.
+        verify_coderabbit_check_on_head(client, shard["head_sha"])
+        post_check_shard_reviews = client.reviews(shard_number)
+        post_check_shard_review = exact_review(
+            post_check_shard_reviews, shard["review_id"], shard["head_sha"],
+            BOT, GOOD_STATES)
+        post_check_shard_latest = latest_review(
+            post_check_shard_reviews, shard["head_sha"], BOT)
+        need(post_check_shard_latest is not None
+             and post_check_shard_latest.get("id") == post_check_shard_review["id"],
+             f"shard PR #{shard_number} review is no longer the latest accepted review after the final CodeRabbit service check")
+        need(
+            candidate_review_snapshot(
+                post_check_shard_reviews, shard["head_sha"], BOT)
+            == shard["review_snapshot"],
+            f"shard PR #{shard_number} review evidence changed during the final CodeRabbit service-check read",
+        )
+        post_check_shard_push = _head_pushed_at(
+            client, shard["head_sha"], final_shard)
+        need(post_check_shard_push == declaration["head_pushed_at"],
+             f"shard PR #{shard_number} branch activity changed during the final CodeRabbit service-check read")
+
     # The shard loop above is the last independent review-shard read. When
     # the candidate itself uses an App comment, re-read that declaration only
     # after all shard reads; then re-read the candidate verdict after the
@@ -1639,6 +1711,32 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(final_snapshot_push == app_declaration["head_pushed_at"],
              "candidate branch activity changed after the final App declaration read; re-run this gate")
         verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
+        # The formal verdict is authoritative over the independent service
+        # check. Re-read reviews AFTER the last CodeRabbit check so a blocking
+        # review arriving during that request cannot leave a stale PASS.
+        post_check_reviews = client.reviews(number)
+        post_check_latest = latest_review(
+            post_check_reviews, candidate["head"]["sha"], BOT)
+        if require_head_review:
+            need(post_check_latest is not None
+                 and post_check_latest.get("state") in GOOD_STATES,
+                 "latest CodeRabbit review changed during the final service-check read; re-run this gate")
+        else:
+            need(post_check_latest is None
+                 or post_check_latest.get("state") in GOOD_STATES,
+                 "a blocking CodeRabbit review arrived during the final service-check read; re-run this gate")
+        need(
+            candidate_review_snapshot(
+                post_check_reviews, candidate["head"]["sha"], BOT)
+            == candidate_review_snapshot(
+                final_candidate_reviews, candidate["head"]["sha"], BOT),
+            "CodeRabbit review evidence changed during the final service-check read; re-run this gate",
+        )
+        final_candidate_reviews = post_check_reviews
+        post_check_push = _head_pushed_at(
+            client, candidate["head"]["sha"], current)
+        need(post_check_push == app_declaration["head_pushed_at"],
+             "candidate branch push activity changed during the final service-check read; re-run this gate")
     else:
         final_candidate_reviews = post_evidence_reviews
 
