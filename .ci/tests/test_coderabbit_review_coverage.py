@@ -270,7 +270,7 @@ class ParserTests(unittest.TestCase):
             "    " + BT * 3 + "\n"
         )
         self.assertEqual(
-            gate.processed_files(body, with_skipped=True),
+            gate.processed_files(body),
             ["file-a.py"],
         )
 
