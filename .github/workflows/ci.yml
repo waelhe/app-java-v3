@@ -185,6 +185,14 @@ jobs:
             ./mvnw -UA org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get \
             -Dartifact=org.junit.platform:junit-platform-launcher:6.0.3:jar \
             -Dtransitive=true --batch-mode
+          # Failsafe's provider also resolves the Vintage engine selected by
+          # JUnit Platform auto-detection. The first shard round reached
+          # Central concurrently for junit-vintage-engine:6.1.3 and received
+          # HTTP 429; prefetch its complete graph in the shared build cache.
+          run_maven_with_central_429_retry /tmp/prefetch-junit-vintage-engine.log \
+            ./mvnw -UA org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get \
+            -Dartifact=org.junit.vintage:junit-vintage-engine:6.1.3:jar \
+            -Dtransitive=true --batch-mode
 
       # Per-file existence gate: upload-artifact's if-no-files-found: error
       # checks the UNION of path patterns — a partially generated SBOM (only
@@ -324,11 +332,12 @@ jobs:
           SPRING_DATA_REDIS_HOST: localhost
           SPRING_DATA_REDIS_PORT: 6379
         run: |
-          # Maven 3.10.0 -UA (--update-artifacts) retries cached artifact-resolution
-          # failures. A previous shard received a cached "not found" for the
-          # published Surefire 3.5.6 provider; do not let ~/.m2 negative-cache
-          # state turn a remote-repository miss into a persistent shard failure.
-          ./mvnw -UA verify -pl marketplace-app --batch-mode \
+          # Reuse the repository's bounded HTTP-429-only retry policy for
+          # shard-time dependency resolution too. Other Maven failures remain
+          # fail-fast; -UA also clears cached missing-artifact results.
+          . ./maven-central-retry.sh
+          run_maven_with_central_429_retry "/tmp/app-shard-\${{ matrix.shard }}.log" \
+            ./mvnw -UA verify -pl marketplace-app --batch-mode \
             -Dtest=NoneMatchThisUnitTest \
             -Dsurefire.failIfNoSpecifiedTests=false \
             -Dit.test="$BUCKET" \
@@ -427,8 +436,10 @@ jobs:
           SPRING_DATA_REDIS_HOST: localhost
           SPRING_DATA_REDIS_PORT: 6379
         run: |
-          ./mvnw verify --batch-mode \
-            -pl marketplace-shared,marketplace-platform-infra,marketplace-identity,marketplace-catalog,marketplace-booking,marketplace-payments,marketplace-pricing,marketplace-reviews,marketplace-messaging,marketplace-search,marketplace-provider,marketplace-availability,marketplace-notifications,marketplace-ledger,marketplace-disputes,marketplace-media,marketplace-geo,marketplace-realestate,marketplace-community,marketplace-institutions,marketplace-jobs,marketplace-knowledge,marketplace-console,marketplace-ai,marketplace-discovery,marketplace-orders,marketplace-lending,marketplace-edge
+          . ./maven-central-retry.sh
+          run_maven_with_central_429_retry /tmp/non-app-modules-verify.log \
+            ./mvnw -UA verify --batch-mode \
+              -pl marketplace-shared,marketplace-platform-infra,marketplace-identity,marketplace-catalog,marketplace-booking,marketplace-payments,marketplace-pricing,marketplace-reviews,marketplace-messaging,marketplace-search,marketplace-provider,marketplace-availability,marketplace-notifications,marketplace-ledger,marketplace-disputes,marketplace-media,marketplace-geo,marketplace-realestate,marketplace-community,marketplace-institutions,marketplace-jobs,marketplace-knowledge,marketplace-console,marketplace-ai,marketplace-discovery,marketplace-orders,marketplace-lending,marketplace-edge
 
       # The app module's UNIT tests (3.1 measured minutes) run exactly once,
       # here: the `test` phase stops before verify, so the JaCoCo check
@@ -442,7 +453,10 @@ jobs:
           SPRING_DATASOURCE_PASSWORD: test
           SPRING_DATA_REDIS_HOST: localhost
           SPRING_DATA_REDIS_PORT: 6379
-        run: ./mvnw test -pl marketplace-app --batch-mode
+        run: |
+          . ./maven-central-retry.sh
+          run_maven_with_central_429_retry /tmp/app-unit-tests.log \
+            ./mvnw -UA test -pl marketplace-app --batch-mode
 
       - name: Stage execution data for the coverage merge
         if: always()

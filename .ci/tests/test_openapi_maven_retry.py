@@ -163,6 +163,43 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertIn("run_maven_with_central_429_retry /tmp/install-reactor.log", step)
         self.assertIn("./mvnw install -DskipTests --batch-mode", step)
 
+    def test_failsafe_prefetch_includes_junit_vintage_engine(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8")
+        start = workflow.index(
+            "      - name: Pre-fetch Failsafe JUnit Platform provider")
+        end = workflow.index("\n      # Per-file existence gate", start)
+        step = workflow[start:end]
+        self.assertIn(". ./maven-central-retry.sh", step)
+        self.assertIn("run_maven_with_central_429_retry /tmp/prefetch-junit-vintage-engine.log", step)
+        self.assertIn(
+            "-Dartifact=org.junit.vintage:junit-vintage-engine:6.1.3:jar", step)
+        self.assertIn("-Dtransitive=true --batch-mode", step)
+
+    def test_ci_maven_test_phases_use_the_shared_429_retry_helper(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8")
+        steps = [
+            ("      - name: Run app integration shard",
+             "      - name: Stage execution data for the coverage merge",
+             "/tmp/app-shard-${{ matrix.shard }}.log", "./mvnw -UA verify -pl marketplace-app"),
+            ("      - name: Run every non-app module's suite",
+             "      # The app module's UNIT tests",
+             "/tmp/non-app-modules-verify.log", "./mvnw -UA verify --batch-mode"),
+            ("      - name: Run the app module's unit tests",
+             "      - name: Stage execution data for the coverage merge",
+             "/tmp/app-unit-tests.log", "./mvnw -UA test -pl marketplace-app"),
+        ]
+        for opening, closing, log_path, command in steps:
+            with self.subTest(step=opening):
+                start = workflow.index(opening)
+                end = workflow.index(closing, start + 1)
+                step = workflow[start:end]
+                self.assertIn(". ./maven-central-retry.sh", step)
+                self.assertIn(
+                    f"run_maven_with_central_429_retry {log_path}", step)
+                self.assertIn(command, step)
+
     def test_dockerfile_uses_the_same_retry_helper(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
