@@ -465,7 +465,8 @@ def mask_closed_markdown_fences(body):
             index += 1
             continue
         opening = re.match(
-            r"^ {0,3}(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$", lines[index])
+            r"^ {0,3}(?:(?:[*+-]|[0-9]{1,9}[.)])[ \t]+)?(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$",
+            lines[index])
         if opening is None:
             index += 1
             continue
@@ -874,7 +875,8 @@ def mask_inline_code_spans(body):
             continue
         line = body[start:end]
         opening = re.match(
-            r"^ {0,3}(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$", line)
+            r"^ {0,3}(?:(?:[*+-]|[0-9]{1,9}[.)])[ \t]+)?(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$",
+            line)
         if opening is not None:
             marker = opening.group(1)[0]
             if not (marker == chr(96) and chr(96) in opening.group(2)):
@@ -931,11 +933,28 @@ def mask_inline_code_spans(body):
     return "".join(masked)
 
 
+def mask_closed_html_comments(body):
+    """Blank closed HTML comments without changing offsets; leave unclosed ones visible."""
+    body = body or ""
+    return re.sub(
+        r"<!--.*?-->",
+        lambda match: re.sub(r"[^\r\n]", " ", match.group(0)),
+        body,
+        flags=re.S,
+    )
+
+
 def processed_files(body, *, with_skipped=False, pre_masked=False, markup_body=None):
     body = body or ""
     scan_body = body if pre_masked else mask_closed_markdown_fences(body)
+    scan_body = mask_closed_html_comments(scan_body)
     if markup_body is None:
         markup_body = mask_inline_code_spans(scan_body)
+    else:
+        # Some callers pass markup masked on the full comment before slicing
+        # a head-bound range. Apply the same offset-preserving HTML comment
+        # mask after slicing so both parser entry points see identical markup.
+        markup_body = mask_closed_html_comments(markup_body)
 
     # Only a real HTML summary title is a declaration. Count sections, not
     # raw phrase occurrences in prose or examples. Each section is bounded by
@@ -1536,9 +1555,37 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             "candidate App declaration changed after final review-history read; re-run this gate",
         )
 
-    # Manual approvals are checked against the same post-evidence review
-    # snapshot, so a dismissal or superseding review during the final
-    # declaration read cannot leave stale manual evidence in the result.
+        # The declaration/editor read is itself a race window for both branch
+        # activity and review history. Re-read branch activity after it, then
+        # take a fresh review snapshot before evaluating bot verdicts/manual
+        # approvals. Keep the candidate PR identity read as the final request.
+        final_candidate_push = _head_pushed_at(
+            client, candidate["head"]["sha"], current)
+        need(final_candidate_push == app_declaration["head_pushed_at"],
+             "candidate branch push activity changed after the final App declaration read; re-run this gate")
+        final_candidate_reviews = client.reviews(number)
+        final_candidate_latest = latest_review(
+            final_candidate_reviews, candidate["head"]["sha"], BOT)
+        if require_head_review:
+            need(final_candidate_latest is not None
+                 and final_candidate_latest.get("state") in GOOD_STATES,
+                 "latest CodeRabbit review changed during the final App declaration read; re-run this gate")
+        else:
+            need(final_candidate_latest is None
+                 or final_candidate_latest.get("state") in GOOD_STATES,
+                 "a blocking CodeRabbit review arrived during the final App declaration read; re-run this gate")
+        need(
+            candidate_review_snapshot(
+                final_candidate_reviews, candidate["head"]["sha"], BOT)
+            == candidate_review_snapshot(
+                post_evidence_reviews, candidate["head"]["sha"], BOT),
+            "CodeRabbit review evidence changed during the final App declaration read; re-run this gate",
+        )
+    else:
+        final_candidate_reviews = post_evidence_reviews
+
+    # Manual approvals are checked against the latest review snapshot taken
+    # after the final App declaration and branch-activity reads.
     for item in manual_review_items or []:
         if item.get("kind") != "manual-review":
             continue
@@ -1546,11 +1593,11 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         author = (candidate.get("user") or {}).get("login", "")
         need(reviewer not in {author, BOT}, "manual reviewer must be independent")
         review = exact_review(
-            post_evidence_reviews, item["reviewId"], candidate["head"]["sha"],
+            final_candidate_reviews, item["reviewId"], candidate["head"]["sha"],
             reviewer, {"APPROVED"})
         need(review.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"},
              "manual reviewer must be a repository owner, member, or collaborator")
-        latest = latest_review(post_evidence_reviews, candidate["head"]["sha"], reviewer)
+        latest = latest_review(final_candidate_reviews, candidate["head"]["sha"], reviewer)
         need(latest and latest.get("id") == review["id"],
              "manual review is not latest on candidate head")
         need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
@@ -1577,7 +1624,8 @@ def declares_processed_files(body):
     does not require a colon or numeric count. A malformed newest declaration
     must be sent to the strict parser and fail closed instead of falling back.
     """
-    scan_body = mask_inline_code_spans(mask_closed_markdown_fences(body or ""))
+    scan_body = mask_inline_code_spans(
+        mask_closed_html_comments(mask_closed_markdown_fences(body or "")))
     openings = list(re.finditer(r"<summary\b[^>]*>", scan_body, re.I))
     for index, opening in enumerate(openings):
         next_open = (openings[index + 1].start()
@@ -1694,7 +1742,7 @@ def head_bound_block(body, head_sha):
     text = body or ""
     # Preserve offsets while masking closed code examples before choosing a
     # review-range block for this head.
-    scan_text = mask_closed_markdown_fences(text)
+    scan_text = mask_closed_html_comments(mask_closed_markdown_fences(text))
     markup_text = mask_inline_code_spans(scan_text)
     ranges = list(REVIEWED_HEAD_RANGE.finditer(markup_text))
     matching = [match for match in ranges if match.group(2) == head_sha]
@@ -1725,7 +1773,7 @@ def processed_files_from_head_bound_block(body, block, expected_start_sha=None, 
     # Mask inline-code spans on the FULL comment before slicing. Otherwise an
     # unclosed outer fence can be lost at the range boundary, causing an inner
     # fence-like example to hide a real skipped-file declaration.
-    full_markup = mask_inline_code_spans(scan_text)
+    full_markup = mask_inline_code_spans(mask_closed_html_comments(scan_text))
     section_markup = full_markup[section_start:section_end]
     return processed_files(
         section_body,
@@ -2610,9 +2658,7 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         "CodeRabbit review evidence changed during final alternative-check verification; re-run this gate",
     )
 
-    for item in manifest.get("alternativeCoverage", []):
-        if item.get("kind") == "manual-review":
-            verify_alternative(item, candidate, post_check_reviews, client, alternative_config)
+    final_candidate_reviews = post_check_reviews
 
     if app_declaration is not None:
         post_check_comment, post_check_declaration = declaring_bot_comment(
@@ -2632,6 +2678,37 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             and post_check_declaration[1] == set(app_declaration.get("skipped", [])),
             "candidate App declaration changed after final alternative-check verification; re-run this gate",
         )
+
+        # The final App comment/editor read is mutable too. Re-read exact
+        # branch activity after it, then re-fetch candidate review history so
+        # a newly blocking verdict/dismissed manual approval cannot survive.
+        post_app_push = _head_pushed_at(
+            client, candidate["head"]["sha"], post_check_pull)
+        need(post_app_push == app_declaration["head_pushed_at"],
+             "candidate branch push activity changed after final App declaration read; re-run this gate")
+        final_candidate_reviews = client.reviews(number)
+        final_candidate_latest = latest_review(
+            final_candidate_reviews, candidate["head"]["sha"], BOT)
+        if len(candidate_by_name) <= MAX_FILES:
+            need(final_candidate_latest is not None
+                 and final_candidate_latest.get("state") in GOOD_STATES,
+                 "latest CodeRabbit review changed during final App declaration read; re-run this gate")
+        else:
+            need(final_candidate_latest is None
+                 or final_candidate_latest.get("state") in GOOD_STATES,
+                 "a blocking CodeRabbit review arrived during final App declaration read; re-run this gate")
+        need(
+            candidate_review_snapshot(
+                final_candidate_reviews, candidate["head"]["sha"], BOT)
+            == candidate_review_snapshot(
+                post_check_reviews, candidate["head"]["sha"], BOT),
+            "CodeRabbit review evidence changed during final App declaration read; re-run this gate",
+        )
+
+    # Revalidate manual-review alternatives against the last review snapshot.
+    for item in manifest.get("alternativeCoverage", []):
+        if item.get("kind") == "manual-review":
+            verify_alternative(item, candidate, final_candidate_reviews, client, alternative_config)
 
     # Final candidate identity read follows the last mutable evidence read.
     final_candidate = client.pull(number)

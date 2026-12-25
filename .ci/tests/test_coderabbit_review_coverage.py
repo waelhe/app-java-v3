@@ -421,6 +421,35 @@ class ParserTests(unittest.TestCase):
             gate.mask_inline_code_spans(body)
         self.assertEqual(block_end.call_count, 1)
 
+    def test_list_prefixed_fence_does_not_hide_later_skipped_declaration(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- " + BT * 3 + "html\n"
+            "  <summary>Files skipped from review: 1</summary>\n"
+            "  * file-a.py\n"
+            "  " + BT * 3 + "\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>\n"
+            "  " + BT * 3 + "\n"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_closed_html_comment_summary_is_not_counted_as_a_declaration(self):
+        body = (
+            "<!-- <summary>Files selected for processing: 0</summary> -->\n"
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>"
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_unclosed_html_comment_remains_visible_to_fail_closed_parser(self):
+        body = "<!-- <summary>Files skipped from review: 1</summary>"
+        self.assertEqual(gate.mask_closed_html_comments(body), body)
+
     def test_closed_html_comment_does_not_make_following_paragraph_raw_html(self):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
@@ -2120,6 +2149,133 @@ class FinalCandidateStateTests(unittest.TestCase):
         final_review = max(
             index for index, call in enumerate(calls) if call == ("reviews", 50))
         self.assertLess(branch_activity, final_review)
+
+    def test_candidate_blocking_review_arriving_during_final_app_declaration_read_is_rejected(self):
+        candidate = self.candidate()
+        candidate_review = self.bot_review()
+        blocker = dict(
+            candidate_review, id=93, state="CHANGES_REQUESTED",
+            submitted_at="2026-12-12T19:00:00Z", body="late blocker")
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 55,
+            "selected": ["src/C.java"],
+            "skipped": [],
+        }
+        candidate_comment = {"id": 55}
+        candidate_declaration_reads = 0
+        calls = []
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [candidate_comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return ([candidate_review, blocker]
+                        if candidate_declaration_reads >= 4 else [candidate_review])
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            nonlocal candidate_declaration_reads
+            candidate_declaration_reads += 1
+            calls.append(("app_declaration_read", candidate_declaration_reads))
+            return candidate_comment, (["src/C.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "latest CodeRabbit review changed during the final App declaration read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    app_declaration=app_declaration)
+
+        self.assertEqual(candidate_declaration_reads, 4)
+        final_declaration_read = max(
+            index for index, call in enumerate(calls) if call[0] == "app_declaration_read")
+        final_review_read = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 50))
+        self.assertLess(final_declaration_read, final_review_read)
+
+    def test_candidate_branch_activity_is_rechecked_after_final_app_declaration_read(self):
+        candidate = self.candidate()
+        candidate_review = self.bot_review()
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 55,
+            "selected": ["src/C.java"],
+            "skipped": [],
+        }
+        candidate_comment = {"id": 55}
+        declaration_reads = 0
+        calls = []
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [candidate_comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return ("2026-12-12T18:41:00Z" if declaration_reads >= 4
+                        else app_declaration["head_pushed_at"])
+
+        def read_declaration(*args, **kwargs):
+            nonlocal declaration_reads
+            declaration_reads += 1
+            calls.append(("app_declaration_read", declaration_reads))
+            return candidate_comment, (["src/C.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "branch push activity changed after the final App declaration read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    app_declaration=app_declaration)
+
+        self.assertEqual(declaration_reads, 4)
+        final_declaration_read = max(
+            index for index, call in enumerate(calls) if call[0] == "app_declaration_read")
+        final_activity_read = max(
+            index for index, call in enumerate(calls) if call[0] == "branch_push_time")
+        self.assertLess(final_declaration_read, final_activity_read)
 
     def test_manifest_keeps_final_candidate_pr_read_after_shard_activity(self):
         (candidate, candidate_review, shard_review, shard_pull,
@@ -4181,6 +4337,77 @@ class RunPathTests(ManifestTests):
             i for i, call in enumerate(calls) if call == ("issue_comments", 50))
         self.assertGreater(final_comment_index, final_review_index)
 
+
+    def test_manifest_rechecks_candidate_review_after_final_app_declaration_read(self):
+        small = ["src/A.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z", "body": "",
+        }
+        blocker = dict(
+            approval, id=10, state="CHANGES_REQUESTED",
+            submitted_at="2026-12-12T18:30:00Z", body="late blocker")
+        comment = {
+            "id": 88, "node_id": "IC_final_app_review_race_88",
+            "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T17:45:00Z",
+            "updated_at": "2026-12-12T17:45:00Z",
+            "body": self.app_declaration_body("mb-1", 1, small),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        candidate_head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": "src/A.java"}],
+                   51: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: base,
+                "head-A": candidate_head,
+                "shard-head-A": candidate_head,
+            },
+            merge_bases={
+                (self.trusted_base, "head-A"): "mb-1",
+                (self.trusted_base, "shard-head-A"): self.trusted_base,
+            },
+            comments={50: [comment]},
+            comment_editors={
+                "IC_final_app_review_race_88": {
+                    "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                    "last_edited_at": "2026-12-12T17:45:00Z",
+                }
+            },
+        )
+        client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+        original_comments = client.issue_comments
+        comment_reads = 0
+
+        def stable_final_comment(number):
+            nonlocal comment_reads
+            result = original_comments(number)
+            if number == 50:
+                comment_reads += 1
+            return result
+
+        original_reviews = client.reviews
+
+        def review_blocker_after_final_app_read(number):
+            result = original_reviews(number)
+            if number == 50 and comment_reads >= 3:
+                return result + [blocker]
+            return result
+
+        client.issue_comments = stable_final_comment
+        client.reviews = review_blocker_after_final_app_read
+
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "latest CodeRabbit review changed during final App declaration read"):
+            self.run_gate(client)
+
+        self.assertGreaterEqual(comment_reads, 3)
 
     def test_app_comment_requires_consistent_rest_graphql_snapshot(self):
         """A REST body and GraphQL editor metadata must describe one version.
