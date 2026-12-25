@@ -249,7 +249,7 @@ class MavenCentralRetryTests(unittest.TestCase):
 
     def test_retries_http_429_then_succeeds(self):
         script = self.fake_maven_script(
-            'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+            'if [[ "$count" -eq 1 ]]; then echo "Could not transfer artifact org.example:sample:pom:1.0 from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429" >&2; exit 1; fi\n'
             'echo "build succeeded"\n'
         )
         result, calls = self.run_helper(script)
@@ -259,15 +259,10 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertIn("build succeeded", result.stdout)
 
     def test_retries_status_code_429_phrase_form(self):
-        """CodeRabbit round on ec116b8a: an Apache HttpClient transport failure
-        surfaces in the Maven log as the literal line 'status code: 429,
-        reason phrase: Too Many Requests (429)'. The word 'code' between
-        'status' and '429' defeats the earlier patterns, so the helper
-        returned the Maven failure without a second attempt. The detection
-        regex now carries the 'status code: 429' form as well."""
+        """Retry only when Maven Resolver identifies Central as the failing repository."""
         script = self.fake_maven_script(
             'if [[ "$count" -eq 1 ]]; then\n'
-            '  echo "status code: 429, reason phrase: Too Many Requests (429)" >&2; exit 1; fi\n'
+            '  echo "Could not transfer artifact org.example:sample:pom:1.0 from/to central (https://repo.maven.apache.org/maven2): status code: 429, reason phrase: Too Many Requests (429)" >&2; exit 1; fi\n'
             'echo "build succeeded"\n'
         )
         result, calls = self.run_helper(script)
@@ -296,9 +291,19 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertEqual(calls, 1)
         self.assertNotIn("retrying attempt", result.stderr)
 
+    def test_does_not_retry_non_central_repository_429(self):
+        script = self.fake_maven_script(
+            'echo "Could not transfer artifact org.example:sample:pom:1.0 from/to private (https://packages.example.test/maven2): status code: 429, reason phrase: Too Many Requests (429)" >&2\n'
+            'exit 7\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(calls, 1)
+        self.assertNotIn("retrying attempt", result.stderr)
+
     def test_stops_after_configured_retry_limit(self):
         script = self.fake_maven_script(
-            'echo "HTTP Status: 429" >&2; exit 9\n'
+            'echo "Could not transfer artifact org.example:sample:pom:1.0 from/to central (https://repo.maven.apache.org/maven2): status code: 429, reason phrase: Too Many Requests (429)" >&2; exit 9\n'
         )
         result, calls = self.run_helper(script, max_attempts="2")
         self.assertEqual(result.returncode, 9)
@@ -337,7 +342,7 @@ class MavenCentralRetryTests(unittest.TestCase):
         for shell in ("sh", "bash"):
             with self.subTest(shell=shell):
                 script = self.fake_maven_script(
-                    'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+                    'if [[ "$count" -eq 1 ]]; then echo "Could not transfer artifact org.example:sample:pom:1.0 from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429" >&2; exit 1; fi\n'
                     'echo "build succeeded"\n'
                 )
                 result, calls = self.run_helper(
@@ -354,7 +359,7 @@ class MavenCentralRetryTests(unittest.TestCase):
             for delay in ("0", "00", "000"):
                 with self.subTest(shell=shell, delay=delay):
                     script = self.fake_maven_script(
-                        'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+                        'if [[ "$count" -eq 1 ]]; then echo "Could not transfer artifact org.example:sample:pom:1.0 from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429" >&2; exit 1; fi\n'
                         'echo "build succeeded"\n'
                     )
                     result, calls = self.run_helper(
