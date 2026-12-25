@@ -1614,6 +1614,32 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             "CodeRabbit review evidence changed during the final App declaration read; re-run this gate",
         )
 
+        # This is the final declaration snapshot: it follows the final
+        # candidate review-history read above. Recheck branch activity and the
+        # independent CodeRabbit service status after the mutable comment read.
+        final_snapshot_comment, final_snapshot_declaration = declaring_bot_comment(
+            client,
+            client.issue_comments(number),
+            final_candidate_reviews,
+            candidate["head"]["sha"],
+            BOT,
+            head_pushed_at=app_declaration["head_pushed_at"],
+            expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
+        )
+        need(
+            final_snapshot_comment is not None
+            and final_snapshot_comment.get("id") == app_declaration["comment_id"]
+            and final_snapshot_declaration[0] == app_declaration["selected"]
+            and final_snapshot_declaration[1] == set(app_declaration.get("skipped", [])),
+            "candidate App declaration changed after final review-history read; re-run this gate",
+        )
+        final_snapshot_push = _head_pushed_at(
+            client, candidate["head"]["sha"], current)
+        need(final_snapshot_push == app_declaration["head_pushed_at"],
+             "candidate branch activity changed after the final App declaration read; re-run this gate")
+        verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
+
         # The review snapshot above is the final verdict input. Re-read the
         # App declaration AFTER that snapshot, then check the independent
         # CodeRabbit service run AFTER the declaration.
