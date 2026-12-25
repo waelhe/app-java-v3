@@ -77,7 +77,7 @@ run_maven_with_central_429_retry() {
     fi
 
     if ! grep -Eiq \
-      'HTTP Status: 429|HTTP/[0-9.]+[[:space:]]+429|429[[:space:]]+Too Many Requests|status[^[:alnum:]]*429|status code:[[:space:]]*429|HTTP response code: 429' \
+      'HTTP Status: 429|HTTP/[0-9.]+[[:space:]]+429|429[[:space:]]+Too Many Requests|status code:[[:space:]]*429|HTTP response code: 429' \
       "$maven_retry_log_file"; then
       cat "$maven_retry_log_file" >&2
       return "$maven_retry_exit_code"
