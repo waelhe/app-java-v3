@@ -320,6 +320,35 @@ class ParserTests(unittest.TestCase):
         self.assertNotIn("<summary>Files selected for processing: 0</summary>",
                          gate.mask_inline_code_spans(body))
 
+    def test_raw_html_block_uses_enclosing_list_content_column(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- note\n"
+            "   <details>\n"
+            "  " + BT + "<summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "  * file-a.py\n"
+            "  </details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_raw_html_block_expands_tab_indentation_from_list_content_column(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- <details>\n"
+            "\t" + BT + "<summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "\t* file-a.py\n"
+            "\t</details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
     def test_raw_html_block_keeps_indented_list_continuation_inside_html(self):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
@@ -2031,6 +2060,67 @@ class FinalCandidateStateTests(unittest.TestCase):
                     Client(), 50, candidate, [candidate_review], True,
                     shard_review_items=[shard_item])
 
+    def test_candidate_blocking_review_arriving_during_final_branch_activity_is_rejected(self):
+        candidate = self.candidate()
+        candidate_review = self.bot_review()
+        blocker = dict(
+            candidate_review, id=93, state="CHANGES_REQUESTED",
+            submitted_at="2026-12-12T19:00:00Z", body="late blocker")
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 55,
+            "selected": ["src/C.java"],
+            "skipped": [],
+        }
+        candidate_comment = {"id": 55}
+        calls = []
+        activity_read = False
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [candidate_comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [candidate_review, blocker] if activity_read else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                nonlocal activity_read
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                activity_read = True
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return candidate_comment, (["src/C.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(gate.GateError, "latest CodeRabbit review changed"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    app_declaration=app_declaration)
+
+        branch_activity = max(
+            index for index, call in enumerate(calls) if call[0] == "branch_push_time")
+        final_review = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 50))
+        self.assertLess(branch_activity, final_review)
+
     def test_manifest_keeps_final_candidate_pr_read_after_shard_activity(self):
         (candidate, candidate_review, shard_review, shard_pull,
          app_declaration, comment, shard_item) = self.shard_app_state()
@@ -2153,13 +2243,13 @@ class FinalCandidateStateTests(unittest.TestCase):
         with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
             with self.assertRaisesRegex(
                     gate.GateError,
-                    "candidate App declaration changed after final shard verification"):
+                    "candidate App declaration changed after final review-history read"):
                 gate.verify_final_candidate_state(
                     Client(), 50, candidate, [candidate_review], True,
                     app_declaration=candidate_declaration,
                     shard_review_items=[shard_item])
 
-        self.assertEqual(candidate_reads, 3)
+        self.assertEqual(candidate_reads, 4)
         final_shard_review = max(
             index for index, call in enumerate(calls) if call == ("reviews", 51))
         final_candidate_comment = max(
@@ -3465,7 +3555,7 @@ class RunPathTests(ManifestTests):
         def checks_after_coverage(sha, source_repo=None):
             check_reads.append((sha, source_repo))
             client.calls.append(("checks", sha, source_repo))
-            return [good_check] if len(check_reads) == 1 else [failed_later_check]
+            return [good_check] if len(check_reads) <= 2 else [failed_later_check]
 
         client.checks = checks_after_coverage
         client.workflow_run = lambda details_url: {
@@ -3479,17 +3569,21 @@ class RunPathTests(ManifestTests):
                 "latest trusted Dependency Review .* is not successful"):
             self.run_gate(client)
 
-        self.assertEqual(check_reads, [("head-A", None), ("head-A", None)])
+        self.assertEqual(
+            check_reads, [("head-A", None), ("head-A", None), ("head-A", None)])
         self.assertIn(("reviews", 51), client.calls)
         final_check_read = max(
             index for index, call in enumerate(client.calls) if call == ("checks", "head-A", None))
         final_shard_review_read = max(
             index for index, call in enumerate(client.calls) if call == ("reviews", 51))
-        self.assertLess(final_shard_review_read, final_check_read)
+        final_candidate_review_read = max(
+            index for index, call in enumerate(client.calls) if call == ("reviews", 50))
+        self.assertLess(final_shard_review_read, final_candidate_review_read)
+        self.assertLess(final_candidate_review_read, final_check_read)
         self.assertEqual(
             [call for call in client.calls if call == ("pull", 50)],
-            [("pull", 50)],
-            "the failing final check must stop before final candidate verification",
+            [("pull", 50)] * 3,
+            "the helper must finish its final candidate-state reads before the final failed check",
         )
         self.assertEqual(client.calls[-1], ("checks", "head-A", None))
 

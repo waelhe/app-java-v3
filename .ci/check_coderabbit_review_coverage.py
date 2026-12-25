@@ -553,6 +553,7 @@ class MarkdownLineIndex:
         self.html_block_end = [None] * len(self.lines)
         self.list_item_marker = [False] * len(self.lines)
         self.list_context = [False] * len(self.lines)
+        self.list_content_indent = [None] * len(self.lines)
         # Identify Markdown list containers before HTML classification so a
         # block beginning after a list marker is recognized at item content.
         self._index_list_context()
@@ -560,6 +561,7 @@ class MarkdownLineIndex:
         # Rebuild list context with raw HTML ranges excluded.
         self.list_item_marker = [False] * len(self.lines)
         self.list_context = [False] * len(self.lines)
+        self.list_content_indent = [None] * len(self.lines)
         self._index_list_context()
 
     @staticmethod
@@ -617,7 +619,7 @@ class MarkdownLineIndex:
                     paragraph_open = False
                     continue
                 if (active_list_content_indent is not None
-                        and len(line) - len(line.lstrip(" ")) < active_list_content_indent):
+                        and self._indentation_columns(line) < active_list_content_indent):
                     # A type-6 HTML block inside a list item ends when the
                     # source leaves that item. Reprocess the outdented line as
                     # Markdown; an equally indented continuation stays raw HTML.
@@ -682,13 +684,10 @@ class MarkdownLineIndex:
                 # not at a matching </details> tag. Inside a list, the block
                 # also ends when a line outdents beyond the item's content.
                 active_kind = "type6" if kind == "details" else kind
-                if self.list_context[index]:
-                    active_list_content_indent = (
-                        marker.end() if marker is not None
-                        else len(line) - len(line.lstrip(" "))
-                    )
-                else:
-                    active_list_content_indent = None
+                active_list_content_indent = (
+                    self.list_content_indent[index]
+                    if self.list_context[index] else None
+                )
             elif self._html_terminator(kind, html_line):
                 self.html_block_end[index] = next_start
             else:
@@ -697,6 +696,19 @@ class MarkdownLineIndex:
         if active_kind is not None:
             for covered in range(block_start, len(self.lines)):
                 self.html_block_end[covered] = self.limit
+
+    @staticmethod
+    def _indentation_columns(line):
+        """Return leading indentation in CommonMark columns (tabs advance to 4)."""
+        column = 0
+        for char in line:
+            if char == " ":
+                column += 1
+            elif char == "\t":
+                column += 4 - (column % 4)
+            else:
+                break
+        return column
 
     def _index_list_context(self):
         # Each item records its marker column and the content column following
@@ -764,6 +776,7 @@ class MarkdownLineIndex:
                 if accepted:
                     self.list_item_marker[index] = True
                     self.list_context[index] = True
+                    self.list_content_indent[index] = column
                     paragraph_open = bool(line[marker.end():].strip())
                 else:
                     # An ordered marker other than 1 does not interrupt an
@@ -772,11 +785,12 @@ class MarkdownLineIndex:
                 continue
 
             if containers:
-                indentation = len(line) - len(line.lstrip(" "))
+                indentation = self._indentation_columns(line)
                 while containers and indentation < containers[-1]["content_indent"]:
                     containers.pop()
                 if containers:
                     self.list_context[index] = True
+                    self.list_content_indent[index] = containers[-1]["content_indent"]
                     paragraph_open = not bool(self.BLOCK_INTERRUPT.match(line))
                 elif self.BLOCK_INTERRUPT.match(line):
                     paragraph_open = False
@@ -1501,10 +1515,26 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         "CodeRabbit review evidence changed after final shard verification; re-run this gate",
     )
     if app_declaration is not None:
-        post_review_candidate_push = _head_pushed_at(
-            client, candidate["head"]["sha"], current)
-        need(post_review_candidate_push == app_declaration["head_pushed_at"],
-             "candidate branch activity changed during final review-history read; re-run this gate")
+        # The final review-history read can overlap an App-comment edit. Read
+        # the declaration again AFTER that verdict snapshot so a withdrawn or
+        # edited candidate declaration cannot survive on stale content.
+        final_candidate_comment, final_candidate_declaration = declaring_bot_comment(
+            client,
+            client.issue_comments(number),
+            post_evidence_reviews,
+            candidate["head"]["sha"],
+            BOT,
+            head_pushed_at=app_declaration["head_pushed_at"],
+            expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
+        )
+        need(
+            final_candidate_comment is not None
+            and final_candidate_comment.get("id") == app_declaration["comment_id"]
+            and final_candidate_declaration[0] == app_declaration["selected"]
+            and final_candidate_declaration[1] == set(app_declaration.get("skipped", [])),
+            "candidate App declaration changed after final review-history read; re-run this gate",
+        )
 
     # Manual approvals are checked against the same post-evidence review
     # snapshot, so a dismissal or superseding review during the final
@@ -2538,6 +2568,84 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         app_declaration=app_declaration,
         manual_review_items=manifest.get("alternativeCoverage", []),
         shard_review_items=shard_review_items)
+
+    # Check runs can change while the final shard/candidate evidence is being
+    # read. Re-fetch every counted trusted check only AFTER that work, then
+    # take a fresh candidate activity/review/App-declaration snapshot.
+    for item in manifest.get("alternativeCoverage", []):
+        if item.get("kind") == "check":
+            verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
+
+    post_check_pull = client.pull(number)
+    need(post_check_pull.get("state") == "open",
+         "candidate PR closed after final alternative-check verification; re-run this gate")
+    need(post_check_pull.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
+         and post_check_pull.get("base", {}).get("sha") == candidate["base"]["sha"],
+         "candidate PR base changed after final alternative-check verification; re-run this gate")
+    post_check_head = post_check_pull.get("head") or {}
+    need(post_check_head.get("sha") == candidate["head"]["sha"]
+         and post_check_head.get("ref") == candidate["head"].get("ref")
+         and (post_check_head.get("repo") or {}).get("full_name")
+             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
+         "candidate PR head changed after final alternative-check verification; re-run this gate")
+
+    if app_declaration is not None:
+        post_check_push = _head_pushed_at(client, candidate["head"]["sha"], post_check_pull)
+        need(post_check_push == app_declaration["head_pushed_at"],
+             "candidate branch activity changed during final alternative-check verification; re-run this gate")
+
+    # The latest candidate review snapshot follows the final branch-activity
+    # read, so verdicts and manual approvals cannot be stale across that read.
+    post_check_reviews = client.reviews(number)
+    post_check_latest = latest_review(post_check_reviews, candidate["head"]["sha"], BOT)
+    if len(candidate_by_name) <= MAX_FILES:
+        need(post_check_latest is not None and post_check_latest.get("state") in GOOD_STATES,
+             "latest CodeRabbit review changed during final alternative-check verification; re-run this gate")
+    else:
+        need(post_check_latest is None or post_check_latest.get("state") in GOOD_STATES,
+             "a blocking CodeRabbit review arrived during final alternative-check verification; re-run this gate")
+    need(
+        candidate_review_snapshot(post_check_reviews, candidate["head"]["sha"], BOT)
+        == candidate_review_snapshot(candidate_reviews, candidate["head"]["sha"], BOT),
+        "CodeRabbit review evidence changed during final alternative-check verification; re-run this gate",
+    )
+
+    for item in manifest.get("alternativeCoverage", []):
+        if item.get("kind") == "manual-review":
+            verify_alternative(item, candidate, post_check_reviews, client, alternative_config)
+
+    if app_declaration is not None:
+        post_check_comment, post_check_declaration = declaring_bot_comment(
+            client,
+            client.issue_comments(number),
+            post_check_reviews,
+            candidate["head"]["sha"],
+            BOT,
+            head_pushed_at=app_declaration["head_pushed_at"],
+            expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
+        )
+        need(
+            post_check_comment is not None
+            and post_check_comment.get("id") == app_declaration["comment_id"]
+            and post_check_declaration[0] == app_declaration["selected"]
+            and post_check_declaration[1] == set(app_declaration.get("skipped", [])),
+            "candidate App declaration changed after final alternative-check verification; re-run this gate",
+        )
+
+    # Final candidate identity read follows the last mutable evidence read.
+    final_candidate = client.pull(number)
+    need(final_candidate.get("state") == "open",
+         "candidate PR closed after final review and coverage verification; re-run this gate")
+    need(final_candidate.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
+         and final_candidate.get("base", {}).get("sha") == candidate["base"]["sha"],
+         "candidate PR base changed after final review and coverage verification; re-run this gate")
+    final_candidate_head = final_candidate.get("head") or {}
+    need(final_candidate_head.get("sha") == candidate["head"]["sha"]
+         and final_candidate_head.get("ref") == candidate["head"].get("ref")
+         and (final_candidate_head.get("repo") or {}).get("full_name")
+             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
+         "candidate PR head changed after final review and coverage verification; re-run this gate")
 
     print(f"PASS — candidate {head_sha}; paths={len(candidate_changes)} "
           f"(coverage obligation {len(obligation)} + gate metadata {len(gate_metadata)}), "
