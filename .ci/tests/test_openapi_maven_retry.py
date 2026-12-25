@@ -182,7 +182,7 @@ class MavenCentralRetryTests(unittest.TestCase):
         steps = [
             ("      - name: Run app integration shard",
              "      - name: Stage execution data for the coverage merge",
-             '" /tmp/app-shard-${{ matrix.shard }}.log"'.strip(), "./mvnw -UA verify -pl marketplace-app"),
+             '"/tmp/app-shard-${{ matrix.shard }}.log"', "./mvnw -UA verify -pl marketplace-app"),
             ("      - name: Run every non-app module's suite",
              "      # The app module's UNIT tests",
              "/tmp/non-app-modules-verify.log", "./mvnw -UA verify --batch-mode"),
