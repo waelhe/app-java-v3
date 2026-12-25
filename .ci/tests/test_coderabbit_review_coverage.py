@@ -4404,7 +4404,7 @@ class RunPathTests(ManifestTests):
 
         with self.assertRaisesRegex(
                 gate.GateError,
-                "latest CodeRabbit review changed during final App declaration read"):
+                "latest CodeRabbit review changed during the final App declaration read"):
             self.run_gate(client)
 
         self.assertGreaterEqual(comment_reads, 5)
