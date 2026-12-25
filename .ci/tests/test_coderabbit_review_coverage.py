@@ -237,22 +237,22 @@ class ParserTests(unittest.TestCase):
 
     def test_unicode_line_separator_uses_markdown_line_index_boundaries(self):
         body = (
-            "<details><summary>Files selected for processing: 1</summary>\\n"
-            "<dl><dd>\\n* " + BT + "file-a.py" + BT + "\\n</dd></dl></details>\\n"
-            "Note\\u2028text"
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "Note\u2028text"
         )
         self.assertEqual(gate.processed_files(body), ["file-a.py"])
 
     def test_list_fence_does_not_close_after_its_container_ends(self):
         body = (
-            "<details><summary>Files selected for processing: 1</summary>\\n"
-            "<dl><dd>\\n* " + BT + "file-a.py" + BT + "\\n</dd></dl></details>\\n\\n"
-            "- " + BT * 3 + "text\\n"
-            "  example\\n\\n"
-            "<details><summary>Files skipped from review: 1</summary>\\n"
-            "* file-a.py\\n"
-            "</details>\\n\\n"
-            + BT * 3 + "\\n"
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- " + BT * 3 + "text\n"
+            "  example\n\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "* file-a.py\n"
+            "</details>\n\n"
+            + BT * 3 + "\n"
         )
         self.assertEqual(
             gate.processed_files(body, with_skipped=True),
@@ -261,11 +261,11 @@ class ParserTests(unittest.TestCase):
 
     def test_inline_code_comment_markers_do_not_hide_real_skipped_section(self):
         body = (
-            "<details><summary>Files selected for processing: 1</summary>\\n"
-            "<dl><dd>\\n* " + BT + "file-a.py" + BT + "\\n</dd></dl></details>\\n\\n"
-            "The marker " + BT + "<!--" + BT + " is literal inline code.\\n\\n"
-            "<details><summary>Files skipped from review: 1</summary>\\n"
-            "<dl><dd>\\n* file-a.py\\n</dd></dl></details>\\n\\n"
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "The marker " + BT + "<!--" + BT + " is literal inline code.\n\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>\n\n"
             "The marker " + BT + "-->" + BT + " is literal inline code."
         )
         self.assertEqual(
@@ -275,18 +275,18 @@ class ParserTests(unittest.TestCase):
 
     def test_raw_html_keeps_list_context_only_when_indented_under_item(self):
         nested = (
-            "- outer\\n"
-            "  <div>x</div>\\n\\n"
-            "    - nested item\\n"
+            "- outer\n"
+            "  <div>x</div>\n\n"
+            "    - nested item\n"
         )
         index = gate.MarkdownLineIndex(nested, len(nested))
         nested_line = index.line_number(nested.index("- nested item"))
         self.assertTrue(index.list_context[nested_line])
 
         outdented = (
-            "- outer\\n"
-            "<div>x</div>\\n\\n"
-            "    - not-in-list\\n"
+            "- outer\n"
+            "<div>x</div>\n\n"
+            "    - not-in-list\n"
         )
         index = gate.MarkdownLineIndex(outdented, len(outdented))
         outdented_line = index.line_number(outdented.index("- not-in-list"))
