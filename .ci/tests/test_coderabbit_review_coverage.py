@@ -3695,7 +3695,8 @@ class RunPathTests(ManifestTests):
             [call for call in stable_client.calls if call == ("issue_comments", 50)],
             [("issue_comments", 50), ("issue_comments", 50),
              ("issue_comments", 50), ("issue_comments", 50),
-             ("issue_comments", 50), ("issue_comments", 50)],
+             ("issue_comments", 50), ("issue_comments", 50),
+             ("issue_comments", 50)],
         )
 
         disappearing_client = self.client(**common)
