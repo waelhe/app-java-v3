@@ -312,7 +312,7 @@ class MavenCentralRetryTests(unittest.TestCase):
 
     def test_openapi_retry_budget_handles_four_consecutive_429_responses(self):
         script = self.fake_maven_script(
-            'if [[ "$count" -lt 5 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+            'if [[ "$count" -lt 5 ]]; then echo "Could not transfer artifact org.example:sample:pom:1.0 from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429" >&2; exit 1; fi\n'
             'echo "build succeeded on fifth attempt"\n'
         )
         result, calls = self.run_helper(
