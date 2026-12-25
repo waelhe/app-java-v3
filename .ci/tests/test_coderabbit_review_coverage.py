@@ -2236,7 +2236,7 @@ class FinalCandidateStateTests(unittest.TestCase):
             if comment["id"] == 77:
                 return shard_comment, (["src/A.java"], set())
             candidate_reads += 1
-            if candidate_reads < 3:
+            if candidate_reads < 4:
                 return candidate_comment, (["src/C.java"], set())
             return {"id": 56}, (["src/D.java"], set())
 
@@ -3455,6 +3455,7 @@ class RunPathTests(ManifestTests):
         self.assertEqual(
             [call for call in stable_client.calls if call == ("issue_comments", 50)],
             [("issue_comments", 50), ("issue_comments", 50),
+             ("issue_comments", 50), ("issue_comments", 50),
              ("issue_comments", 50), ("issue_comments", 50)],
         )
 
@@ -3709,7 +3710,7 @@ class RunPathTests(ManifestTests):
         self.assertIn(("file_json", MANIFEST_PATH, "head-A"), client.calls)
         self.assertEqual(
             [call for call in client.calls if call[0] == "reviews"],
-            [("reviews", 50), ("reviews", 50)],
+            [("reviews", 50), ("reviews", 50), ("reviews", 50)],
         )
 
     def test_oversized_passes_without_any_candidate_head_review(self):
