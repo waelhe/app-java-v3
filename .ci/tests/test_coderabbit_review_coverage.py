@@ -235,6 +235,63 @@ class ParserTests(unittest.TestCase):
             ([], {"file-a.py"}),
         )
 
+    def test_unicode_line_separator_uses_markdown_line_index_boundaries(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\\n"
+            "<dl><dd>\\n* " + BT + "file-a.py" + BT + "\\n</dd></dl></details>\\n"
+            "Note\\u2028text"
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_list_fence_does_not_close_after_its_container_ends(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\\n"
+            "<dl><dd>\\n* " + BT + "file-a.py" + BT + "\\n</dd></dl></details>\\n\\n"
+            "- " + BT * 3 + "text\\n"
+            "  example\\n\\n"
+            "<details><summary>Files skipped from review: 1</summary>\\n"
+            "* file-a.py\\n"
+            "</details>\\n\\n"
+            + BT * 3 + "\\n"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_inline_code_comment_markers_do_not_hide_real_skipped_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\\n"
+            "<dl><dd>\\n* " + BT + "file-a.py" + BT + "\\n</dd></dl></details>\\n\\n"
+            "The marker " + BT + "<!--" + BT + " is literal inline code.\\n\\n"
+            "<details><summary>Files skipped from review: 1</summary>\\n"
+            "<dl><dd>\\n* file-a.py\\n</dd></dl></details>\\n\\n"
+            "The marker " + BT + "-->" + BT + " is literal inline code."
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_raw_html_keeps_list_context_only_when_indented_under_item(self):
+        nested = (
+            "- outer\\n"
+            "  <div>x</div>\\n\\n"
+            "    - nested item\\n"
+        )
+        index = gate.MarkdownLineIndex(nested, len(nested))
+        nested_line = index.line_number(nested.index("- nested item"))
+        self.assertTrue(index.list_context[nested_line])
+
+        outdented = (
+            "- outer\\n"
+            "<div>x</div>\\n\\n"
+            "    - not-in-list\\n"
+        )
+        index = gate.MarkdownLineIndex(outdented, len(outdented))
+        outdented_line = index.line_number(outdented.index("- not-in-list"))
+        self.assertFalse(index.list_context[outdented_line])
+
     def test_nested_list_sibling_is_an_inline_code_boundary(self):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
@@ -919,6 +976,32 @@ class AlternativeEvidenceTests(ManifestTests):
         self.assertEqual(gate.verify_alternative(item, self.candidate, [], self.client, self.config), {"package-lock.json"})
         self.assertEqual(self.client.check_calls, [("head-A", None)])
         self.assertEqual(self.client.last_details_url, self.check["details_url"])
+
+    def test_newer_in_progress_check_supersedes_older_success(self):
+        item = {
+            "kind": "check", "paths": ["package-lock.json"],
+            "reason": "dependency manifest verification",
+            "evidenceUrl": self.check["html_url"],
+            "checkName": self.check["name"],
+        }
+        older_success = dict(
+            self.check,
+            id=100,
+            started_at="2026-10-31T16:00:00Z",
+            completed_at="2026-10-31T16:05:00Z",
+        )
+        newer_pending = dict(
+            self.check,
+            id=101,
+            status="in_progress",
+            conclusion=None,
+            started_at="2026-10-31T17:00:00Z",
+            completed_at=None,
+        )
+        client = FakeClient([older_success, newer_pending])
+        with self.assertRaisesRegex(gate.GateError, "latest trusted .* run is not successful"):
+            gate.verify_alternative(item, self.candidate, [], client, self.config)
+        self.assertEqual(client.check_calls, [("head-A", None)])
 
     def test_rejects_check_from_untrusted_github_app(self):
         item = {"kind": "check", "paths": ["package-lock.json"], "reason": "dependency manifest verification",
@@ -4020,6 +4103,28 @@ class RunPathTests(ManifestTests):
         )
         self.run_gate(client)
 
+    def test_declaring_review_before_same_head_blocker_is_not_resurrected(self):
+        declaring = {
+            "id": 8, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "COMMENTED", "submitted_at": "2026-10-31T19:00:00Z",
+            "body": shard_review_body(["src/A.java"]),
+        }
+        blocker = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-10-31T19:00:07Z",
+            "body": "blocking review",
+        }
+        empty_approval = {
+            "id": 10, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-10-31T19:00:14Z",
+            "body": "",
+        }
+        review, declaration = gate.declaring_review(
+            [declaring, blocker, empty_approval], "head-A", gate.BOT,
+            gate.GOOD_STATES, with_skipped=True)
+        self.assertIsNone(review)
+        self.assertIsNone(declaration)
+
     def test_declaring_review_wins_over_later_empty_approval(self):
         # measured live on PR #820/#819 (2026-11-12): the only pair on the
         # candidate head is the substantive COMMENTED review that declares the
@@ -4338,7 +4443,7 @@ class RunPathTests(ManifestTests):
         self.assertGreater(final_comment_index, final_review_index)
 
 
-    def test_manifest_rechecks_candidate_review_after_final_app_declaration_read(self):
+    def test_direct_app_declaration_rechecks_candidate_review_after_final_read(self):
         small = ["src/A.java"]
         approval = {
             "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
