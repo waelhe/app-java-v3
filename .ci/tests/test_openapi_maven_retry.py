@@ -285,6 +285,17 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertEqual(calls, 1)
         self.assertIn("COMPILATION FAILURE", result.stderr)
 
+    def test_does_not_retry_application_status_429_after_failed_test(self):
+        script = self.fake_maven_script(
+            'echo "NeighborhoodPostRateLimitIntegrationTest > status() FAILED" >&2\\n'
+            'echo "Status = 429" >&2\\n'
+            'exit 7\\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(calls, 1)
+        self.assertNotIn("retrying attempt", result.stderr)
+
     def test_stops_after_configured_retry_limit(self):
         script = self.fake_maven_script(
             'echo "HTTP Status: 429" >&2; exit 9\n'
