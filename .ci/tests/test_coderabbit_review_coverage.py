@@ -259,6 +259,21 @@ class ParserTests(unittest.TestCase):
             ([], {"file-a.py"}),
         )
 
+    def test_ten_item_ordered_list_fence_closes_at_its_content_indent(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "10. " + BT * 3 + "html\n"
+            "    <details><summary>Files skipped from review: 1</summary>\n"
+            "    * file-a.py\n"
+            "    </details>\n"
+            "    " + BT * 3 + "\n"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ["file-a.py"],
+        )
+
     def test_inline_code_comment_markers_do_not_hide_real_skipped_section(self):
         body = (
             "<details><summary>Files selected for processing: 1</summary>\n"
@@ -267,6 +282,20 @@ class ParserTests(unittest.TestCase):
             "<details><summary>Files skipped from review: 1</summary>\n"
             "<dl><dd>\n* file-a.py\n</dd></dl></details>\n\n"
             "The marker " + BT + "-->" + BT + " is literal inline code."
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_backticks_inside_html_comment_do_not_mask_following_skipped_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "Note <!-- " + BT + " --> " + BT + "\n\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>\n"
+            "<!-- tail -->"
         )
         self.assertEqual(
             gate.processed_files(body, with_skipped=True),
@@ -2126,6 +2155,68 @@ class FinalCandidateStateTests(unittest.TestCase):
         self.assertEqual(push_reads, 5)
         self.assertEqual(calls[-1][0], "branch_push_time")
 
+    def test_shard_app_coverage_rechecks_verdict_after_final_service_check(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 21, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            gate.verify_final_candidate_state(
+                Client(), 50, candidate, [candidate_review], True,
+                shard_review_items=[shard_item])
+
+        check_reads = [
+            index for index, call in enumerate(calls)
+            if call == ("checks", "shard-A", None)
+        ]
+        shard_review_reads = [
+            index for index, call in enumerate(calls) if call == ("reviews", 51)
+        ]
+        declaration_reads = [
+            index for index, call in enumerate(calls)
+            if call == ("app_declaration_read",)
+        ]
+        self.assertEqual(len(check_reads), 2)
+        self.assertEqual(len(shard_review_reads), 5)
+        self.assertEqual(len(declaration_reads), 2)
+        self.assertLess(declaration_reads[-1], check_reads[-1])
+        self.assertLess(check_reads[-1], shard_review_reads[-1])
+        self.assertLess(
+            shard_review_reads[-1],
+            max(index for index, call in enumerate(calls)
+                if call[0] == "branch_push_time"),
+        )
+
     def test_candidate_blocking_review_arriving_during_final_shard_reads_is_rejected(self):
         (candidate, candidate_review, shard_review, shard_pull,
          app_declaration, comment, shard_item) = self.shard_app_state()
@@ -2971,6 +3062,72 @@ class FinalCandidateStateTests(unittest.TestCase):
         self.assertNotIn(("pull", 50), calls[1:],
                          "PASS must not proceed after a cancellation observed post-check")
 
+    def test_app_declaration_rechecks_verdict_after_final_service_check_read(self):
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        blocker = {
+            "id": 95, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T18:33:00Z",
+            "body": "blocking review arrived during the final service check",
+        }
+        comment = {"id": 77}
+        calls = []
+        review_reads = 0
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 77,
+            "selected": ["src/A.java"],
+        }
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def reviews(self, number):
+                nonlocal review_reads
+                review_reads += 1
+                calls.append(("reviews", review_reads))
+                return [bot_review, blocker] if review_reads == 5 else [bot_review]
+
+            def checks(self, sha, source_repo=None):
+                calls.append(("checks", sha, source_repo))
+                return [{
+                    "id": 15, "name": "CodeRabbit", "head_sha": sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+        with patch.object(
+                gate, "declaring_bot_comment",
+                return_value=(comment, (["src/A.java"], set()))):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "latest CodeRabbit review changed during the final service-check read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [bot_review], True,
+                    app_declaration=app_declaration)
+
+        self.assertEqual(review_reads, 5)
+        check_reads = [
+            index for index, call in enumerate(calls)
+            if call == ("checks", "head-A", None)
+        ]
+        self.assertEqual(len(check_reads), 2)
+        self.assertLess(check_reads[-1], calls.index(("reviews", 5)))
+        self.assertNotIn(("pull", 50), calls[1:],
+                         "PASS must not proceed to the final PR read after a blocker arrives during the final check")
+
     def _verify_app_declaration_with_check_runs(self, check_runs):
         candidate = self.candidate()
         bot_review = self.bot_review()
@@ -3027,10 +3184,16 @@ class FinalCandidateStateTests(unittest.TestCase):
         review_read_indices = [
             index for index, call in enumerate(calls) if call == ("reviews", 50)
         ]
-        self.assertEqual(len(review_read_indices), 4)
+        self.assertEqual(len(review_read_indices), 5)
+        check_read_indices = [
+            index for index, call in enumerate(calls)
+            if call == ("checks", "head-A", None)
+        ]
+        self.assertEqual(len(check_read_indices), 2)
         self.assertLess(
-            calls.index(("checks", "head-A", None)),
+            check_read_indices[-1],
             review_read_indices[-1],
+            "the final formal verdict must be fetched after the final CodeRabbit service check",
         )
         self.assertEqual(calls[-1], ("pull", 50))
 
