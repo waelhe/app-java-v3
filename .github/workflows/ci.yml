@@ -336,7 +336,7 @@ jobs:
           # shard-time dependency resolution too. Other Maven failures remain
           # fail-fast; -UA also clears cached missing-artifact results.
           . ./maven-central-retry.sh
-          run_maven_with_central_429_retry "/tmp/app-shard-\${{ matrix.shard }}.log" \
+          run_maven_with_central_429_retry "/tmp/app-shard-${{ matrix.shard }}.log" \
             ./mvnw -UA verify -pl marketplace-app --batch-mode \
             -Dtest=NoneMatchThisUnitTest \
             -Dsurefire.failIfNoSpecifiedTests=false \
