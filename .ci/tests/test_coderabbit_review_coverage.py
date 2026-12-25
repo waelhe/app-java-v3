@@ -4395,7 +4395,7 @@ class RunPathTests(ManifestTests):
 
         def review_blocker_after_final_app_read(number):
             result = original_reviews(number)
-            if number == 50 and comment_reads >= 4:
+            if number == 50 and comment_reads >= 5:
                 return result + [blocker]
             return result
 
@@ -4407,7 +4407,7 @@ class RunPathTests(ManifestTests):
                 "latest CodeRabbit review changed during final App declaration read"):
             self.run_gate(client)
 
-        self.assertGreaterEqual(comment_reads, 4)
+        self.assertGreaterEqual(comment_reads, 5)
 
     def test_app_comment_requires_consistent_rest_graphql_snapshot(self):
         """A REST body and GraphQL editor metadata must describe one version.
