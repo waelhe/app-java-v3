@@ -1006,6 +1006,35 @@ class AlternativeEvidenceTests(ManifestTests):
         self.assertEqual(self.client.check_calls, [("head-A", None)])
         self.assertEqual(self.client.last_details_url, self.check["details_url"])
 
+    def test_redundant_alternative_check_skips_live_evidence_revalidation(self):
+        item = {"kind": "check", "paths": ["package-lock.json"],
+                "reason": "the candidate's direct review already covers this path",
+                "evidenceUrl": self.check["html_url"], "checkName": self.check["name"]}
+        reviewed = {"package-lock.json": "candidate direct review"}
+        evidence_paths = gate.alternative_paths_requiring_evidence(
+            item["paths"], reviewed)
+        self.assertEqual(evidence_paths, set())
+        client = FakeClient([])
+        self.assertEqual(
+            gate.verify_alternative(
+                item, self.candidate, [], client, self.config,
+                verify_evidence=False),
+            {"package-lock.json"},
+        )
+        self.assertEqual(client.check_calls, [])
+
+    def test_alternative_revalidation_is_limited_to_paths_not_directly_reviewed(self):
+        reviewed = {
+            "src/Direct.java": "candidate direct review",
+            "package-lock.json": "candidate direct review",
+            "generated.graphqls": "PR #51 review 91",
+        }
+        self.assertEqual(
+            gate.alternative_paths_requiring_evidence(
+                {"package-lock.json", "pom.xml"}, reviewed),
+            {"pom.xml"},
+        )
+
     def test_newer_in_progress_check_supersedes_older_success(self):
         item = {
             "kind": "check", "paths": ["package-lock.json"],
@@ -2215,6 +2244,68 @@ class FinalCandidateStateTests(unittest.TestCase):
             shard_review_reads[-1],
             max(index for index, call in enumerate(calls)
                 if call[0] == "branch_push_time"),
+        )
+
+    def test_shard_blocking_review_arriving_during_second_service_check_is_rejected(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        blocker = dict(
+            shard_review, id=95, state="CHANGES_REQUESTED",
+            submitted_at="2026-12-12T19:01:00Z", body="late shard blocker")
+        calls = []
+        shard_check_reads = 0
+        blocker_visible = False
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                nonlocal shard_check_reads, blocker_visible
+                calls.append(("checks", head_sha, source_repo))
+                if head_sha == "shard-A":
+                    shard_check_reads += 1
+                    if shard_check_reads == 2:
+                        blocker_visible = True
+                return [{
+                    "id": 22, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                if number == 51:
+                    return [shard_review, blocker] if blocker_visible else [shard_review]
+                return [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "shard PR #51 review is no longer the latest accepted review after the final CodeRabbit service check"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
+        self.assertEqual(shard_check_reads, 2)
+        self.assertTrue(blocker_visible)
+        self.assertNotIn(
+            ("pull", 50), calls,
+            "a blocker observed after the second shard service check must prevent the final candidate read",
         )
 
     def test_candidate_blocking_review_arriving_during_final_shard_reads_is_rejected(self):
