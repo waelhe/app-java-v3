@@ -67,7 +67,7 @@
 - **انتهاء الطلبات غير المدفوعة**: معدوم على main → **F-002 معروفة** (#861: المسح الجديد يعيد القراءة بقفل PESSIMISTIC_WRITE داخل معاملة الإلغاء — TOCTOU مقفول). ✅ كإصلاح
 - **المستمعون المعاملاتيون**: كل `@ApplicationModuleListener` على booking/orders/payments خالية من `@Transactional` (درس E-06 ملتزم). ✅
 - **مسح الوسائط (G3)**: على main الفجوات الثلاث المسجلة في خطة إصلاح 2026-11-10 قائمة؛ #833 يحمل المحو-المعلّق/القفل-بعد-اللقطة — وللكود 8 خيوط CodeRabbit مفتوحة (3 Major + 5 Minor قرأتها كاملة أعلاه) تُعالج قبل أي دمج. ⏳
-- **الهوية**: `completeReset` — استهلاك ذرّي للرمز + سياسة كلمة المرور داخل المالك + قفل advisory ضد نافذة تغيير البريد + إبطال كل التفويضات الصادرة. ✅
+- **الهوية**: `completeReset` — استهلاك الرمز مرة واحدة بالضبط عبر الجدار التفاؤلي الموروث `@Version` على صف الرمز (`AuthActionTokenService.consume`، طبقة الاستمرارية) + سياسة كلمة المرور داخل المالك + إبطال كل التفويضات الصادرة (تصحيح جولة-18: لا يوجد قفل advisory في المسار — والاستهلاك المزدوج يمنعه `@Version` وحده، وهو لا يزعم تغيير البريد). ✅
 - **التخزين المؤقت**: orders ليست في `cache-names` (16 منطقة مسماة) — القراءات طازجة بالتصميم، وصفر إبطال مطلوب؛ المستودع يوثق الصدق بنفسه (توطين TTL). ✅
 - **Envers**: 120 ملفاً يحمل `@Audited` على الرأس `5969f005` (الأمر في جدول §2) — يطابق قاعدة AGENTS. ✅
 
@@ -102,6 +102,6 @@
 | بوابة الحجز (F-003) | `marketplace-booking/src/main/java/com/marketplace/booking/BookingService.java` : 235 (`complete()` بلا بوابة — الفجوة المسجلة — #862 يحمل الإصلاح) |
 | انتهاء الطلبات (F-002) | معدوم على الرأس (المسح الجديد في #861) |
 | مسح الوسائط (G3) | خطة إصلاح 2026-11-10 §الوسائط — الفجوات الثلاث المسجلة (#833 يحمل الإصلاح) |
-| استهلاك رمز التصفير | `marketplace-identity/src/main/java/com/marketplace/identity/PasswordResetService.java` : 217-254 (`completeReset` — الاستهلاك الذرّي + advisory lock) |
+| استهلاك رمز التصفير | `marketplace-identity/src/main/java/com/marketplace/identity/PasswordResetService.java` : 217-254 (`completeReset` — الاستهلاك عبر `AuthActionTokenService.consume` بالجدار التفاؤلي الموروث `@Version` على صف الرمز: مرة واحدة بالضبط في طبقة الاستمرارية) |
 | التخزين المؤقت | `marketplace-app/src/main/resources/application.yml` : 270 — `cache-names` الـ16 منطقة (orders غائبة) |
 | Envers | `git grep -l "@Audited" 5969f005 -- "*.java"` ثم `wc -l` = 120 ملفاً يحمل التعليق |
