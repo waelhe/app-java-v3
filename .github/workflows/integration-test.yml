@@ -128,10 +128,12 @@ jobs:
       # ONE compile for the boot (the old flow compiled three times: clean
       # verify, install, then the test-run below). -DskipTests keeps test
       # COMPILATION (a broken test source still fails here) while skipping
-      # execution — the documented skipTests semantics; the suite itself
+      # execution — the documented skipTests semantics; -DskipITs joins it
+      # since the Boot 4.2.1 wave (the parent's failsafe 3.6.1 no longer
+      # honors skipTests for the *IntegrationTest goals); the suite itself
       # runs once, sharded, in the CI workflow.
       - name: Build Application (install, tests skipped)
-        run: ./mvnw install -DskipTests --batch-mode
+        run: ./mvnw install -DskipTests -DskipITs --batch-mode
         env:
           SPRING_PROFILES_ACTIVE: test
           SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/marketplace

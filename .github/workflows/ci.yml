@@ -93,8 +93,12 @@ permissions:
 #      merge mojo (the plugin's own documented fileSets mechanism) and
 #      re-enforces the SAME 0.70 INSTRUCTION gate on the merged bundle.
 #      The check's documented skip-on-missing-data behavior is why
-#      `install -DskipTests` has always passed clean (no data file, no
-#      check) — the same behavior keeps the build job green.
+#      `install -DskipTests -DskipITs` passes clean (no data file, no
+#      check) — the same behavior keeps the build job green. The
+#      -DskipITs join is required since the Boot 4.2.1 wave: the parent
+#      now manages maven-failsafe 3.6.1, whose skipTests no longer skips
+#      the *IntegrationTest goals (3.5.6 did); the ITs would run, leave a
+#      partial .exec behind, and fail the 0.70 gate mid-build.
 jobs:
   build:
     name: Build (JDK 25)
@@ -105,8 +109,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Test CodeRabbit coverage verifier
-        run: python3 -m unittest discover -s .ci/tests -p 'test_coderabbit_review_coverage.py' -v
+      - name: Test repository CI verifier scripts
+        run: python3 -m unittest discover -s .ci/tests -p 'test_*.py' -v
 
       - name: Gitleaks secret scan (high/critical policy)
         uses: gitleaks/gitleaks-action@v3
@@ -124,20 +128,28 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
 
       # Compile the 29-module reactor ONCE per round. -DskipTests keeps the
       # test COMPILATION (a broken test source still fails here, exactly as
       # the old single job's first phase did) while skipping execution —
       # the documented surefire/failsafe skipTests semantics.
+      # Apply the shared retry helper to this initial build as well as to the
+      # provider prefetch below: Central has returned HTTP 429 for the Boot
+      # parent POM before Maven could read the reactor. Only HTTP 429 is retried;
+      # missing coordinates, compilation errors and every other failure remain
+      # fail-fast. The cache is saved only after the whole retry succeeds.
       - name: Install reactor (compile once, tests skipped)
-        run: ./mvnw install -DskipTests --batch-mode
+        run: |
+          . ./maven-central-retry.sh
+          run_maven_with_central_429_retry /tmp/install-reactor.log \
+            ./mvnw install -DskipTests -DskipITs --batch-mode
 
-      # Per-file existence gate: upload-artifact's if-no-files-found: error
-      # checks the UNION of path patterns — a partially generated SBOM (only
-      # one of the two formats) would upload green with a missing file. The
-      # documented acceptance criterion is per-file: absent bom.json OR
-      # absent bom.xml must fail the build (actions/upload-artifact docs:
-      # the error fires only when the whole matched set is empty).
+
       - name: Assert both CycloneDX SBOM outputs exist
         run: |
           test -f target/bom.json || { echo "::error::target/bom.json (aggregate CycloneDX JSON SBOM) is missing"; exit 1; }
@@ -161,6 +173,47 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+
+      - name: Pre-fetch Failsafe JUnit Platform provider into the shared Maven cache
+        # The eight app shards run on separate runners. Resolve this one provider
+        # graph once, before the shard fan-out, so all dependent jobs restore the
+        # same positive Maven-cache entries instead of issuing eight concurrent
+        # requests to Central (observed HTTP 429 on surefire-junit-platform:3.5.6).
+        # dependency:get resolves the artifact transitively; setup-java's Maven
+        # cache is saved at the end of this build job and restored by every shard.
+        # Both invocations run through the shared 429-only retry helper (CodeRabbit
+        # round on c332abae): a transient Central 429 here previously aborted the
+        # Build step before artifacts upload and took the whole shard fan-out down
+        # with it; the helper retries 429 within the bounded attempts and fails
+        # fast on every other error, so no manual CI re-run is needed to recover.
+        run: |
+          . ./maven-central-retry.sh
+          run_maven_with_central_429_retry /tmp/prefetch-surefire-junit-platform.log \
+            ./mvnw -UA org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get \
+            -Dartifact=org.apache.maven.surefire:surefire-junit-platform:3.6.1:jar \
+            -Dtransitive=true --batch-mode
+          # Failsafe also resolves the launcher directly at the JUnit Platform
+          # version selected by the current dependency graph. Prefetch it
+          # explicitly so parallel shards do not race Maven Central for its POM.
+          run_maven_with_central_429_retry /tmp/prefetch-junit-platform-launcher.log \
+            ./mvnw -UA org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get \
+            -Dartifact=org.junit.platform:junit-platform-launcher:6.1.3:jar \
+            -Dtransitive=true --batch-mode
+          # Failsafe's provider also resolves the Vintage engine selected by
+          # JUnit Platform auto-detection. The first shard round reached
+          # Central concurrently for junit-vintage-engine:6.1.3 and received
+          # HTTP 429; prefetch its complete graph in the shared build cache.
+          run_maven_with_central_429_retry /tmp/prefetch-junit-vintage-engine.log \
+            ./mvnw -UA org.apache.maven.plugins:maven-dependency-plugin:3.11.0:get \
+            -Dartifact=org.junit.vintage:junit-vintage-engine:6.1.3:jar \
+            -Dtransitive=true --batch-mode
+
+      # Per-file existence gate: upload-artifact's if-no-files-found: error
+      # checks the UNION of path patterns — a partially generated SBOM (only
+      # one of the two formats) would upload green with a missing file. The
+      # documented acceptance criterion is per-file: absent bom.json OR
+      # absent bom.xml must fail the build (actions/upload-artifact docs:
+      # the error fires only when the whole matched set is empty).
   # Review only newly introduced dependency vulnerabilities on PRs.
   # The existing required Build & Test aggregate consumes this job's result,
   # so no second separately required ruleset context is needed.
@@ -173,7 +226,7 @@ jobs:
     steps:
       - name: Review introduced dependency vulnerabilities
         if: ${{ github.event_name == 'pull_request' }}
-        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
           fail-on-scopes: runtime,development,unknown
@@ -229,6 +282,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Restore installed module artifacts
         uses: actions/download-artifact@v8
@@ -287,7 +346,12 @@ jobs:
           SPRING_DATA_REDIS_HOST: localhost
           SPRING_DATA_REDIS_PORT: 6379
         run: |
-          ./mvnw verify -pl marketplace-app --batch-mode \
+          # Reuse the repository's bounded HTTP-429-only retry policy for
+          # shard-time dependency resolution too. Other Maven failures remain
+          # fail-fast; -UA also clears cached missing-artifact results.
+          . ./maven-central-retry.sh
+          run_maven_with_central_429_retry "/tmp/app-shard-${{ matrix.shard }}.log" \
+            ./mvnw -UA verify -pl marketplace-app --batch-mode \
             -Dtest=NoneMatchThisUnitTest \
             -Dsurefire.failIfNoSpecifiedTests=false \
             -Dit.test="$BUCKET" \
@@ -360,6 +424,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Restore installed module artifacts
         uses: actions/download-artifact@v8
@@ -380,8 +450,10 @@ jobs:
           SPRING_DATA_REDIS_HOST: localhost
           SPRING_DATA_REDIS_PORT: 6379
         run: |
-          ./mvnw verify --batch-mode \
-            -pl marketplace-shared,marketplace-platform-infra,marketplace-identity,marketplace-catalog,marketplace-booking,marketplace-payments,marketplace-pricing,marketplace-reviews,marketplace-messaging,marketplace-search,marketplace-provider,marketplace-availability,marketplace-notifications,marketplace-ledger,marketplace-disputes,marketplace-media,marketplace-geo,marketplace-realestate,marketplace-community,marketplace-institutions,marketplace-jobs,marketplace-knowledge,marketplace-console,marketplace-ai,marketplace-discovery,marketplace-orders,marketplace-lending,marketplace-edge
+          . ./maven-central-retry.sh
+          run_maven_with_central_429_retry /tmp/non-app-modules-verify.log \
+            ./mvnw -UA verify --batch-mode \
+              -pl marketplace-shared,marketplace-platform-infra,marketplace-identity,marketplace-catalog,marketplace-booking,marketplace-payments,marketplace-pricing,marketplace-reviews,marketplace-messaging,marketplace-search,marketplace-provider,marketplace-availability,marketplace-notifications,marketplace-ledger,marketplace-disputes,marketplace-media,marketplace-geo,marketplace-realestate,marketplace-community,marketplace-institutions,marketplace-jobs,marketplace-knowledge,marketplace-console,marketplace-ai,marketplace-discovery,marketplace-orders,marketplace-lending,marketplace-edge
 
       # The app module's UNIT tests (3.1 measured minutes) run exactly once,
       # here: the `test` phase stops before verify, so the JaCoCo check
@@ -395,7 +467,10 @@ jobs:
           SPRING_DATASOURCE_PASSWORD: test
           SPRING_DATA_REDIS_HOST: localhost
           SPRING_DATA_REDIS_PORT: 6379
-        run: ./mvnw test -pl marketplace-app --batch-mode
+        run: |
+          . ./maven-central-retry.sh
+          run_maven_with_central_429_retry /tmp/app-unit-tests.log \
+            ./mvnw -UA test -pl marketplace-app --batch-mode
 
       - name: Stage execution data for the coverage merge
         if: always()
@@ -470,6 +545,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Fetch git tags for OpenAPI baseline
         run: git fetch --force --tags
@@ -544,6 +625,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Fetch git tags for GraphQL schema baseline
         run: git fetch --force --tags
@@ -681,6 +768,12 @@ jobs:
           java-version: "25"
           distribution: temurin
           cache: maven
+          cache-dependency-path: |
+            **/pom.xml
+            **/.mvn/wrapper/maven-wrapper.properties
+            **/.mvn/extensions.xml
+            .github/workflows/ci.yml
+          cache-read-only: true
 
       - name: Restore installed module artifacts
         uses: actions/download-artifact@v8
@@ -696,7 +789,7 @@ jobs:
           merge-multiple: true
 
       - name: Merge execution data and enforce the 0.70 app-bundle gate
-        run: ./mvnw verify -pl marketplace-app -P ci-coverage-merge -DskipTests --batch-mode
+        run: ./mvnw verify -pl marketplace-app -P ci-coverage-merge -DskipTests -DskipITs --batch-mode
 
       - name: Upload merged coverage report
         if: failure()

@@ -255,7 +255,7 @@ jobs:
           # dependencies from the local Maven repository when dryRunNoFork runs.
           # The ordinary CI workflows remain responsible for executing the test suites.
           ./mvnw --settings "${RUNNER_TEMP}/openrewrite-settings.xml" --batch-mode --no-transfer-progress \
-            -DskipTests -Popenrewrite install 2>&1 | tee target/openrewrite/reactor-install.log
+            -DskipTests -DskipITs -Popenrewrite install 2>&1 | tee target/openrewrite/reactor-install.log
 
       - name: Capture dry-run report
         if: steps.credentials.outputs.skip_audit != 'true'

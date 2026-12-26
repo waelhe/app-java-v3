@@ -19,7 +19,7 @@ Canonical product/UX authority: [Platform Administration Operating System Produc
 |---|---|---|
 | النظام | Marketplace Backend — REST + GraphQL، سياق Spring **واحد** (حزمة الجذر `com.marketplace`) | `MarketplaceApplication.java` |
 | Java | 25 (`--release 25`) | `pom.xml:41` |
-| Spring Boot | **4.1.2** عبر الوراثة من `spring-boot-starter-parent` | `pom.xml:7-10` |
+| Spring Boot | **4.2.1** عبر الوراثة من `spring-boot-starter-parent` (موجة المنصة PR #874: Modulith 2.2.0 + DGS 12.2.0 + Cloud 2026.0.1 + Spring AI 2.1.1) | `pom.xml:7-10` |
 | Spring Modulith | 2.1.2 (BOM مستورد) | `pom.xml:250-256` |
 | Spring Authorization Server | 7.1.2 (قادم عبر BOM الإطار؛ مصادر 7.1.1 مخبأة محلياً — §10) | `scripts/verify-aud-claim/sas-all/` |
 | Maven | توزيعة (distribution) `3.10.0` + أداة Wrapper `3.3.4` (`./mvnw`)، enforcer يشترط `[3.10,)` (أرضية مرتفعة مع ترقية التوزيعة 2026-10-24 — انعكاس الأرضية بنمط PR #711 يمنع العودة الصامتة إلى 3.9.x) | الخاصيتان `distributionUrl`/`wrapperUrl` في `.mvn/wrapper/maven-wrapper.properties`؛ أرضية enforcer في `pom.xml:983` |
@@ -38,7 +38,7 @@ Canonical product/UX authority: [Platform Administration Operating System Produc
 | الجانب | المالك | الآلية | الدليل |
 |---|---|---|---|
 | ترتيب بناء الوحدات | Maven | Reactor يستنتج الترتيب من علاقات الاعتماد بين المشاريع المسجّلة في كتلة `<modules>` | `pom.xml` — كتلة `<modules>` في الجذر (30 وحدة) |
-| إصدارات الاعتماديات | Maven | الوراثة (parent 4.1.2) + `dependencyManagement` (BOMs + استثناءات موثقة) | `pom.xml:7-10` + كتلة `<dependencyManagement>` في الجذر (مرجع قسم مستقر — النطاقات الرقمية تنجرف مع كل تعديل pom) |
+| إصدارات الاعتماديات | Maven | الوراثة (parent 4.2.1) + `dependencyManagement` (BOMs + استثناءات موثقة) | `pom.xml:7-10` + كتلة `<dependencyManagement>` في الجذر (مرجع قسم مستقر — النطاقات الرقمية تنجرف مع كل تعديل pom) |
 | بوابات الجودة | Maven | أهداف plugins مربوطة بمراحل دورة الحياة | `pom.xml` — كتلة `<build>/<plugins>` في الجذر |
 | مخطط قاعدة البيانات | Flyway | ترحيلات V/R — **وحدد صفر `ddl-auto:none`** | `application.yml:28, 41` + `db/migration/` |
 | إنشاء الفول والتوصيل | Boot | component scan + auto-configuration شرطية | `MarketplaceApplication.java:9-11` |
@@ -49,7 +49,7 @@ Canonical product/UX authority: [Platform Administration Operating System Produc
 
 ## 3. طبقة البناء — كيف يبني Maven النظام
 
-**البنية:** الجذر `pom.xml` بـ `packaging: pom` (`:17`) — **مجمِّع (Reactor)** يبني 30 وحدة بترتيب يُستنتج آلياً من جراف الاعتماديات، وكل وحدة ترث من `spring-boot-starter-parent:4.1.2` فتحصل على إدارة الإضافات والافتراضات. `dependencyManagement` في الجذر يثبّت BOM مودولِث والاستثناءات (springdoc, mapstruct, resilience4j, instancio, archunit, jackson, prometheus, spring-ai — كتلة `<dependencyManagement>` في `pom.xml` الجذر، مرجع قسم مستقر لا نطاق أسطر ينجرف).
+**البنية:** الجذر `pom.xml` بـ `packaging: pom` (`:17`) — **مجمِّع (Reactor)** يبني 30 وحدة بترتيب يُستنتج آلياً من جراف الاعتماديات، وكل وحدة ترث من `spring-boot-starter-parent:4.2.1` فتحصل على إدارة الإضافات والافتراضات. `dependencyManagement` في الجذر يثبّت BOM مودولِث والاستثناءات (springdoc, mapstruct, resilience4j, instancio, archunit, jackson, prometheus, spring-ai — كتلة `<dependencyManagement>` في `pom.xml` الجذر، مرجع قسم مستقر لا نطاق أسطر ينجرف).
 
 **الدورة الحياتية (من الوثيقة الرسمية المحفوظة):** ثلاث دورات (default / clean / site). المراحل نقاط تسلسل صارمة؛ كل هدف plugin يرتبط بمرحلة؛ استدعاء `./mvnw verify` يشغّل كل ما قبله ضمن default. **ربطاتنا:**
 
@@ -358,7 +358,7 @@ package com.marketplace.booking;
 
 | القاعدة | المعنى العملي | الدليل |
 |---|---|---|
-| الوثائق الرسمية مصدر الحقيقة | أي مساس بـ Boot 4.1.2 / Maven / SAS 7.1.2 يستند إلى مستند رسمي محفوظ أو كود منفَّذ مختبر — لا اجتهاد ولا «معلومة شائعة» | §10 (خريطة المصادر المخبأة) + §12 البند 10 (مطابقة اقتباسات نصية 9/9) |
+| الوثائق الرسمية مصدر الحقيقة | أي مساس بـ Boot 4.2.1 / Maven / SAS 7.1.2 يستند إلى مستند رسمي محفوظ أو كود منفَّذ مختبر — لا اجتهاد ولا «معلومة شائعة» | §10 (خريطة المصادر المخبأة) + §12 البند 10 (مطابقة اقتباسات نصية 9/9) |
 | لا ديون مخفية | كل فجوة تُصرَّح كتابةً وتحمل نقطة إغلاق محددة — لا ترقيع صامت؛ القائمة الحية معلنة في المستند الحاكم لا في الذاكرة | خطة العملاء §6 (دين forward-headers: يُغلق عند النشر) + §8 البند 15 (افتراض SPA المنتهي: يُقفل بـ PR عند حسم بوابة C) |
 | جسم PR صادق | يذكر ما نُفِّذ وما تُرك وما لا يمسه التغيير؛ والانحراف عن القاعدة يُسجَّل صراحةً لا يُدفن | أجسام #183–#187 (كل واحد يحمل قسم تحقق وقسم «ما لم يُلمس») |
 | القرار للمستخدم حصراً | الدمج والحذف وبدء أي مرحلة بأمر صريح («ادمج»، «اعتمدها»)؛ المساعد ينفِّذ ويوثِّق ولا يفتح مرحلة أحادياً | §13 (من) + سجل أوامر المستخدم في PROJECT_MAP |
