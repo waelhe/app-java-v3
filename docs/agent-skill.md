@@ -72,7 +72,7 @@ this skill is patched to match.
    step 4 is the binding ritual step this item mirrors): before
    editing, load `change-protocol.md` and apply the pattern families
    it triggers (`pattern-catalog.md`, P1–P10); before writing a fix,
-   check `evidence-ledger.md` (E-01…E-23) and the rulebook rules
+   check `evidence-ledger.md` (E-01…E-24) and the rulebook rules
    (A/B/C/D) the change binds; after implementing, run the adversarial
    pass in `review-protocol.md`; when a guard fails, `enforcement-map.md`
    states the rule → enforcement binding. The system is permanent; the

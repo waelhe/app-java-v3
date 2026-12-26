@@ -100,6 +100,14 @@ class MediaServiceSecurityTest {
         MediaThumbnailMetrics mediaThumbnailMetrics() {
             return new MediaThumbnailMetrics(new SimpleMeterRegistry());
         }
+
+        // Round 11 (batch 14, CI repair): MediaService's constructor takes the
+        // mediaStorageCleanupExecutor — the minimal slice context carries the
+        // synchronous direct executor (the tests' cleanup stays inline).
+        @Bean(name = "mediaStorageCleanupExecutor")
+        java.util.concurrent.Executor mediaStorageCleanupExecutor() {
+            return Runnable::run;
+        }
     }
 
     @Test

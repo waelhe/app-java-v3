@@ -40,6 +40,8 @@ set -euo pipefail
 #   GRAPHQL_BASELINE_TAG — optional tag override (default: newest tag).
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=.ci/prepare-baseline-maven-wrapper.sh
+source "$ROOT_DIR/.ci/prepare-baseline-maven-wrapper.sh"
 WORK_DIR="$ROOT_DIR/.ci/graphql-compat"
 DUMP_FILE="marketplace-app/target/graphql-schema.graphqls"
 DUMP_CLASS_DIR="marketplace-app/src/test/java/com/marketplace/app/graphql"
@@ -129,7 +131,42 @@ remove_dump_test() {
 
 # ------------------------------------------------------------- baseline phase
 if [[ "$BOOTSTRAP" -eq 0 ]]; then
+  # F-A1 (CodeRabbit full review 2026-11-30): the baseline phase restores the
+  # wrapper file from the INDEX on BOTH its success and failure paths (the two
+  # `git checkout -q -- .mvn/wrapper/maven-wrapper.properties` sites below).
+  # A locally modified, uncommitted wrapper file would be silently overwritten
+  # by either restore — the run must refuse up front (fail-closed, the house
+  # gate posture) instead of destroying the developer's uncommitted work.
+  if ! git diff --quiet -- .mvn/wrapper/maven-wrapper.properties \
+          || ! git diff --cached --quiet -- .mvn/wrapper/maven-wrapper.properties; then
+    echo "FAIL: .mvn/wrapper/maven-wrapper.properties carries uncommitted modifications — the baseline phase restores it from the index and would destroy them. Commit or stash the file first."
+    exit 1
+  fi
+  # R-1 (CodeRabbit full review 2026-11-30T18:45Z, round 4 — finding 1): the
+  # interruption cleanup, armed AFTER the guard and BEFORE the wrapper prep —
+  # exactly the window in which the tree gets detached at $LATEST_TAG with a
+  # modified wrapper file and the dump test class in place. A SIGINT/SIGTERM
+  # (or any early exit) mid-phase used to leave exactly that state: the two
+  # existing restorations only run on the scripted success/failure legs. The
+  # EXIT trap makes the cleanup run on EVERY exit path from here on (the
+  # current phase below inherits it); the INT/TERM handlers terminate the
+  # script (exit 130/143) so the EXIT trap fires for them too. The cleanup is
+  # IDEMPOTENT (checkout -- of a tracked file, rm -f, checkout of the
+  # recorded branch head) and keeps the two in-script restorations: they run
+  # EARLIER on their legs and the trap's repeat is a no-op by construction.
+  # $CURRENT_SHA is captured before any checkout moves the tree, so the trap
+  # restores the branch head even when the interrupt lands while detached at
+  # the baseline tag.
+  graphql_compat_cleanup() {
+    git checkout -q -- .mvn/wrapper/maven-wrapper.properties || true
+    remove_dump_test
+    git checkout -q "$CURRENT_SHA" || true
+  }
+  trap graphql_compat_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   git checkout -q "$LATEST_TAG"
+  prepare_baseline_maven_wrapper "$ROOT_DIR/.mvn/wrapper/maven-wrapper.properties"
   write_dump_test
   # `clean` is load-bearing (the OpenAPI gate's measured lesson): the two
   # phases build different trees through the same target/ — a stale
@@ -137,11 +174,19 @@ if [[ "$BOOTSTRAP" -eq 0 ]]; then
   if ! ./mvnw -U -q -pl marketplace-app -am clean test -Dtest=GraphQlSchemaDumpGate \
         -Dsurefire.failIfNoSpecifiedTests=false -DskipITs \
         > "$WORK_DIR/baseline-maven.log" 2>&1; then
+    git checkout -q -- .mvn/wrapper/maven-wrapper.properties
     remove_dump_test
     git checkout -q "$CURRENT_SHA"
-    echo "FAIL: baseline tag $LATEST_TAG carries a GraphQL schema but its dump run failed — the baseline is broken, not absent. See .ci/graphql-compat/baseline-maven.log (uploaded as a workflow artifact on failure)."
+    echo "FAIL: baseline tag $LATEST_TAG carries a GraphQL schema but its dump run failed — the baseline is broken, not absent."
+    echo "=== baseline Maven failure (last 120 lines) ==="
+    tail -n 120 "$WORK_DIR/baseline-maven.log" || true
+    echo "=== end baseline Maven failure ==="
+    echo "Full log is also uploaded as a workflow artifact."
     exit 1
   fi
+  # The temporary archive URL rewrite belongs only to the historical tag.
+  # Restore its tracked wrapper file before returning to the current tree.
+  git checkout -q -- .mvn/wrapper/maven-wrapper.properties
   if [[ ! -f "$DUMP_FILE" ]]; then
     remove_dump_test
     git checkout -q "$CURRENT_SHA"

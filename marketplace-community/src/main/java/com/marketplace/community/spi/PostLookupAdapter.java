@@ -1,6 +1,6 @@
 package com.marketplace.community.spi;
 
-import com.marketplace.community.NeighborhoodMembership;
+import com.marketplace.community.MembershipVerificationState;
 import com.marketplace.community.NeighborhoodMembershipRepository;
 import com.marketplace.community.NeighborhoodPostRepository;
 import com.marketplace.community.PostStatus;
@@ -73,11 +73,23 @@ public class PostLookupAdapter implements PostLookupPort {
      * neighborhood (the author left, the row never existed, or the author
      * now writes for another hood — either way there is no community-write
      * right in THIS post's neighborhood to attach photos with).
+     *
+     * <p><b>Round 9 (2026-12-01): a SCALAR projection, never the entity.</b>
+     * {@code findByUserId} returns the MANAGED entity — inside a caller
+     * transaction that already loaded it, a second query result is served
+     * from the persistence context and Hibernate does NOT refresh managed
+     * entity fields from later query results. The media request fence
+     * re-reads this right AFTER taking the account-media row lock precisely
+     * so a membership rejected during the fence wait is seen — through this
+     * port, on the seam's own side. The projection below reads the
+     * verification state from the database at every call (JPQL scalars
+     * bypass the first-level cache), so both the pre-fence and the
+     * post-fence reads see the CURRENT committed state.
      */
     private boolean authorMayWriteCommunity(UUID authorId, UUID postLocationId) {
-        return membershipRepository.findByUserId(authorId)
-                .filter(membership -> membership.getLocationId().equals(postLocationId))
-                .map(NeighborhoodMembership::mayUseCommunityWrites)
+        return membershipRepository
+                .findVerificationStateByUserIdAndLocationId(authorId, postLocationId)
+                .map(state -> state != MembershipVerificationState.REJECTED)
                 .orElse(false);
     }
 }
