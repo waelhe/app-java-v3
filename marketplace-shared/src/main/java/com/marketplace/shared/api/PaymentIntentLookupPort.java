@@ -31,4 +31,21 @@ public interface PaymentIntentLookupPort {
      * never an exception (the FeatureGatePort's absent-row law).
      */
     boolean isOrderPayableSettled(UUID orderId);
+
+    /**
+     * F-002 + the CodeRabbit review's TOCTOU Major: the settled fact read
+     * under the intent row's PESSIMISTIC_WRITE lock — the unpaid-order
+     * sweep's serialized re-read. The sweep's own edge
+     * ({@code OrdersService.cancelUnpaidForSweep}) holds the ORDER row lock
+     * and then reads THIS fact: a payment settlement landing between the
+     * sweep's unlocked pre-read and the cancellation serializes on the
+     * SAME intent row lock here — the settlement commits first → this read
+     * answers the settled truth → the cancellation refuses (a paid order is
+     * never swept); the cancellation commits first → the settlement's
+     * intent UPDATE waits and lands on the CANCELLED order (the
+     * pre-existing late-capture flow the cancellation listener settles).
+     * The settled family is the plain {@link #isOrderPayableSettled}
+     * family verbatim — only the lock differs.
+     */
+    boolean isOrderPayableSettledForUpdate(UUID orderId);
 }

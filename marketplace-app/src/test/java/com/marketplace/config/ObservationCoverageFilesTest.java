@@ -327,7 +327,11 @@ class ObservationCoverageFilesTest {
                     // attach/clear pair for the shipment link and the
                     // delivery-driven fulfillment edge. Alphabetical: the
                     // scan sorts and the pin must match it exactly.
-                    "order.cancel", "order.confirm",
+                    // F-002 (the CodeRabbit review's TOCTOU Major): the
+                    // unpaid-order sweep's own cancellation edge — the
+                    // machine's cancel guards PLUS the locked money re-read,
+                    // a business command distinct from the buyer/admin cancel.
+                    "order.cancel", "order.cancel-unpaid-sweep", "order.confirm",
                     "order.delivery.attach", "order.delivery.clear",
                     "order.fulfill", "order.fulfill.delivery", "order.fulfill.delivery.reconcile",
                     "order.payment-intent", "order.place",

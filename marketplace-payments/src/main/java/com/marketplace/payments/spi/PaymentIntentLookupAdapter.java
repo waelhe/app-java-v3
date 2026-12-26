@@ -58,6 +58,25 @@ public class PaymentIntentLookupAdapter implements PaymentIntentLookupPort {
                 .orElse(false);
     }
 
+    /**
+     * F-002 + the CodeRabbit review's TOCTOU Major: the locked twin of the
+     * settled read — the SAME settled family, but under the intent row's
+     * PESSIMISTIC_WRITE lock, so the unpaid-order sweep's cancel edge
+     * serializes with a concurrently landing payment settlement on the
+     * SAME row (settlement first → settled true → the sweep refuses;
+     * sweep first → the settlement waits and lands on the CANCELLED
+     * order — the pre-existing late-capture flow). The class-level
+     * transaction joins the CALLER's edge transaction (the F-001
+     * {@code isOrderPaymentCapturedForUpdate} twin's own semantics), so
+     * the lock rides the caller's commit.
+     */
+    @Override
+    public boolean isOrderPayableSettledForUpdate(UUID orderId) {
+        return paymentIntentRepository.findByOrderIdForUpdate(orderId)
+                .map(intent -> SETTLED.contains(intent.getStatus()))
+                .orElse(false);
+    }
+
     private static PaymentIntentDetails toDetails(PaymentIntent i) {
         return new PaymentIntentDetails(i.getId(), i.getBookingId(), i.getConsumerId(), i.getAdCampaignId(),
                 i.getStatus().name(), i.getOrigin(), i.getAmountCents(), i.getCurrency(), i.getOrderId(),

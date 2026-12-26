@@ -8,10 +8,21 @@ import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import java.time.Instant;
+import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 public interface OrderRepository extends JpaRepository<Order, UUID> {
+
+    /**
+     * F-002: the unpaid-order expiration sweep's candidate read — every
+     * OPEN order (PLACED or CONFIRMED) placed before the cutoff. The
+     * caller settles the payment fact per candidate before cancelling, so
+     * a paid order is never swept.
+     */
+    List<Order> findByStatusInAndPlacedAtBefore(Collection<OrderStatus> statuses, Instant cutoff);
 
     /**
      * A-11: the buyer's own order history, newest-first (the D-N5 complete
