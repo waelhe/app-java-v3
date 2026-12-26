@@ -13,7 +13,10 @@
 #      version, so versions-maven-plugin sets every module version from the
 #      release tag name (v0.1.0 -> 0.1.0) via -DprocessAllModules. The poms
 #      on main stay 0.1.0-SNAPSHOT (development flow unchanged).
-# `deploy -DskipTests` publishes exactly what CI already verified: the tag
+# `deploy -DskipTests -DskipITs` publishes exactly what CI already
+# verified (skipITs joins since the Boot 4.2.1 wave: the parent's
+# failsafe 3.6.1 no longer honors skipTests for the *IntegrationTest
+# goals, and deploy runs the full lifecycle): the tag
 # points at a main commit whose required checks (Build & Test + Full
 # Integration Test) ran the full suite. Checkout uses fetch-depth: 0 because
 # marketplace-app binds git-commit-id at build time.
@@ -101,6 +104,6 @@ jobs:
           -DgenerateBackupPoms=false
 
       - name: Build and publish
-        run: ./mvnw --batch-mode -DskipTests deploy -s "$GITHUB_WORKSPACE/settings.xml"
+        run: ./mvnw --batch-mode -DskipTests -DskipITs deploy -s "$GITHUB_WORKSPACE/settings.xml"
         env:
           GITHUB_TOKEN: ${{ github.token }}

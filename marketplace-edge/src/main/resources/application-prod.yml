@@ -1,5 +1,16 @@
 server:
-  forward-headers-strategy: framework
+  # Boot 4.2 unified key — the deprecated server.forward-headers-strategy
+  # migrated with the 2026-12-21 platform wave (parent is now 4.2.1);
+  # setting both properties fails startup per the official 4.2 release
+  # notes. Same X-Forwarded-* contract as marketplace-app's prod profile.
+  # The live Railway production environment carries no external
+  # SERVER_FORWARD_HEADERS_STRATEGY (56 variables measured via the API on
+  # 2026-12-21, zero FORWARD matches), so nothing collides with this
+  # embedded key at deploy time.
+  request:
+    header:
+      forwarded:
+        strategy: framework
 
 spring:
   datasource:
