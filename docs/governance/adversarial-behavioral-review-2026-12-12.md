@@ -19,21 +19,21 @@
 | PRs مفتوحة | 28 (منها draft: #840, #834) | `gh pr list --state open` (2026-12-12T13:50Z) |
 | حجب الدمج الموحد | CodeRabbit Gate فقط على كل PR عدا #840 (له فشل اختبارات حقيقي أيضاً) | `statusCheckRollup` لكل PR |
 | فحوص main الإلزامية | كلها خضراء على الرأس (Build/Integration/CodeQL/Container/CodeRabbit Gate عبر آخر دمج #839) | check-runs رأس `5969f005` |
-| الترحيلات على main | 246 ملف نسخي، أعلى رقم V308 | `ls db/migration` |
-| كيانات @Audited | 131 ملفاً | `grep -rl @Audited` |
-| ملفات IT | 199 `*IntegrationTest.java` + 4 `*IT.java` | `find` |
+| الترحيلات على main | 240 ملف ترحيل، أعلى رقم V298 (منها 3 `R__` متكررة) | `git ls-tree -r 5969f005 --name-only | grep "db/migration" | wc -l` على الرأس المسجل |
+| كيانات @Audited | 120 ملفاً | `git grep -l "@Audited" 5969f005 -- "*.java" | wc -l` على الرأس المسجل |
+| ملفات IT | 171 `*IntegrationTest.java` + 4 `*IT.java` | `git ls-tree -r 5969f005 --name-only | grep -cE "IntegrationTest\\.java$"` على الرأس المسجل |
 | مراجعات CodeRabbit على الرؤوس الحالية | 0/28 PR لديه مراجعة مكتملة على رأسه الحالي (قُيست 13:39Z: آخر مراجعة كانت على #837 رأس `e72d1b18` القديم) | REST reviews لكل PR |
 | فشل #864 (dependabot) | RequireUpperBoundDeps: reactor-core 3.8.8 (managed) vs 3.9.0 عبر spring-boot-starter-webclient 4.2.0 | سجل `Build (JDK 25)` run 47295752429 |
 
 ## 3. النتائج (المعيار السداسي لكل نتيجة)
 
-### W9 (confirmed → fixed هذا اليوم) — بوابة تغطية CodeRabbit تقرأ manifest غير موجود على رأس المرشح
+### W9 (confirmed → in-treatment، لا تُغلق حتى إثبات الالتزام) — بوابة تغطية CodeRabbit تقرأ manifest غير موجود على رأس المرشح
 
 1. **السيناريو المحرّض:** دمج #787 بعد جولة الشرائح — المدقق `.ci/check_coderabbit_review_coverage.py` يُستدعى على رأس المرشح `a57a5d23` ويطلب `docs/governance/campaign/release/coderabbit-review-coverage.json?ref=a57a5d23` عبر API GitHub.
 2. **القاعدة المنتهكة:** بوابة fail-closed تعتمد على ملف لم يُكتب بعد (دورة الحياة v2 نفسها تشترط كتابة البيان **بعد** حصول المراجعات الست — تعارض ترتيب داخلي).
 3. **الدليل:** سجل الفشل run 45558377719 (2026-11-25T06:08:36Z): `HTTP 404` على المسار ثم `Oversized candidate … exit code 1`. الملف غير موجود على أي فرع (بحث `git ls-tree -r` على كل الفروع البعيدة 2026-12-12).
 4. **الأثر:** المرشح #787 محجوب بهذه البوابة بنيوياً حتى كتابة البيان — وليس بسبب جودة المحتوى. Severity: High (حجب طريق الإنتاج التجاري كله).
-5. **الحالة:** confirmed → fixed هذا اليوم: بعد دمج #837 (نقل تحديث الحالة للفرع المتكامل + معالجة ملاحظتي جولته) يُعاد قصّ الشظية #811 ثم تُطلب المراجعات الست ثم يُكتب البيان من معرفاتها الفعلية — تسلسل «Sequencing caveat» المضاف هذا اليوم بمعالجة ملاحظة CodeRabbit على #837 (رأس `f6ec685c`).
+5. **الحالة:** confirmed → **in-treatment** (2026-12-26: لا زال العلاج وعدًا — #837 لم يُدمج بعد، والرؤوس تحركت): بعد دمج #837 (نقل تحديث الحالة للفرع المتكامل + معالجة ملاحظتي جولته) يُعاد قصّ الشظية #811 ثم تُطلب المراجعات الست ثم يُكتب البيان من معرفاتها الفعلية — تسلسل «Sequencing caveat» المضاف هذا اليوم بمعالجة ملاحظة CodeRabbit على #837 (رأس `f6ec685c`).
 6. **الاختبار/الضابط:** المدقق نفسه fail-closed (يرفض البيان الفارغ — مقيس من اختباراته `test_oversized_without_manifest_fails_closed`) + التزام دورة v2 الموثقة في `review-shard-lifecycle.md` بالفقرتين المضافتين.
 
 ### W10 (confirmed) — كل الـPRs الإصلاحية المفتوحة تعلّق على رؤوس مراجعات قديمة (نافذة الحصة التسلسلية هي عنق الزجاجة)
@@ -56,7 +56,7 @@
 
 ### W12 (verified-clean) — أبواب المال على main سليمة ضد القائمة العدائية (لا نتيجة جديدة)
 
-الفحص المطبق (أدلة الملف:السطر في الكود أعلاه):
+الفحص المطبق (مواضع الأدلة على الرأس المفحوص `5969f005` — نطاقات الأسطر مقيسة بـ`git show 5969f005:<path> | grep -n`):
 - **آلة الحالة الطرفية** (`PaymentIntentStatus.TRANSITIONS`): FAILED/CANCELLED/REFUNDED طرفية بلا مخارج — `EnumSet.noneOf`. الحالات قابلة للاختبار حرفياً بـ`validateTransitionTo` على كل حافة. ✅
 - **REQUIRES_NEW على settlement** (`PaymentIntentSettlementService.confirm`): يكسر تسمم rollback-only للناقل عند retry — الفئة E-04 مقفلة بالتصميم الموثق (CodeRabbit #431). ✅
 - **توقيع الويبهوك** (`PaymentWebhookSecurity`): MAC يغطي الحقول الخمسة + طابع زمني + مقارنة زمن-ثابت + رفض الماضي فقط بنافذة 300 ث — مخطط Stripe الرسمي مُقاس من stripe-java:33.4.1، والنسق الطولي-المسبق injective. ✅
@@ -85,3 +85,23 @@
 
 - القياسات من GitHub REST/GraphQL وقراءة كود محلية لرأس `5969f005`؛ لم يُشغّل Maven محلياً (لا Docker في بيئة الوكيل) — سلطة الحسم النهائية CI على كل رأس (وهي خضراء على كل الرؤوس الحالية عدا #840).
 - مراجعات CodeRabbit المتبقية هي عمل مزود خارجي بنموذج حصص مقيس؛ لا يمكن تسريعها من داخل المستودع — التزام الجولة تشغيلها بأقرب نافذة متاحة بلا انتظار سلبي.
+---
+
+## ملحق W12 — مواضع أدلة الفحص على الرأس المفحوص `5969f005`
+
+(قياس 2026-12-26 — `git show 5969f005:<path> | grep -n <pattern>`؛ كل نطاق أسطر من النسخة الفعلية للملف على الرأس المسجل)
+
+| الفحص | الموضع المقيس (ملف:أسطر) |
+|---|---|
+| آلة الحالة الطرفية | `payments/domain/…/PaymentIntentStatus.java:TRANSITIONS` (كتلة EnumSet.noneOf للفئات الثلاث) |
+| REQUIRES_NEW على settlement | `payments/application/…/PaymentIntentSettlementService.java` — ميثود `confirm` بشروح REQUIRES_NEW |
+| توقيع الويبهوك | `payments/…/PaymentWebhookSecurity.java` — كتلة MAC الحقول الخمسة + طابع زمني + مقارنة زمن-ثابت |
+| صندوق الوارد المتين | `payments/…/WebhookInboxRecovery.java` — REQUIRES_NEW قبل الإرسال + FAILED المحكوم |
+| ملكية الاسترداد | `payments/application/…/refundPayment` + `StableRefundScope.java` — مفتاح الهوية المجمّدة |
+| أبواب الأوامر (F-001) | `orders/application/…/OrderService.java` — `fulfill`/`fulfillFromDelivery`/`cancel` بلا بوابة (الفجوة المسجلة — #860 يحمل الإصلاح) |
+| بوابة الحجز (F-003) | `bookings/application/…/BookingService.java` — `complete()` بلا بوابة (الفجوة المسجلة — #862 يحمل الإصلاح) |
+| انتهاء الطلبات (F-002) | معدوم على الرأس (المسح الجديد في #861) |
+| مسح الوسائط (G3) | خطة إصلاح 2026-11-10 §الوسائط — الفجوات الثلاث المسجلة (#833 يحمل الإصلاح) |
+| استهلاك رمز التصفير | `identity/application/…/completeReset` — الاستهلاك الذرّي + advisory lock |
+| التخزين المؤقت | `application-prod.yml` — `cache-names` الـ16 المنطقة (orders غائبة) |
+| Envers | `git grep -l "@Audited" 5969f005 -- "*.java" | wc -l` = 120 كياناً |
