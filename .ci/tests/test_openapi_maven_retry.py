@@ -271,6 +271,46 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertIn("retrying attempt 2/3", result.stderr)
         self.assertIn("build succeeded", result.stdout)
 
+    def test_retries_maven_wrapper_distribution_http_429_then_succeeds(self):
+        wrapper_url = (
+            "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/"
+            "3.10.0/apache-maven-3.10.0-bin.zip"
+        )
+        script = self.fake_maven_script(
+            'if [[ "$count" -eq 1 ]]; then '
+            'echo "java.io.IOException: Server returned HTTP response code: 429 for URL: '
+            + wrapper_url + '" >&2; exit 1; fi\n'
+            'echo "wrapper download succeeded"\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 2)
+        self.assertIn("retrying attempt 2/3", result.stderr)
+        self.assertIn("wrapper download succeeded", result.stdout)
+
+    def test_retries_failed_transfer_return_code_429(self):
+        script = self.fake_maven_script(
+            'if [[ "$count" -eq 1 ]]; then '
+            'echo "Failed to transfer file: https://repo.maven.apache.org/maven2/org/example/sample/1.0/sample-1.0.pom. Return code is: 429" >&2; '
+            'exit 1; fi\n'
+            'echo "artifact download succeeded"\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 2)
+        self.assertIn("retrying attempt 2/3", result.stderr)
+        self.assertIn("artifact download succeeded", result.stdout)
+
+    def test_does_not_retry_when_429_appears_only_in_artifact_version(self):
+        script = self.fake_maven_script(
+            'echo "Failed to transfer file: https://repo.maven.apache.org/maven2/org/example/sample/1.0.429/sample-1.0.429.pom. Return code is: 401" >&2\n'
+            'exit 7\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(calls, 1)
+        self.assertNotIn("retrying attempt", result.stderr)
+
     def test_does_not_retry_non_429_build_failure(self):
         script = self.fake_maven_script(
             'echo "COMPILATION FAILURE" >&2; exit 7\n'
