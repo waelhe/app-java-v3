@@ -153,15 +153,42 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertLess(sbom_upload, prefetch)
         self.assertLess(module_upload, prefetch)
 
+    @staticmethod
+    def active_run_lines(step):
+        """Return uncommented shell commands from a workflow step's run block."""
+        lines = step.splitlines()
+        run_index = next(
+            (index for index, line in enumerate(lines)
+             if line.strip() == "run: |"),
+            None,
+        )
+        if run_index is None:
+            raise AssertionError("workflow step has no literal run block")
+        return [
+            line.strip()
+            for line in lines[run_index + 1:]
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+
+    def assert_active_run_command(self, step, command_prefix):
+        commands = self.active_run_lines(step)
+        self.assertTrue(
+            any(command.startswith(command_prefix) for command in commands),
+            f"expected active run command beginning with {command_prefix!r}; "
+            f"found {commands!r}",
+        )
+
     def test_ci_reactor_install_uses_the_shared_429_retry_helper(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
             encoding="utf-8")
         start = workflow.index("      - name: Install reactor (compile once, tests skipped)")
         end = workflow.index("\n      - name:", start + 1)
         step = workflow[start:end]
-        self.assertIn(". ./maven-central-retry.sh", step)
-        self.assertIn("run_maven_with_central_429_retry /tmp/install-reactor.log", step)
-        self.assertIn("./mvnw install -DskipTests --batch-mode", step)
+        self.assert_active_run_command(step, ". ./maven-central-retry.sh")
+        self.assert_active_run_command(
+            step, "run_maven_with_central_429_retry /tmp/install-reactor.log")
+        self.assert_active_run_command(
+            step, "./mvnw install -DskipTests --batch-mode")
 
     def test_failsafe_prefetch_includes_junit_vintage_engine(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
@@ -170,11 +197,12 @@ class MavenCentralRetryTests(unittest.TestCase):
             "      - name: Pre-fetch Failsafe JUnit Platform provider")
         end = workflow.index("\n      # Per-file existence gate", start)
         step = workflow[start:end]
-        self.assertIn(". ./maven-central-retry.sh", step)
-        self.assertIn("run_maven_with_central_429_retry /tmp/prefetch-junit-vintage-engine.log", step)
-        self.assertIn(
-            "-Dartifact=org.junit.vintage:junit-vintage-engine:6.1.3:jar", step)
-        self.assertIn("-Dtransitive=true --batch-mode", step)
+        self.assert_active_run_command(step, ". ./maven-central-retry.sh")
+        self.assert_active_run_command(
+            step, "run_maven_with_central_429_retry /tmp/prefetch-junit-vintage-engine.log")
+        self.assert_active_run_command(
+            step, "-Dartifact=org.junit.vintage:junit-vintage-engine:6.1.3:jar")
+        self.assert_active_run_command(step, "-Dtransitive=true --batch-mode")
 
     def test_ci_maven_test_phases_use_the_shared_429_retry_helper(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
@@ -195,10 +223,10 @@ class MavenCentralRetryTests(unittest.TestCase):
                 start = workflow.index(opening)
                 end = workflow.index(closing, start + 1)
                 step = workflow[start:end]
-                self.assertIn(". ./maven-central-retry.sh", step)
-                self.assertIn(
-                    f"run_maven_with_central_429_retry {log_path}", step)
-                self.assertIn(command, step)
+                self.assert_active_run_command(step, ". ./maven-central-retry.sh")
+                self.assert_active_run_command(
+                    step, f"run_maven_with_central_429_retry {log_path}")
+                self.assert_active_run_command(step, command)
 
     def test_dockerfile_uses_the_same_retry_helper(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
