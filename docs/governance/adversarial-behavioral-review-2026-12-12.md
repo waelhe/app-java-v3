@@ -21,7 +21,7 @@
 | فحوص main الإلزامية | كلها خضراء على الرأس (Build/Integration/CodeQL/Container/CodeRabbit Gate عبر آخر دمج #839) | check-runs رأس `5969f005` |
 | الترحيلات على main | 221 ملف SQL (أعلى رقم V298، منها 3 `R__` متكررة) — يستبعد الأمر 19 ملف إعداد `*.sql.conf` | `git ls-tree -r 5969f005 --name-only \| grep "db/migration" \| grep -cE "\.sql$"` على الرأس المسجل |
 | ملفات @Audited | 120 ملفاً | `git grep -l "@Audited" 5969f005 -- "*.java" \| wc -l` على الرأس المسجل |
-| ملفات IT | 171 `*IntegrationTest.java` + 4 `*IT.java` | `git ls-tree -r 5969f005 --name-only \| grep -cE "IntegrationTest\\.java$"` على الرأس المسجل |
+| ملفات IT | 171 `*IntegrationTest.java` + 4 `*IT.java` | أمران على الرأس المسجل: `git ls-tree -r 5969f005 --name-only \| grep -cE "IntegrationTest\\.java$"` و `git ls-tree -r 5969f005 --name-only \| grep -cE "IT\\.java$"` (يستثني الأول ما يعدّه الثاني) |
 | مراجعات CodeRabbit على الرؤوس الحالية | 0/28 PR لديه مراجعة مكتملة على رأسه الحالي (قُيست 13:39Z: آخر مراجعة كانت على #837 رأس `e72d1b18` القديم) | REST reviews لكل PR |
 | فشل #864 (dependabot) | RequireUpperBoundDeps: reactor-core 3.8.8 (managed) vs 3.9.0 عبر spring-boot-starter-webclient 4.2.0 | سجل `Build (JDK 25)` run 47295752429 |
 
@@ -94,7 +94,7 @@
 | الفحص | الموضع المقيس (مسار كامل : نطاق الأسطر) |
 |---|---|
 | آلة الحالة الطرفية | `marketplace-payments/src/main/java/com/marketplace/payments/PaymentIntentStatus.java` : 61 (كتلة `TRANSITIONS` — `EnumSet.noneOf` للفئات الثلاث) |
-| REQUIRES_NEW على settlement | `marketplace-payments/src/main/java/com/marketplace/payments/PaymentIntentSettlementService.java` : 23-45 (`confirm`) مع : 77 (شرح REQUIRES_NEW) |
+| REQUIRES_NEW على settlement | `marketplace-payments/src/main/java/com/marketplace/payments/PaymentIntentSettlementService.java` : 111-112 (شرح `@Transactional(propagation = Propagation.REQUIRES_NEW)` على `confirm`) مع : 77 (شرح REQUIRES_NEW) و : 129 (تطبيق inboxRow) |
 | توقيع الويبهوك | `marketplace-payments/src/main/java/com/marketplace/payments/PaymentWebhookSecurity.java` : 21-27+ (كتلة MAC الحقول الخمسة + الطابع الزمني + المقارنة الزمن-الثابت) |
 | صندوق الوارد المتين | `marketplace-payments/src/main/java/com/marketplace/payments/WebhookInboxRecovery.java` : 77+ (REQUIRES_NEW قبل الإرسال + FAILED المحكوم) |
 | ملكية الاسترداد | `marketplace-payments/src/main/java/com/marketplace/payments/PaymentsService.java` : 762 (`refundPayment`) و : 806 (`StableRefundScope`) و : 860 (سجل REQUIRES_NEW) و : 1171 (TRANSITIONS المرجعية) |
@@ -102,6 +102,6 @@
 | بوابة الحجز (F-003) | `marketplace-booking/src/main/java/com/marketplace/booking/BookingService.java` : 235 (`complete()` بلا بوابة — الفجوة المسجلة — #862 يحمل الإصلاح) |
 | انتهاء الطلبات (F-002) | معدوم على الرأس (المسح الجديد في #861) |
 | مسح الوسائط (G3) | خطة إصلاح 2026-11-10 §الوسائط — الفجوات الثلاث المسجلة (#833 يحمل الإصلاح) |
-| استهلاك رمز التصفير | `identity/application/…/completeReset` — الاستهلاك الذرّي + advisory lock (قياس الوكيل على الرأس؛ المسار الكامل في مستودع identity) |
-| التخزين المؤقت | `application-prod.yml` — `cache-names` الـ16 منطقة (orders غائبة) |
+| استهلاك رمز التصفير | `marketplace-identity/src/main/java/com/marketplace/identity/PasswordResetService.java` : 217-254 (`completeReset` — الاستهلاك الذرّي + advisory lock) |
+| التخزين المؤقت | `marketplace-app/src/main/resources/application.yml` : 270 — `cache-names` الـ16 منطقة (orders غائبة) |
 | Envers | `git grep -l "@Audited" 5969f005 -- "*.java"` ثم `wc -l` = 120 ملفاً يحمل التعليق |
