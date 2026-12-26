@@ -77,7 +77,7 @@ run_maven_with_central_429_retry() {
     fi
 
     if ! grep -Eiq \
-      'HTTP Status: 429|HTTP/[0-9.]+[[:space:]]+429|429[[:space:]]+Too Many Requests|status[^[:alnum:]]*429|status code:[[:space:]]*429|HTTP response code: 429' \
+      'Could not transfer (artifact|metadata) .*https?://repo\.maven\.apache\.org/maven2[^[:space:]]*.*(HTTP Status:[[:space:]]*429|HTTP/[0-9.]+[[:space:]]+429|HTTP response code:[[:space:]]*429|status code:[[:space:]]*429|Return code is:[[:space:]]*429|429[[:space:]]+Too Many Requests)|Failed to transfer file: https?://repo\.maven\.apache\.org/maven2[^[:space:]]*.*(HTTP Status:[[:space:]]*429|HTTP/[0-9.]+[[:space:]]+429|HTTP response code:[[:space:]]*429|status code:[[:space:]]*429|Return code is:[[:space:]]*429|429[[:space:]]+Too Many Requests)|Server returned HTTP response code:[[:space:]]*429 for URL: https?://repo\.maven\.apache\.org/maven2/[^[:space:]]*' \
       "$maven_retry_log_file"; then
       cat "$maven_retry_log_file" >&2
       return "$maven_retry_exit_code"
