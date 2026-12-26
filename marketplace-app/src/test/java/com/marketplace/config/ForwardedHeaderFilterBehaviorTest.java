@@ -10,16 +10,25 @@ import org.springframework.web.filter.ForwardedHeaderFilter;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Pins the wire-level mechanism that
- * {@code server.forward-headers-strategy=FRAMEWORK} activates in production
- * (profile gate: {@code ForwardHeadersProdConfigTest}).
+ * Pins the wire-level mechanism the production forwarded-header strategy
+ * activates ({@code server.request.header.forwarded.strategy=framework} —
+ * the Boot 4.2 unified key; profile gate: {@code ForwardHeadersProdConfigTest}).
  *
- * <p>Spring Boot 4.1.1 {@code ServletWebServerConfiguration#forwardedHeaderFilter}
+ * <p>Spring Boot {@code ServletWebServerConfiguration#forwardedHeaderFilter}
  * registers exactly this filter class for REQUEST/ASYNC/ERROR dispatches at
  * {@code Ordered.HIGHEST_PRECEDENCE} — ahead of every security filter chain —
  * when the property equals {@code framework} (cached source:
- * {@code scripts/prod-design-docs/src-verify/}). Verified against the
- * spring-web 7.0.9 source of {@link ForwardedHeaderFilter}:</p>
+ * {@code scripts/prod-design-docs/src-verify/}). Measured on the 2026-12-20
+ * Boot 4.2.1 platform wave (spring-boot-web-server 4.2.1 bytecode): the
+ * registration now uses the explicit {@code ForwardedHeaderFilter(boolean)}
+ * constructor — the no-arg constructor was deprecated for removal in
+ * spring-web 7.1 (security-driven: the application must declare which
+ * forwarded-header style it expects instead of accepting both) — driven by
+ * {@code ServerProperties.Request.Header.Forwarded.naming} whose default is
+ * {@code ForwardedRequestHeaders.Naming.X_FORWARDED}; so the filter Boot
+ * registers by default is {@code new ForwardedHeaderFilter(false)}, exactly
+ * what this test pins. Verified against the spring-web 7.1.1 source of
+ * {@link ForwardedHeaderFilter}:</p>
  * <ul>
  * <li>{@code ForwardedHeaderExtractingRequest.getScheme()/getServerName()/
  * getServerPort()} come from the forwarded headers; a missing port defaults
@@ -35,7 +44,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class ForwardedHeaderFilterBehaviorTest {
 
-    private final ForwardedHeaderFilter filter = new ForwardedHeaderFilter();
+    // ForwardedHeaderFilter(false) = the X-Forwarded-* alternative headers,
+    // the same explicit style Boot 4.2.1's default (Naming.X_FORWARDED)
+    // registers — the no-arg constructor is deprecated for removal in 7.1.
+    private final ForwardedHeaderFilter filter = new ForwardedHeaderFilter(false);
 
     @Test
     void honorsForwardedProtoHostAndPortFromTrustedProxy() throws Exception {
@@ -80,6 +92,66 @@ class ForwardedHeaderFilterBehaviorTest {
         assertThat(downstream.getScheme()).isEqualTo("http");
         assertThat(downstream.getServerName()).isEqualTo("10.10.10.10");
         assertThat(downstream.getServerPort()).isEqualTo(8080);
+    }
+
+    @Test
+    void standardForwardedHeaderAloneIsNotHonoredByTheXForwardedStyleFilter() throws Exception {
+        // The Boot 4.2 platform wave narrows the contract DELIBERATELY to
+        // X-Forwarded-* (the de-facto style the Railway proxy sends).
+        // Spring Framework 7.1 requires choosing one style — the
+        // dual-acceptance no-arg constructor is deprecated for removal —
+        // and Tomcat "supports neither rfc-7239 nor use-prefix" (Boot 4.2
+        // release notes), so an RFC 7239-only proxy was never a posture
+        // this Tomcat deployment could hold anyway. A standard "Forwarded"
+        // header alone must therefore leave the request untouched: this
+        // pins the narrowed contract as executable documentation (the 4.1
+        // doc comment used to promise RFC 7239 support the framework no
+        // longer accepts).
+        MockHttpServletRequest request = requestFromProxy();
+        request.addHeader("Forwarded", "for=203.0.113.7;proto=https;host=marketplace.example.org:443");
+
+        HttpServletRequest downstream = filterAndCapture(request);
+
+        assertThat(downstream.getScheme()).isEqualTo("http");
+        assertThat(downstream.isSecure()).isFalse();
+        assertThat(downstream.getServerName()).isEqualTo("10.10.10.10");
+        assertThat(downstream.getServerPort()).isEqualTo(8080);
+    }
+
+    @Test
+    void forwardedPrefixStaysInertByDefault() throws Exception {
+        // Measured history (full-review round 5, 2026-12-21): the
+        // Framework no-arg constructor ForwardedHeaderFilter() keeps the
+        // HISTORICAL default ON — useForwardedPrefix = 1 — in both the
+        // 7.0.10 (Boot 4.1.2) and 7.1.1 (Boot 4.2.1) bytecodes (iconst_1
+        // putfield). Boot 4.1.2 behind FRAMEWORK created the filter via
+        // that constructor without disabling it, so prefix handling was
+        // effectively ON there. What turns it OFF is the 4.2 unified
+        // property model: ServletWebServerConfiguration.forwardedHeaderFilter
+        // reads isUsePrefix() from server.request.header.forwarded.use-prefix
+        // (default false) and calls setUseForwardedPrefix explicitly
+        // (measured on the spring-boot-web-server-4.2.1 bytecode). This
+        // deployment deliberately keeps it disabled: the app serves from
+        // the root and the proxy strips no path prefix, so a proxy sending
+        // X-Forwarded-Prefix alongside the X-Forwarded-* identity headers
+        // must have the prefix header consumed like the others while the
+        // request path keeps its container value — the assertions below
+        // pin exactly this new, deliberately-chosen behavior.
+        MockHttpServletRequest request = requestFromProxy();
+        request.addHeader("X-Forwarded-Proto", "https");
+        request.addHeader("X-Forwarded-Host", "marketplace.example.org");
+        request.addHeader("X-Forwarded-Prefix", "/edge");
+
+        HttpServletRequest downstream = filterAndCapture(request);
+
+        assertThat(downstream.getScheme()).isEqualTo("https");
+        assertThat(downstream.getServerName()).isEqualTo("marketplace.example.org");
+        // the prefix was never APPLIED either: the request path keeps its
+        // container value (this deployment serves from the root)
+        assertThat(downstream.getRequestURI()).isEqualTo("/login");
+        assertThat(downstream.getContextPath()).isEmpty();
+        // consumed with the rest of the forwarded set, never re-exposed
+        assertThat(downstream.getHeader("X-Forwarded-Prefix")).isNull();
     }
 
     private static MockHttpServletRequest requestFromProxy() {
