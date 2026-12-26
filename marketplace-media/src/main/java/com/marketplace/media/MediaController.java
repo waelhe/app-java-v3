@@ -166,13 +166,22 @@ public class MediaController {
      * {@code @ConfigurationProperties} channel — never a hard-coded constant,
      * per the Spring Boot externalized-configuration model.
      *
+     * <p><b>F-004 (adversarial review 2026-12-01): the declared size is not
+     * merely verified after the fact — it rides the presigned URL's
+     * signature ({@code Content-Length} enters {@code X-Amz-SignedHeaders}),
+     * so the STORAGE itself rejects a PUT whose body length differs from
+     * the declaration. The confirm-time HeadObject check stays as the
+     * anti-forgery gate; the bucket no longer pays for oversized bodies
+     * that never pass it.</p>
+     *
      * <p>L48 + A-17: exactly one target — {@code listingId} (optional since
      * L48; every pre-L48 request still carries it, unchanged), {@code postId}
      * or {@code productId}. The exactly-one rule is the controller's type
      * gate above, answering 400 before any service call.
      */
     @Schema(description = "Upload declaration: exactly one target (listingId, postId or productId), the declared "
-            + "content type and size — verified server-side at confirm time")
+            + "content type and size — the size rides the presigned URL's signature (the storage rejects "
+            + "any other length) and is verified server-side at confirm time")
     public record RequestUploadRequest(
             @Schema(description = "The listing the photo belongs to (the listing flow's target)",
                     nullable = true,
@@ -191,7 +200,8 @@ public class MediaController {
             @Schema(description = "Declared image content type (from the server allowlist)",
                     example = "image/jpeg")
             @NotBlank String contentType,
-            @Schema(description = "Declared file size in bytes (must match the uploaded object exactly)",
+            @Schema(description = "Declared file size in bytes — bound into the presigned URL's signature: "
+                    + "the storage rejects a PUT of any other length",
                     example = "418381", minimum = "1")
             @NotNull @Min(1) Long sizeBytes
     ) {

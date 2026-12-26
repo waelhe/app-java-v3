@@ -183,7 +183,7 @@ class MediaThumbnailIntegrationTest {
         UUID providerId = UUID.randomUUID();
         UUID listingId = UUID.randomUUID();
         mockOwner(userId, providerId, listingId);
-        when(storage.presignUpload(anyString(), anyString())).thenReturn("https://u");
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://u");
         when(storage.verifyUploaded(anyString(), anyString(), any(Long.class))).thenReturn(true);
         when(storage.presignDownload(anyString())).thenReturn("https://signed-get");
 
@@ -218,7 +218,7 @@ class MediaThumbnailIntegrationTest {
     @Test
     @DisplayName("confirm response carries null thumbUrl — the listener runs AFTER_COMMIT")
     void confirmResponseHasNullThumb() {
-        when(storage.presignUpload(anyString(), anyString())).thenReturn("https://u");
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://u");
         when(storage.verifyUploaded(anyString(), anyString(), any(Long.class))).thenReturn(true);
         when(storage.presignDownload(anyString())).thenReturn("https://signed-get");
         UUID userId = UUID.randomUUID();
