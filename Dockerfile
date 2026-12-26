@@ -8,7 +8,10 @@ FROM eclipse-temurin:25-jdk-alpine AS build
 WORKDIR /app
 COPY . .
 RUN --mount=type=cache,id=s/43b1b64b-9087-45d4-88ca-358a40c5a583-/root/.m2,target=/root/.m2 \
-    chmod +x mvnw && ./mvnw clean package -DskipTests -B -pl marketplace-app -am
+    . ./maven-central-retry.sh && \
+    chmod +x mvnw && \
+    run_maven_with_central_429_retry /tmp/maven-package.log \
+      ./mvnw clean package -DskipTests -B -pl marketplace-app -am
 
 # ── Extract layers stage ─────────────────────────────
 # Per Spring Boot 4.1 Reference: use jarmode=tools (not layertools which is removed).
