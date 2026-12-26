@@ -153,20 +153,85 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertLess(sbom_upload, prefetch)
         self.assertLess(module_upload, prefetch)
 
+    @staticmethod
+    def active_run_lines(step):
+        """Return uncommented shell commands from a workflow step's run block."""
+        lines = step.splitlines()
+        run_index = next(
+            (index for index, line in enumerate(lines)
+             if line.strip() == "run: |"),
+            None,
+        )
+        if run_index is None:
+            raise AssertionError("workflow step has no literal run block")
+        return [
+            line.strip()
+            for line in lines[run_index + 1:]
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+
+    def assert_active_run_command(self, step, command_prefix):
+        commands = self.active_run_lines(step)
+        self.assertTrue(
+            any(command.startswith(command_prefix) for command in commands),
+            f"expected active run command beginning with {command_prefix!r}; "
+            f"found {commands!r}",
+        )
+
     def test_ci_reactor_install_uses_the_shared_429_retry_helper(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
             encoding="utf-8")
         start = workflow.index("      - name: Install reactor (compile once, tests skipped)")
         end = workflow.index("\n      - name:", start + 1)
         step = workflow[start:end]
-        self.assertIn(". ./maven-central-retry.sh", step)
-        self.assertIn("run_maven_with_central_429_retry /tmp/install-reactor.log", step)
+        self.assert_active_run_command(step, ". ./maven-central-retry.sh")
+        self.assert_active_run_command(
+            step, "run_maven_with_central_429_retry /tmp/install-reactor.log")
         # -DskipITs joins -DskipTests since the Boot 4.2.1 platform wave: the
         # parent's maven-failsafe 3.6.1 no longer honors skipTests for the
         # *IntegrationTest goals (3.5.6 did), so a bare skipTests leaves a
         # partial jacoco .exec behind and fails the reactor's 0.70 coverage
         # gate in this no-test compile step.
-        self.assertIn("./mvnw install -DskipTests -DskipITs --batch-mode", step)
+        self.assert_active_run_command(
+            step, "./mvnw install -DskipTests -DskipITs --batch-mode")
+
+    def test_failsafe_prefetch_includes_junit_vintage_engine(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8")
+        start = workflow.index(
+            "      - name: Pre-fetch Failsafe JUnit Platform provider")
+        end = workflow.index("\n      # Per-file existence gate", start)
+        step = workflow[start:end]
+        self.assert_active_run_command(step, ". ./maven-central-retry.sh")
+        self.assert_active_run_command(
+            step, "run_maven_with_central_429_retry /tmp/prefetch-junit-vintage-engine.log")
+        self.assert_active_run_command(
+            step, "-Dartifact=org.junit.vintage:junit-vintage-engine:6.1.3:jar")
+        self.assert_active_run_command(step, "-Dtransitive=true --batch-mode")
+
+    def test_ci_maven_test_phases_use_the_shared_429_retry_helper(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8")
+        steps = [
+            ("      - name: Run app integration shard",
+             "      - name: Stage execution data for the coverage merge",
+             '"/tmp/app-shard-${{ matrix.shard }}.log"', "./mvnw -UA verify -pl marketplace-app"),
+            ("      - name: Run every non-app module's suite",
+             "      # The app module's UNIT tests",
+             "/tmp/non-app-modules-verify.log", "./mvnw -UA verify --batch-mode"),
+            ("      - name: Run the app module's unit tests",
+             "      - name: Stage execution data for the coverage merge",
+             "/tmp/app-unit-tests.log", "./mvnw -UA test -pl marketplace-app"),
+        ]
+        for opening, closing, log_path, command in steps:
+            with self.subTest(step=opening):
+                start = workflow.index(opening)
+                end = workflow.index(closing, start + 1)
+                step = workflow[start:end]
+                self.assert_active_run_command(step, ". ./maven-central-retry.sh")
+                self.assert_active_run_command(
+                    step, f"run_maven_with_central_429_retry {log_path}")
+                self.assert_active_run_command(step, command)
 
     def test_dockerfile_uses_the_same_retry_helper(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
@@ -217,7 +282,7 @@ class MavenCentralRetryTests(unittest.TestCase):
 
     def test_retries_http_429_then_succeeds(self):
         script = self.fake_maven_script(
-            'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+            'if [[ "$count" -eq 1 ]]; then echo "Could not transfer artifact org.example:sample:pom:1.0 from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429" >&2; exit 1; fi\n'
             'echo "build succeeded"\n'
         )
         result, calls = self.run_helper(script)
@@ -227,15 +292,10 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertIn("build succeeded", result.stdout)
 
     def test_retries_status_code_429_phrase_form(self):
-        """CodeRabbit round on ec116b8a: an Apache HttpClient transport failure
-        surfaces in the Maven log as the literal line 'status code: 429,
-        reason phrase: Too Many Requests (429)'. The word 'code' between
-        'status' and '429' defeats the earlier patterns, so the helper
-        returned the Maven failure without a second attempt. The detection
-        regex now carries the 'status code: 429' form as well."""
+        """Retry only when Maven Resolver identifies Central as the failing repository."""
         script = self.fake_maven_script(
             'if [[ "$count" -eq 1 ]]; then\n'
-            '  echo "status code: 429, reason phrase: Too Many Requests (429)" >&2; exit 1; fi\n'
+            '  echo "Could not transfer artifact org.example:sample:pom:1.0 from/to central (https://repo.maven.apache.org/maven2): status code: 429, reason phrase: Too Many Requests (429)" >&2; exit 1; fi\n'
             'echo "build succeeded"\n'
         )
         result, calls = self.run_helper(script)
@@ -243,6 +303,46 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertEqual(calls, 2)
         self.assertIn("retrying attempt 2/3", result.stderr)
         self.assertIn("build succeeded", result.stdout)
+
+    def test_retries_maven_wrapper_distribution_http_429_then_succeeds(self):
+        wrapper_url = (
+            "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/"
+            "3.10.0/apache-maven-3.10.0-bin.zip"
+        )
+        script = self.fake_maven_script(
+            'if [[ "$count" -eq 1 ]]; then '
+            'echo "java.io.IOException: Server returned HTTP response code: 429 for URL: '
+            + wrapper_url + '" >&2; exit 1; fi\n'
+            'echo "wrapper download succeeded"\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 2)
+        self.assertIn("retrying attempt 2/3", result.stderr)
+        self.assertIn("wrapper download succeeded", result.stdout)
+
+    def test_retries_failed_transfer_return_code_429(self):
+        script = self.fake_maven_script(
+            'if [[ "$count" -eq 1 ]]; then '
+            'echo "Failed to transfer file: https://repo.maven.apache.org/maven2/org/example/sample/1.0/sample-1.0.pom. Return code is: 429" >&2; '
+            'exit 1; fi\n'
+            'echo "artifact download succeeded"\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, 2)
+        self.assertIn("retrying attempt 2/3", result.stderr)
+        self.assertIn("artifact download succeeded", result.stdout)
+
+    def test_does_not_retry_when_429_appears_only_in_artifact_version(self):
+        script = self.fake_maven_script(
+            'echo "Failed to transfer file: https://repo.maven.apache.org/maven2/org/example/sample/1.0.429/sample-1.0.429.pom. Return code is: 401" >&2\n'
+            'exit 7\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(calls, 1)
+        self.assertNotIn("retrying attempt", result.stderr)
 
     def test_does_not_retry_non_429_build_failure(self):
         script = self.fake_maven_script(
@@ -253,9 +353,30 @@ class MavenCentralRetryTests(unittest.TestCase):
         self.assertEqual(calls, 1)
         self.assertIn("COMPILATION FAILURE", result.stderr)
 
+    def test_does_not_retry_application_status_429_after_failed_test(self):
+        script = self.fake_maven_script(
+            'echo "NeighborhoodPostRateLimitIntegrationTest > status() FAILED" >&2\n'
+            'echo "Status = 429" >&2\n'
+            'exit 7\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(calls, 1)
+        self.assertNotIn("retrying attempt", result.stderr)
+
+    def test_does_not_retry_non_central_repository_429(self):
+        script = self.fake_maven_script(
+            'echo "Could not transfer artifact org.example:sample:pom:1.0 from/to private (https://packages.example.test/maven2): status code: 429, reason phrase: Too Many Requests (429)" >&2\n'
+            'exit 7\n'
+        )
+        result, calls = self.run_helper(script)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(calls, 1)
+        self.assertNotIn("retrying attempt", result.stderr)
+
     def test_stops_after_configured_retry_limit(self):
         script = self.fake_maven_script(
-            'echo "HTTP Status: 429" >&2; exit 9\n'
+            'echo "Could not transfer artifact org.example:sample:pom:1.0 from/to central (https://repo.maven.apache.org/maven2): status code: 429, reason phrase: Too Many Requests (429)" >&2; exit 9\n'
         )
         result, calls = self.run_helper(script, max_attempts="2")
         self.assertEqual(result.returncode, 9)
@@ -264,7 +385,7 @@ class MavenCentralRetryTests(unittest.TestCase):
 
     def test_openapi_retry_budget_handles_four_consecutive_429_responses(self):
         script = self.fake_maven_script(
-            'if [[ "$count" -lt 5 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+            'if [[ "$count" -lt 5 ]]; then echo "Could not transfer artifact org.example:sample:pom:1.0 from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429" >&2; exit 1; fi\n'
             'echo "build succeeded on fifth attempt"\n'
         )
         result, calls = self.run_helper(
@@ -294,7 +415,7 @@ class MavenCentralRetryTests(unittest.TestCase):
         for shell in ("sh", "bash"):
             with self.subTest(shell=shell):
                 script = self.fake_maven_script(
-                    'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+                    'if [[ "$count" -eq 1 ]]; then echo "Could not transfer artifact org.example:sample:pom:1.0 from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429" >&2; exit 1; fi\n'
                     'echo "build succeeded"\n'
                 )
                 result, calls = self.run_helper(
@@ -311,7 +432,7 @@ class MavenCentralRetryTests(unittest.TestCase):
             for delay in ("0", "00", "000"):
                 with self.subTest(shell=shell, delay=delay):
                     script = self.fake_maven_script(
-                        'if [[ "$count" -eq 1 ]]; then echo "HTTP Status: 429" >&2; exit 1; fi\n'
+                        'if [[ "$count" -eq 1 ]]; then echo "Could not transfer artifact org.example:sample:pom:1.0 from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429" >&2; exit 1; fi\n'
                         'echo "build succeeded"\n'
                     )
                     result, calls = self.run_helper(

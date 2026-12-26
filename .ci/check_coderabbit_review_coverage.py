@@ -7,6 +7,8 @@ base SHA, and identical before/after blobs for every covered path. Any uncovered
 path needs a named, independently verifiable alternative check or review.
 """
 from __future__ import annotations
+from html import unescape
+from html.parser import HTMLParser
 import argparse
 import base64
 import fnmatch
@@ -392,23 +394,783 @@ def fileset(records):
     return names, expanded, by_name
 
 
-def processed_files(body):
-    match = re.search(
-        r"Files selected for processing:\s*(\d+).*?</summary>(.*?)(?:</details>|$)",
-        body or "", re.I | re.S,
+def expand_reviewed_paths(selected, skipped, by_name):
+    """Expand reviewed paths to rename predecessors without restoring skipped paths."""
+    paths = set()
+    for path in selected:
+        paths.add(path)
+        record = by_name.get(path)
+        previous = record.get("previous_filename") if record else None
+        if previous and previous not in skipped:
+            paths.add(previous)
+    return paths
+
+
+def add_reviewed_paths(reviewed, paths, source):
+    """Add evidence atomically and reject overlap across all coverage sources."""
+    overlap = set(reviewed) & set(paths)
+    need(not overlap,
+         f"overlapping CodeRabbit review evidence for paths: {sorted(overlap)}")
+    for path in sorted(paths):
+        reviewed[path] = source
+
+
+def alternative_paths_requiring_evidence(paths, reviewed):
+    """Return alternative paths not already proved by the candidate's direct review."""
+    paths = set(paths)
+    return {
+        path for path in paths
+        if reviewed.get(path) != "candidate direct review"
+    }
+
+
+def add_alternative_paths(reviewed, alternatives, alternative_claims, paths):
+    """Count redundant direct-review evidence once, keeping other overlap strict."""
+    paths = set(paths)
+    duplicate_alternatives = paths & alternative_claims
+    need(not duplicate_alternatives,
+         f"overlapping alternative evidence for paths: {sorted(duplicate_alternatives)}")
+    alternative_claims.update(paths)
+
+    direct_overlap = {
+        path for path in paths
+        if reviewed.get(path) == "candidate direct review"
+    }
+    newly_counted = paths - direct_overlap
+    shard_overlap = newly_counted & set(reviewed)
+    need(not shard_overlap,
+         f"alternative evidence overlaps CodeRabbit shard coverage for paths: {sorted(shard_overlap)}")
+    alternatives.update(newly_counted)
+
+
+def enclosing_details_start(body, position):
+    """Return the innermost open <details> ancestor at position, case-insensitively."""
+    stack = []
+    for tag in re.finditer(r"</?details\b[^>]*>", body[:position], re.I | re.S):
+        if tag.group(0).lstrip().startswith("</"):
+            need(bool(stack), "CodeRabbit review contains an unmatched details closing tag")
+            stack.pop()
+        else:
+            stack.append(tag.start())
+    need(bool(stack), "CodeRabbit skipped-file summary is not inside a details section")
+    return stack[-1]
+
+
+def mask_closed_markdown_fences(body):
+    """Hide closed Markdown code fences while preserving source offsets.
+
+    An unclosed fence is deliberately left untouched: deleting the remainder
+    of a review body could hide a real skipped-file declaration and turn
+    missing review evidence into apparent direct coverage.
+    """
+    line_index = MarkdownLineIndex(body, len(body))
+    # Keep the same CR/LF boundaries as MarkdownLineIndex. str.splitlines()
+    # also splits U+2028 and form feed, desynchronizing html_block_end indices.
+    lines = [body[start:next_start]
+             for start, _end, next_start in line_index.lines]
+    masked = list(lines)
+    index = 0
+    while index < len(lines):
+        # Backticks inside raw HTML blocks are literal text, not Markdown
+        # fences. They must not hide a real skipped-file declaration.
+        if line_index.html_block_end[index] is not None:
+            index += 1
+            continue
+        opening = re.match(
+            r"^ {0,3}(?:(?:[*+-]|[0-9]{1,9}[.)])[ \t]+)?(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$",
+            lines[index])
+        if opening is None:
+            index += 1
+            continue
+        fence = opening.group(1)
+        marker = fence[0]
+        if marker == chr(96) and chr(96) in opening.group(2):
+            index += 1
+            continue
+        content_indent = (
+            line_index.list_content_indent[index]
+            if line_index.list_context[index] else None
+        )
+        # A list-owned fence cannot close outside its containing item, and a
+        # sibling item at the same or an ancestor indentation starts a new
+        # Markdown container. Do not let a later fence close this one.
+        search_limit = len(lines)
+        if line_index.list_context[index]:
+            opener_indent = line_index.list_marker_indent[index]
+            for cursor in range(index + 1, len(lines)):
+                if not lines[cursor].strip(" \t"):
+                    continue
+                if not line_index.list_context[cursor]:
+                    search_limit = cursor
+                    break
+                if (line_index.list_item_marker[cursor]
+                        and line_index.list_marker_indent[cursor] <= opener_indent):
+                    search_limit = cursor
+                    break
+        close_index = next(
+            (cursor for cursor in range(index + 1, search_limit)
+             if MarkdownLineIndex._fence_closes(
+                 lines[cursor], marker, len(fence), content_indent)),
+            None,
+        )
+        if close_index is None:
+            # The first unclosed fence owns the rest of the comment. Rescanning
+            # later fence-looking lines could hide a real declaration nested
+            # inside it and is quadratic for a sequence of unclosed openers.
+            break
+        for cursor in range(index, close_index + 1):
+            line = lines[cursor]
+            masked[cursor] = "".join(char if char in "\r\n" else " " for char in line)
+        index = close_index + 1
+    return "".join(masked)
+
+
+class DetailsDepthParser(HTMLParser):
+    """Track nested <details> tags while ignoring tag-like text in comments."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "details":
+            self.depth += 1
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "details":
+            self.depth = max(0, self.depth - 1)
+
+
+class MarkdownLineIndex:
+    """Precompute line, raw-HTML, and list context in one pass over the body."""
+
+    LINE_BREAK = re.compile(r"\r\n|\r|\n")
+    LIST_MARKER = re.compile(
+        r"^(?P<indent> *)(?:(?P<bullet>[*+-])|(?P<ordered>[0-9]{1,9}[.)]))(?P<separator>[ \t]+)"
     )
-    need(match is not None, "CodeRabbit omitted its explicit processed-file list")
-    expected = int(match.group(1))
+    BLOCK_HTML = re.compile(
+        r"^ {0,3}(?:</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)\b)",
+        re.I,
+    )
+    RAW_TAG_OPEN = re.compile(r"^ {0,3}<\s*(?:script|pre|style|textarea)\b", re.I)
+    RAW_TAG_END = re.compile(r"</\s*(?:script|pre|style|textarea)\s*>", re.I)
+    TYPE7_HTML = re.compile(
+        r"""^[ ]{0,3}(?:
+            </[A-Za-z][A-Za-z0-9-]*[ \t]*>
+            |
+            <[A-Za-z][A-Za-z0-9-]*
+            (?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*
+                (?:[ \t]*=[ \t]*(?:[^\s"'=<>\x60]+|'[^']*'|"[^"]*"))?
+            )*
+            [ \t]*/?>
+        ) [ \t]*$""",
+        re.X | re.I,
+    )
+    BLOCK_INTERRUPT = re.compile(
+        r"^ {0,3}(?:\x60{3,}|~{3,}|>|#{1,6}(?:[ \t]+|$)|"
+        r"(?:\*{3,}|-{3,}|_{3,})[ \t]*$|"
+        r"(?:[*+-]|1[.)])[ \t]+)"
+    )
+
+    def __init__(self, body, limit):
+        self.body = body
+        self.limit = limit
+        self.lines = []
+        cursor = 0
+        for separator in self.LINE_BREAK.finditer(body, 0, limit):
+            self.lines.append((cursor, separator.start(), separator.end()))
+            cursor = separator.end()
+        self.lines.append((cursor, limit, limit))
+        self.html_block_end = [None] * len(self.lines)
+        self.list_item_marker = [False] * len(self.lines)
+        self.list_context = [False] * len(self.lines)
+        self.list_content_indent = [None] * len(self.lines)
+        self.list_marker_indent = [None] * len(self.lines)
+        # Identify Markdown list containers before HTML classification so a
+        # block beginning after a list marker is recognized at item content.
+        self._index_list_context()
+        self._index_html_blocks()
+        # Rebuild list context with raw HTML ranges excluded.
+        self.list_item_marker = [False] * len(self.lines)
+        self.list_context = [False] * len(self.lines)
+        self.list_content_indent = [None] * len(self.lines)
+        self.list_marker_indent = [None] * len(self.lines)
+        self._index_list_context()
+
+    @staticmethod
+    def _html_kind(line, paragraph_open=False):
+        if re.match(r"^ {0,3}<!--", line):
+            return "comment"
+        if re.match(r"^ {0,3}<\?", line):
+            return "processing-instruction"
+        if re.match(r"^ {0,3}<!\[CDATA\[", line):
+            return "cdata"
+        if re.match(r"^ {0,3}<![A-Z]", line):
+            return "declaration"
+        if MarkdownLineIndex.RAW_TAG_OPEN.match(line):
+            return "raw-tag"
+        if re.match(r"^ {0,3}<details\b", line, re.I):
+            return "details"
+        if MarkdownLineIndex.BLOCK_HTML.match(line):
+            return "type6"
+        # CommonMark HTML block type 7 starts with a complete standalone
+        # open/close tag, but unlike types 1-6 it cannot interrupt a paragraph.
+        if not paragraph_open and MarkdownLineIndex.TYPE7_HTML.fullmatch(line):
+            return "type7"
+        return None
+
+    @classmethod
+    def _html_terminator(cls, kind, line):
+        if kind == "comment":
+            return "-->" in line
+        if kind == "processing-instruction":
+            return "?>" in line
+        if kind == "cdata":
+            return "]]>" in line
+        if kind == "declaration":
+            return ">" in line
+        if kind == "raw-tag":
+            return cls.RAW_TAG_END.search(line) is not None
+        return False
+
+    def _index_html_blocks(self):
+        active_kind = None
+        active_fence = None
+        active_list_content_indent = None
+        block_start = 0
+        paragraph_open = False
+
+        for index, (start, end, next_start) in enumerate(self.lines):
+            line = self.body[start:end]
+
+            if active_kind in {"type6", "type7"}:
+                if not line.strip(" \t"):
+                    for covered in range(block_start, index):
+                        self.html_block_end[covered] = start
+                    active_kind = None
+                    active_list_content_indent = None
+                    paragraph_open = False
+                    continue
+                if (active_list_content_indent is not None
+                        and self._indentation_columns(line) < active_list_content_indent):
+                    # A type-6 HTML block inside a list item ends when the
+                    # source leaves that item. Reprocess the outdented line as
+                    # Markdown; an equally indented continuation stays raw HTML.
+                    for covered in range(block_start, index):
+                        self.html_block_end[covered] = start
+                    active_kind = None
+                    active_list_content_indent = None
+                    paragraph_open = False
+                    # Do not continue: this line belongs to the outer document.
+                else:
+                    continue
+
+            if active_kind is not None:
+                if self._html_terminator(active_kind, line):
+                    for covered in range(block_start, index + 1):
+                        self.html_block_end[covered] = next_start
+                    active_kind = None
+                    paragraph_open = False
+                continue
+
+            # Fenced code blocks take precedence over HTML blocks. Without
+            # this state, a literal <details> example inside a fence can mark
+            # subsequent real declarations as raw HTML during the pre-scan.
+            # Raw HTML handling above takes precedence over fences: backticks
+            # inside an HTML block are literal text.
+            marker = self.LIST_MARKER.match(line) if self.list_item_marker[index] else None
+            html_line = line[marker.end():] if marker is not None else line
+            if active_fence is not None:
+                fence_marker, fence_length, fence_content_indent, fence_marker_indent = active_fence
+                if fence_content_indent is not None:
+                    # A list-owned fence ends with its containing item. A
+                    # sibling item at the same or an ancestor indentation is
+                    # outside the fence even if it contains fence-looking text.
+                    left_container = (
+                        not self.list_context[index]
+                        or (
+                            self.list_item_marker[index]
+                            and self.list_marker_indent[index] <= fence_marker_indent
+                        )
+                    )
+                    if left_container:
+                        active_fence = None
+                    else:
+                        if self._fence_closes(
+                                line, fence_marker, fence_length, fence_content_indent):
+                            active_fence = None
+                        continue
+                else:
+                    if self._fence_closes(line, fence_marker, fence_length):
+                        active_fence = None
+                    continue
+
+            opening = re.match(
+                r"^ {0,3}(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$",
+                html_line,
+            )
+            if opening is not None:
+                fence = opening.group(1)
+                info = opening.group(2)
+                if fence[0] != chr(96) or chr(96) not in info:
+                    active_fence = (
+                        fence[0],
+                        len(fence),
+                        self.list_content_indent[index] if self.list_context[index] else None,
+                        self.list_marker_indent[index] if self.list_context[index] else None,
+                    )
+                    continue
+
+            kind = self._html_kind(html_line, False if marker is not None else paragraph_open)
+            if kind is None:
+                if marker is not None:
+                    paragraph_open = bool(html_line.strip())
+                elif self.BLOCK_INTERRUPT.match(line):
+                    paragraph_open = False
+                else:
+                    paragraph_open = bool(line.strip()) and not line.startswith("    ")
+                continue
+
+            block_start = index
+            paragraph_open = False
+            if kind in {"details", "type6", "type7"}:
+                # CommonMark type-6 HTML blocks terminate at a blank line,
+                # not at a matching </details> tag. Inside a list, the block
+                # also ends when a line outdents beyond the item's content.
+                active_kind = "type6" if kind == "details" else kind
+                active_list_content_indent = (
+                    self.list_content_indent[index]
+                    if self.list_context[index] else None
+                )
+            elif self._html_terminator(kind, html_line):
+                self.html_block_end[index] = next_start
+            else:
+                active_kind = kind
+
+        if active_kind is not None:
+            for covered in range(block_start, len(self.lines)):
+                self.html_block_end[covered] = self.limit
+
+    @staticmethod
+    def _indentation_columns(line):
+        """Return leading indentation in CommonMark columns (tabs advance to 4)."""
+        column = 0
+        for char in line:
+            if char == " ":
+                column += 1
+            elif char == "\t":
+                column += 4 - (column % 4)
+            else:
+                break
+        return column
+
+    @classmethod
+    def _fence_closes(cls, line, marker, length, content_indent=None):
+        """Match a closing fence relative to its enclosing list item's content column."""
+        if content_indent is not None:
+            leading = re.match(r"^[ \t]*", line).group(0)
+            indentation = cls._indentation_columns(leading)
+            relative_indent = indentation - content_indent
+            if relative_indent < 0 or relative_indent > 3:
+                return False
+            # Tabs are expanded to CommonMark columns before evaluating the
+            # fence's 0-3 spaces relative to the list item's content column.
+            line = " " * relative_indent + line[len(leading):]
+        closing = re.compile(
+            r"^ {0,3}" + re.escape(marker) + "{" + str(length)
+            + r",}[ \t]*(?:\r\n|\n|\r)?$")
+        return closing.fullmatch(line) is not None
+
+    def _index_list_context(self):
+        # Each item records its marker column and the content column following
+        # its marker. A nested marker is recognized only in the CommonMark
+        # indentation window of its parent's content, not merely because it
+        # has four or more leading spaces (which could be indented code).
+        containers = []
+        paragraph_open = False
+
+        for index, (start, end, _next_start) in enumerate(self.lines):
+            line = self.body[start:end]
+            if not line.strip(" \t"):
+                # A blank line makes a list loose; it does not end its
+                # container. A later indented marker may still be nested.
+                paragraph_open = False
+                continue
+
+            if self.html_block_end[index] is not None:
+                # Raw HTML inside a list item does not discard enclosing list
+                # containers. Only pop containers whose content indentation
+                # the HTML line has actually left.
+                indentation = self._indentation_columns(line)
+                while containers and indentation < containers[-1]["content_indent"]:
+                    containers.pop()
+                paragraph_open = False
+                continue
+
+            marker = self.LIST_MARKER.match(line)
+            if marker is not None:
+                indent = len(marker.group("indent"))
+                marker_text = marker.group("bullet") or marker.group("ordered")
+                column = indent + len(marker_text)
+                for char in marker.group("separator"):
+                    column += 4 - (column % 4) if char == "\t" else 1
+                item = {"marker_indent": indent, "content_indent": column}
+
+                while containers and indent < containers[-1]["marker_indent"]:
+                    containers.pop()
+
+                accepted = False
+                while containers:
+                    parent = containers[-1]
+                    if indent == parent["marker_indent"]:
+                        containers[-1] = item
+                        accepted = True
+                        break
+                    if parent["content_indent"] <= indent <= parent["content_indent"] + 3:
+                        containers.append(item)
+                        accepted = True
+                        break
+                    if indent < parent["content_indent"]:
+                        containers.pop()
+                        continue
+                    break
+
+                if not containers and not accepted:
+                    ordered = marker.group("ordered")
+                    starts_root_list = (
+                        indent <= 3
+                        and (
+                            not paragraph_open
+                            or marker.group("bullet") is not None
+                            or (ordered is not None and int(ordered[:-1]) == 1)
+                        )
+                    )
+                    if starts_root_list:
+                        containers.append(item)
+                        accepted = True
+
+                if accepted:
+                    self.list_item_marker[index] = True
+                    self.list_context[index] = True
+                    self.list_content_indent[index] = column
+                    self.list_marker_indent[index] = indent
+                    paragraph_open = bool(line[marker.end():].strip())
+                else:
+                    # An ordered marker other than 1 does not interrupt an
+                    # already-open paragraph under CommonMark 0.31.2.
+                    paragraph_open = True
+                continue
+
+            if containers:
+                indentation = self._indentation_columns(line)
+                while containers and indentation < containers[-1]["content_indent"]:
+                    containers.pop()
+                if containers:
+                    self.list_context[index] = True
+                    self.list_content_indent[index] = containers[-1]["content_indent"]
+                    self.list_marker_indent[index] = containers[-1]["marker_indent"]
+                    paragraph_open = not bool(self.BLOCK_INTERRUPT.match(line))
+                elif self.BLOCK_INTERRUPT.match(line):
+                    paragraph_open = False
+                else:
+                    paragraph_open = not line.startswith("    ")
+            elif self.BLOCK_INTERRUPT.match(line):
+                paragraph_open = False
+            else:
+                # Four-space indentation outside a list is an indented code
+                # block, not an open paragraph.
+                paragraph_open = not line.startswith("    ")
+
+    def line_number(self, position):
+        low, high = 0, len(self.lines)
+        while low < high:
+            middle = (low + high) // 2
+            if self.lines[middle][0] <= position:
+                low = middle + 1
+            else:
+                high = middle
+        return max(0, low - 1)
+
+
+def markdown_block_end(body, position, limit, line_index=None, line_number=None):
+    """Return (block_end, is_html) for the Markdown block containing position.
+
+    Inline code may contain soft line breaks, but cannot cross blank lines,
+    sibling list items, or interrupting block starts. Raw HTML blocks use
+    their CommonMark terminators: comments end at the closing marker while
+    type-6 blocks end at the first blank line. Their ranges are indexed once.
+    """
+    line_index = line_index or MarkdownLineIndex(body, limit)
+    if line_number is None:
+        line_number = line_index.line_number(position)
+
+    html_end = line_index.html_block_end[line_number]
+    if html_end is not None:
+        return html_end, True
+
+    current_is_list = line_index.list_context[line_number]
+    for index in range(line_number + 1, len(line_index.lines)):
+        start, end, _next_start = line_index.lines[index]
+        if start >= limit:
+            break
+        line = body[start:end]
+        if not line.strip(" \t"):
+            return start, False
+        if line_index.html_block_end[index] is not None:
+            return start, False
+        if current_is_list and line_index.list_item_marker[index]:
+            return start, False
+        if MarkdownLineIndex.BLOCK_INTERRUPT.match(line):
+            return start, False
+    return limit, False
+
+
+def _is_backslash_escaped(text, position):
+    """Return whether a punctuation character is escaped by an odd backslash run."""
+    cursor = position - 1
+    count = 0
+    while cursor >= 0 and text[cursor] == "\\":
+        count += 1
+        cursor -= 1
+    return count % 2 == 1
+
+
+def mask_inline_code_spans(body):
+    """Mask Markdown inline-code spans without changing source offsets.
+
+    Closed block fences have already been masked. If the first remaining
+    block-fence opener is unclosed, the rest of the body deliberately stays
+    visible: an unclosed fence must not hide a real skipped-file declaration.
+    """
+    body = body or ""
+    full_line_index = MarkdownLineIndex(body, len(body))
+    limit = len(body)
+    for line_number, (start, end, _next_start) in enumerate(full_line_index.lines):
+        # Fence-looking text inside raw HTML blocks is literal HTML content,
+        # not a Markdown fence and must not truncate the later declaration scan.
+        if full_line_index.html_block_end[line_number] is not None:
+            continue
+        line = body[start:end]
+        opening = re.match(
+            r"^ {0,3}(?:(?:[*+-]|[0-9]{1,9}[.)])[ \t]+)?(\x60{3,}|~{3,})(.*?)(?:\r\n|\n|\r)?$",
+            line)
+        if opening is not None:
+            marker = opening.group(1)[0]
+            if not (marker == chr(96) and chr(96) in opening.group(2)):
+                limit = start
+                break
+
+    masked = list(body)
+    line_index = (full_line_index if limit == len(body)
+                  else MarkdownLineIndex(body, limit))
+    line_number = 0
+    index = 0
+    cached_block_end = -1
+    cached_html_block = False
+    while index < limit:
+        while (line_number + 1 < len(line_index.lines)
+               and line_index.lines[line_number + 1][0] <= index):
+            line_number += 1
+        # Inline HTML comments take precedence over backticks which occur
+        # inside them. Conversely, a comment marker inside an already-open
+        # Markdown code span is hidden when that span is masked below.
+        if body.startswith("<!--", index):
+            comment_end = body.find("-->", index + 4, limit)
+            if comment_end >= 0:
+                index = comment_end + 3
+                continue
+        if body[index] != chr(96) or _is_backslash_escaped(body, index):
+            index += 1
+            continue
+        run_end = index
+        while run_end < limit and body[run_end] == chr(96):
+            run_end += 1
+        run_length = run_end - index
+        cursor = run_end
+        close_end = None
+        if index >= cached_block_end:
+            cached_block_end, cached_html_block = markdown_block_end(
+                body, index, limit, line_index, line_number)
+        if cached_html_block:
+            # Inline delimiters inside raw HTML are literal text, not code spans.
+            index = cached_block_end
+            continue
+        block_limit = cached_block_end
+        while cursor < block_limit:
+            next_tick = body.find(chr(96), cursor, block_limit)
+            if next_tick < 0:
+                break
+            candidate_end = next_tick
+            while candidate_end < block_limit and body[candidate_end] == chr(96):
+                candidate_end += 1
+            if candidate_end - next_tick == run_length:
+                close_end = candidate_end
+                break
+            cursor = candidate_end
+        if close_end is None:
+            # An unmatched inline delimiter is literal text, not a code span.
+            index = run_end
+            continue
+        for position in range(index, close_end):
+            if body[position] not in "\r\n":
+                masked[position] = " "
+        index = close_end
+    return "".join(masked)
+
+
+def mask_closed_html_comments(body):
+    """Blank real HTML comments without starting inside Markdown code spans."""
+    body = body or ""
+    # A Markdown code span may contain literal HTML-comment markers. Use the
+    # inline-code scanner to identify real comment delimiters, then blank only
+    # those ranges in the original text to preserve offsets for later parsing.
+    markdown_text = mask_inline_code_spans(body)
+    masked = list(body)
+    for match in re.finditer(r"<!--.*?-->", markdown_text, re.S):
+        for position in range(match.start(), match.end()):
+            if body[position] not in "\r\n":
+                masked[position] = " "
+    return "".join(masked)
+
+
+def processed_files(body, *, with_skipped=False, pre_masked=False, markup_body=None):
+    body = body or ""
+    scan_body = body if pre_masked else mask_closed_markdown_fences(body)
+    scan_body = mask_closed_html_comments(scan_body)
+    if markup_body is None:
+        markup_body = mask_inline_code_spans(scan_body)
+    else:
+        # Some callers pass markup masked on the full comment before slicing
+        # a head-bound range. Apply the same offset-preserving HTML comment
+        # mask after slicing so both parser entry points see identical markup.
+        markup_body = mask_closed_html_comments(markup_body)
+
+    # Only a real HTML summary title is a declaration. Count sections, not
+    # raw phrase occurrences in prose or examples. Each section is bounded by
+    # its own summary/details tags so duplicate declarations cannot be hidden.
+    summary_openings = list(re.finditer(r"<summary\b[^>]*>", markup_body, re.I))
+    selected_sections = []
+    for index, opening in enumerate(summary_openings):
+        next_open = (summary_openings[index + 1].start()
+                     if index + 1 < len(summary_openings) else len(markup_body))
+        segment = markup_body[opening.end():next_open]
+        details_close = re.search(r"</details\s*>", segment, re.I)
+        boundary = opening.end() + details_close.start() if details_close else next_open
+        before_boundary = markup_body[opening.end():boundary]
+        closing = re.search(r"</summary\s*>", before_boundary, re.I)
+        if closing is None:
+            partial_text = " ".join(
+                unescape(re.sub(r"<[^>]*>", "", before_boundary)).split())
+            need(not re.match(r"^Files\s+selected\s+for\s+processing\b", partial_text, re.I),
+                 "CodeRabbit processed-file section is present but malformed (unterminated summary)")
+            continue
+
+        summary_content = before_boundary[:closing.start()]
+        header = " ".join(unescape(re.sub(r"<[^>]*>", "", summary_content)).split())
+        if re.match(r"^Files\s+selected\s+for\s+processing\b", header, re.I):
+            section_start = opening.end() + closing.end()
+            selected_sections.append((header, section_start, boundary))
+
+    need(selected_sections, "CodeRabbit omitted its explicit processed-file list")
+    need(len(selected_sections) == 1,
+         "CodeRabbit must declare exactly one processed-file section; refusing ambiguous coverage")
+    header, section_start, section_end = selected_sections[0]
+    count_match = re.fullmatch(
+        r"Files\s+selected\s+for\s+processing\s*:\s*(\d+)",
+        header, re.I,
+    )
+    need(count_match is not None,
+         "CodeRabbit omitted its explicit processed-file list: processed-file section has an unparseable count")
+    expected = int(count_match.group(1))
     marker = chr(96)
-    result = []
-    for line in match.group(2).splitlines():
+    selected = []
+    for line in scan_body[section_start:section_end].splitlines():
         found = re.match(r"^\s*[*-]\s+" + re.escape(marker) + r"([^" + re.escape(marker) + r"]+)" +
                          re.escape(marker) + r"\s*$", line)
         if found:
-            result.append(found.group(1).strip())
-    need(len(result) == expected, f"CodeRabbit declared {expected} files but listed {len(result)}")
-    need(len(result) == len(set(result)), "CodeRabbit processed-file list contains duplicate paths")
-    return result
+            selected.append(found.group(1).strip())
+    need(len(selected) == expected, f"CodeRabbit declared {expected} files but listed {len(selected)}")
+    need(len(selected) == len(set(selected)), "CodeRabbit processed-file list contains duplicate paths")
+
+    # A selected path that CodeRabbit explicitly skips as similar to a prior
+    # change is not evidence that the current review inspected the file.
+    # Inspect summary headers only: prose that merely mentions the phrase is
+    # not a skipped-file declaration. Keep the count inside that same summary
+    # so malformed headers cannot consume text from later sections.
+    # Parse every <summary> opening separately. A malformed earlier summary
+    # must never consume the closing tag (or the title) of a later summary.
+    summary_openings = list(re.finditer(r"<summary\b[^>]*>", markup_body, re.I))
+    skipped_headers = []
+    for index, opening in enumerate(summary_openings):
+        next_open = (summary_openings[index + 1].start()
+                     if index + 1 < len(summary_openings) else len(markup_body))
+        segment = markup_body[opening.end():next_open]
+        details_close = re.search(r"</details\s*>", segment, re.I)
+        boundary = opening.end() + details_close.start() if details_close else next_open
+        before_boundary = markup_body[opening.end():boundary]
+        closing = re.search(r"</summary\s*>", before_boundary, re.I)
+        if closing is None:
+            partial_text = " ".join(unescape(re.sub(r"<[^>]*>", "", before_boundary)).split())
+            need(not re.match(r"^Files\s+skipped\s+from\s+review\b", partial_text, re.I),
+                 "CodeRabbit skipped-file section is present but malformed (unterminated summary)")
+            continue
+
+        summary_content = before_boundary[:closing.start()]
+        header = " ".join(unescape(re.sub(r"<[^>]*>", "", summary_content)).split())
+        if re.match(r"^Files\s+skipped\s+from\s+review\b", header, re.I):
+            skipped_headers.append({
+                "start": opening.start(),
+                "end": opening.end() + closing.end(),
+                "header": header,
+            })
+
+    if not skipped_headers:
+        # Absence is different from malformed evidence. After checking every
+        # summary opening above, retain the original selected-file list when
+        # there is no skipped-file section at all.
+        return (selected, set()) if with_skipped else selected
+
+    need(len(skipped_headers) == 1,
+         "CodeRabbit skipped-file section appears more than once; refusing ambiguous coverage")
+
+    summary = skipped_headers[0]
+    header = summary["header"]
+    count_match = re.fullmatch(
+        r"Files\s+skipped\s+from\s+review\b[^:]*:\s*(\d+)",
+        header, re.I,
+    )
+    need(count_match is not None,
+         "CodeRabbit skipped-file section is present but malformed (unparseable count or structure)")
+    skipped_expected = int(count_match.group(1))
+
+    details_start = enclosing_details_start(markup_body, summary["start"])
+    depth = 0
+    details_end = None
+    for tag in re.finditer(r"</?details\b[^>]*>", markup_body[details_start:], re.I | re.S):
+        token = tag.group(0)
+        if token.startswith("</"):
+            depth -= 1
+        else:
+            depth += 1
+        if depth == 0:
+            details_end = details_start + tag.start()
+            break
+    need(details_end is not None and details_end >= summary["end"],
+         "CodeRabbit skipped-file section is present but malformed (unterminated details section)")
+
+    skipped = []
+    for line in scan_body[summary["end"]:details_end].splitlines():
+        found = re.match(r"^\s*[*-]\s+(.+?)\s*$", line)
+        if found:
+            skipped.append(found.group(1).strip().strip(chr(96)))
+    need(len(skipped) == skipped_expected,
+         f"CodeRabbit declared {skipped_expected} skipped files but listed {len(skipped)}")
+    need(len(skipped) == len(set(skipped)), "CodeRabbit skipped-file list contains duplicate paths")
+    need(set(skipped).issubset(set(selected)),
+         "CodeRabbit skipped-file list contains paths absent from the selected-file list")
+    skipped_set = set(skipped)
+    processed = [path for path in selected if path not in skipped_set]
+    return (processed, skipped_set) if with_skipped else processed
 
 
 def latest_review(reviews, sha, login):
@@ -485,15 +1247,14 @@ def verify_coderabbit_check_on_head(client, head_sha):
 def verify_final_candidate_state(client, number, candidate, initial_reviews,
                                 require_head_review, app_declaration=None,
                                 manual_review_items=None, shard_review_items=None):
-    """Revalidate every coverage source and finish with a live candidate-PR read.
+    """Revalidate coverage evidence and finish with a live candidate-PR read.
 
-    Counted review shards are re-fetched first. The live candidate PR and exact
-    branch activity are checked next. If an App comment supplied any part of
-    the declaration, its REST/GraphQL snapshot is re-read immediately before
-    the final candidate review-history query. After validating the verdict
-    and manual approvals, exact branch activity (when applicable) and the
-    candidate PR are checked again. The final PR read is the last remote
-    request before PASS.
+    Counted review shards are re-fetched and their mutable App declarations,
+    verdicts, and branch activity are revalidated. If the candidate uses an
+    App declaration, it is read again after all shard checks, then the
+    candidate verdict is re-read. These independent GitHub resources are not
+    atomic; each snapshot is bounded by surrounding identity/activity reads.
+    The candidate PR is the final remote read immediately before PASS.
     """
     for shard in shard_review_items or []:
         shard_number = shard["pr_number"]
@@ -520,10 +1281,139 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             == shard["review_snapshot"],
             f"shard PR #{shard_number} review evidence changed while verifying coverage",
         )
-        need(
-            processed_files(final_shard_review.get("body", "")) == shard["selected_files"],
-            f"shard PR #{shard_number} processed-file declaration changed while verifying coverage",
-        )
+        shard_app_declaration = shard.get("app_declaration")
+        if shard_app_declaration is None:
+            final_selected, final_skipped = processed_files(
+                final_shard_review.get("body", ""), with_skipped=True)
+            need(
+                final_selected == shard["selected_files"]
+                and final_skipped == set(shard.get("skipped_files", [])),
+                f"shard PR #{shard_number} processed-file declaration changed while verifying coverage",
+            )
+        else:
+            latest_shard_push = _head_pushed_at(
+                client, shard["head_sha"], current_shard)
+            need(latest_shard_push == shard_app_declaration["head_pushed_at"],
+                 f"shard PR #{shard_number} branch activity changed while verifying its CodeRabbit App declaration")
+            refreshed_comment, refreshed_declaration = declaring_bot_comment(
+                client,
+                client.issue_comments(shard_number),
+                final_shard_reviews,
+                shard["head_sha"],
+                BOT,
+                head_pushed_at=shard_app_declaration["head_pushed_at"],
+                expected_range_start_sha=shard_app_declaration["expected_range_start_sha"],
+                with_skipped=True,
+            )
+            need(
+                refreshed_comment is not None
+                and refreshed_comment.get("id") == shard_app_declaration["comment_id"]
+                and refreshed_declaration[0] == shard["selected_files"]
+                and refreshed_declaration[1] == set(shard.get("skipped_files", [])),
+                f"shard PR #{shard_number} CodeRabbit App declaration changed while verifying coverage",
+            )
+
+            # The App-comment read is mutable evidence. Re-read the shard PR
+            # and branch activity after it so an away-and-back push cannot
+            # reuse a declaration from an earlier push round with the same SHA.
+            post_comment_shard = client.pull(shard_number)
+            need(post_comment_shard.get("state") == "open",
+                 f"shard PR #{shard_number} closed after its CodeRabbit App declaration was read")
+            need(post_comment_shard.get("base", {}).get("ref") == shard["base_ref"] == "main"
+                 and post_comment_shard.get("base", {}).get("sha") == shard["base_sha"],
+                 f"shard PR #{shard_number} base changed after its CodeRabbit App declaration was read")
+            post_comment_head = post_comment_shard.get("head") or {}
+            need(post_comment_head.get("sha") == shard["head_sha"]
+                 and post_comment_head.get("ref") == shard["head_ref"]
+                 and (post_comment_head.get("repo") or {}).get("full_name") == shard["head_repo"],
+                 f"shard PR #{shard_number} head changed after its CodeRabbit App declaration was read")
+            post_comment_push = _head_pushed_at(
+                client, shard["head_sha"], post_comment_shard)
+            need(post_comment_push == shard_app_declaration["head_pushed_at"],
+                 f"shard PR #{shard_number} branch activity changed after its CodeRabbit App declaration was read")
+
+            # A shard review may be dismissed or superseded while the App
+            # declaration (including its GraphQL editor snapshot) is being
+            # fetched. Re-read review history after that evidence and require
+            # the same exact, latest accepted review snapshot before counting it.
+            # Require CodeRabbit's successful service check on this exact
+            # shard SHA before taking the final formal review-history snapshot.
+            verify_coderabbit_check_on_head(client, shard["head_sha"])
+            post_comment_shard_reviews = client.reviews(shard_number)
+            post_comment_shard_review = exact_review(
+                post_comment_shard_reviews,
+                shard["review_id"],
+                shard["head_sha"],
+                BOT,
+                GOOD_STATES,
+            )
+            post_comment_latest_shard = latest_review(
+                post_comment_shard_reviews, shard["head_sha"], BOT)
+            need(post_comment_latest_shard is not None
+                 and post_comment_latest_shard.get("id") == post_comment_shard_review["id"],
+                 f"shard PR #{shard_number} review is no longer the latest accepted review after its CodeRabbit App declaration was read")
+            need(
+                candidate_review_snapshot(
+                    post_comment_shard_reviews, shard["head_sha"], BOT)
+                == shard["review_snapshot"],
+                f"shard PR #{shard_number} review evidence changed after its CodeRabbit App declaration was read",
+            )
+
+            # Review history is now the final formal verdict snapshot. Re-read
+            # the mutable App comment and GraphQL editor metadata afterwards;
+            # an edit during the review-history request must not leave stale
+            # declaration content paired with unchanged review evidence.
+            final_app_comment, final_app_declaration = declaring_bot_comment(
+                client,
+                client.issue_comments(shard_number),
+                post_comment_shard_reviews,
+                shard["head_sha"],
+                BOT,
+                head_pushed_at=shard_app_declaration["head_pushed_at"],
+                expected_range_start_sha=shard_app_declaration["expected_range_start_sha"],
+                with_skipped=True,
+            )
+            need(
+                final_app_comment is not None
+                and final_app_comment.get("id") == shard_app_declaration["comment_id"]
+                and final_app_declaration[0] == shard["selected_files"]
+                and final_app_declaration[1] == set(shard.get("skipped_files", [])),
+                f"shard PR #{shard_number} CodeRabbit App declaration changed after final shard review-history read",
+            )
+
+            # The final App declaration read is mutable. Re-read the formal
+            # review history AFTER it so a dismissal or superseding verdict
+            # during the comment/editor lookup cannot retain stale shard approval.
+            final_app_reviews = client.reviews(shard_number)
+            final_app_review = exact_review(
+                final_app_reviews, shard["review_id"], shard["head_sha"], BOT, GOOD_STATES)
+            final_app_latest = latest_review(final_app_reviews, shard["head_sha"], BOT)
+            need(final_app_latest is not None
+                 and final_app_latest.get("id") == final_app_review["id"],
+                 f"shard PR #{shard_number} review is no longer the latest accepted review after final CodeRabbit App declaration read")
+            need(
+                candidate_review_snapshot(final_app_reviews, shard["head_sha"], BOT)
+                == shard["review_snapshot"],
+                f"shard PR #{shard_number} review evidence changed after final CodeRabbit App declaration read",
+            )
+
+            # Recheck shard identity and branch activity after that final App
+            # snapshot. The candidate PR remains the last remote request.
+            final_app_shard = client.pull(shard_number)
+            need(final_app_shard.get("state") == "open",
+                 f"shard PR #{shard_number} closed after its final CodeRabbit App declaration was read")
+            need(final_app_shard.get("base", {}).get("ref") == shard["base_ref"] == "main"
+                 and final_app_shard.get("base", {}).get("sha") == shard["base_sha"],
+                 f"shard PR #{shard_number} base changed after its final CodeRabbit App declaration was read")
+            final_app_head = final_app_shard.get("head") or {}
+            need(final_app_head.get("sha") == shard["head_sha"]
+                 and final_app_head.get("ref") == shard["head_ref"]
+                 and (final_app_head.get("repo") or {}).get("full_name") == shard["head_repo"],
+                 f"shard PR #{shard_number} head changed after its final CodeRabbit App declaration was read")
+            final_app_push = _head_pushed_at(
+                client, shard["head_sha"], final_app_shard)
+            need(final_app_push == shard_app_declaration["head_pushed_at"],
+                 f"shard PR #{shard_number} branch activity changed after final shard review-history read")
 
     current = client.pull(number)
     need(current.get("state") == "open",
@@ -543,7 +1433,7 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(latest_head_pushed_at == app_declaration["head_pushed_at"],
              "candidate branch push activity changed while verifying the CodeRabbit App declaration; re-run this gate")
 
-        refreshed_comment, refreshed_selected = declaring_bot_comment(
+        refreshed_comment, refreshed_declaration = declaring_bot_comment(
             client,
             client.issue_comments(number),
             initial_reviews,
@@ -551,11 +1441,13 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             BOT,
             head_pushed_at=app_declaration["head_pushed_at"],
             expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
         )
         need(
             refreshed_comment is not None
             and refreshed_comment.get("id") == app_declaration["comment_id"]
-            and refreshed_selected == app_declaration["selected"],
+            and refreshed_declaration[0] == app_declaration["selected"]
+            and refreshed_declaration[1] == set(app_declaration.get("skipped", [])),
             "CodeRabbit App declaration changed while verifying coverage; re-run this gate",
         )
 
@@ -579,7 +1471,7 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
     # evidence read before the final live PR read, so an edit after a review
     # cannot be hidden by a stable PR head or activity timestamp.
     if app_declaration is not None:
-        refreshed_comment, refreshed_selected = declaring_bot_comment(
+        refreshed_comment, refreshed_declaration = declaring_bot_comment(
             client,
             client.issue_comments(number),
             final_reviews,
@@ -587,11 +1479,13 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             BOT,
             head_pushed_at=app_declaration["head_pushed_at"],
             expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
         )
         need(
             refreshed_comment is not None
             and refreshed_comment.get("id") == app_declaration["comment_id"]
-            and refreshed_selected == app_declaration["selected"],
+            and refreshed_declaration[0] == app_declaration["selected"]
+            and refreshed_declaration[1] == set(app_declaration.get("skipped", [])),
             "CodeRabbit App declaration changed after final review-history read; re-run this gate",
         )
 
@@ -604,41 +1498,259 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(final_head_pushed_at == app_declaration["head_pushed_at"],
              "candidate branch push activity changed after the final App declaration read; re-run this gate")
 
-        # Read the CodeRabbit service check BEFORE the final verdict snapshot.
-        # A review may be cancelled while the check-run API call is in flight;
-        # the subsequent post-evidence review read must observe that newer
-        # blocking verdict before this verifier can return PASS.
-        verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
+    # For each App-backed shard, branch activity is read both before and
+    # after its final review-history snapshot. This detects a push-away-and-
+    # return during that request. The review snapshot is the point-in-time
+    # verdict; later GitHub reads cannot make the independent resources atomic.
+    for shard in shard_review_items or []:
+        declaration = shard.get("app_declaration")
+        if declaration is None:
+            continue
+        shard_number = shard["pr_number"]
+        final_shard = client.pull(shard_number)
+        need(final_shard.get("state") == "open",
+             f"shard PR #{shard_number} closed after final review-history verification")
+        need(final_shard.get("base", {}).get("ref") == shard["base_ref"] == "main"
+             and final_shard.get("base", {}).get("sha") == shard["base_sha"],
+             f"shard PR #{shard_number} base changed after final review-history verification")
+        final_shard_head = final_shard.get("head") or {}
+        need(final_shard_head.get("sha") == shard["head_sha"]
+             and final_shard_head.get("ref") == shard["head_ref"]
+             and (final_shard_head.get("repo") or {}).get("full_name") == shard["head_repo"],
+             f"shard PR #{shard_number} head changed after final review-history verification")
+        final_shard_push = _head_pushed_at(
+            client, shard["head_sha"], final_shard)
+        need(final_shard_push == declaration["head_pushed_at"],
+             f"shard PR #{shard_number} branch activity changed after final shard review-history verification; re-run this gate")
 
-        # A blocking review can arrive while the final REST/GraphQL declaration
-        # snapshot or the preceding check-run query is in flight. Fetch the
-        # verdict AFTER those reads and compare it with the original snapshot.
-        # GitHub reads are not atomic, but this ordering minimizes the window
-        # in which a stale successful check could outlive a cancelled review.
-        post_evidence_reviews = client.reviews(number)
-        post_evidence_latest = latest_review(
-            post_evidence_reviews, candidate["head"]["sha"], BOT)
-        if require_head_review:
-            need(post_evidence_latest is not None
-                 and post_evidence_latest.get("state") in GOOD_STATES,
-                 "the latest CodeRabbit review changed after the final App declaration read; re-run this gate")
-        else:
-            need(post_evidence_latest is None
-                 or post_evidence_latest.get("state") in GOOD_STATES,
-                 "a blocking CodeRabbit verdict arrived after the final App declaration read; re-run this gate")
+        final_shard_reviews = client.reviews(shard_number)
+        final_shard_review = exact_review(
+            final_shard_reviews, shard["review_id"], shard["head_sha"], BOT, GOOD_STATES)
+        final_shard_latest = latest_review(
+            final_shard_reviews, shard["head_sha"], BOT)
+        need(final_shard_latest is not None
+             and final_shard_latest.get("id") == final_shard_review["id"],
+             f"shard PR #{shard_number} review is no longer the latest accepted review after final branch activity verification")
+        need(
+            candidate_review_snapshot(final_shard_reviews, shard["head_sha"], BOT)
+            == shard["review_snapshot"],
+            f"shard PR #{shard_number} review evidence changed after final branch activity verification",
+        )
+        # The review-history request is itself a race window: the branch may
+        # move away from the reviewed SHA and return while GitHub serves the
+        # review snapshot. Re-read activity after that snapshot as well.
+        post_review_shard_push = _head_pushed_at(
+            client, shard["head_sha"], final_shard)
+        need(post_review_shard_push == declaration["head_pushed_at"],
+             f"shard PR #{shard_number} branch activity changed during final shard review-history read; re-run this gate")
+
+        # Recheck the shard's independent CodeRabbit service status AFTER its
+        # final App declaration snapshot, then make the formal review verdict
+        # the later read. The service check cannot replace that verdict.
+        verify_coderabbit_check_on_head(client, shard["head_sha"])
+        post_check_shard_reviews = client.reviews(shard_number)
+        post_check_shard_review = exact_review(
+            post_check_shard_reviews, shard["review_id"], shard["head_sha"],
+            BOT, GOOD_STATES)
+        post_check_shard_latest = latest_review(
+            post_check_shard_reviews, shard["head_sha"], BOT)
+        need(post_check_shard_latest is not None
+             and post_check_shard_latest.get("id") == post_check_shard_review["id"],
+             f"shard PR #{shard_number} review is no longer the latest accepted review after the final CodeRabbit service check")
         need(
             candidate_review_snapshot(
-                post_evidence_reviews, candidate["head"]["sha"], BOT)
+                post_check_shard_reviews, shard["head_sha"], BOT)
+            == shard["review_snapshot"],
+            f"shard PR #{shard_number} review evidence changed during the final CodeRabbit service-check read",
+        )
+        post_check_shard_push = _head_pushed_at(
+            client, shard["head_sha"], final_shard)
+        need(post_check_shard_push == declaration["head_pushed_at"],
+             f"shard PR #{shard_number} branch activity changed during the final CodeRabbit service-check read")
+
+    # The shard loop above is the last independent review-shard read. When
+    # the candidate itself uses an App comment, re-read that declaration only
+    # after all shard reads; then re-read the candidate verdict after the
+    # comment and its branch-activity check. This prevents a shard's late
+    # verification requests from invalidating candidate coverage unnoticed.
+    has_app_backed_shards = any(
+        shard.get("app_declaration") is not None
+        for shard in (shard_review_items or [])
+    )
+    if app_declaration is not None:
+        verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
+        post_shard_candidate_reviews = client.reviews(number)
+        post_shard_candidate_latest = latest_review(
+            post_shard_candidate_reviews, candidate["head"]["sha"], BOT)
+        if require_head_review:
+            need(post_shard_candidate_latest is not None
+                 and post_shard_candidate_latest.get("state") in GOOD_STATES,
+                 "latest CodeRabbit review changed after the final App declaration read or final shard verification; re-run this gate")
+        else:
+            need(post_shard_candidate_latest is None
+                 or post_shard_candidate_latest.get("state") in GOOD_STATES,
+                 "a blocking CodeRabbit verdict arrived after final shard verification; re-run this gate")
+        need(
+            candidate_review_snapshot(
+                post_shard_candidate_reviews, candidate["head"]["sha"], BOT)
             == candidate_review_snapshot(
                 initial_reviews, candidate["head"]["sha"], BOT),
-            "CodeRabbit review evidence changed after the final App declaration read; re-run this gate",
+            "CodeRabbit review evidence changed after final shard verification; re-run this gate",
         )
+
+        post_shard_candidate_comment, post_shard_candidate_declaration = declaring_bot_comment(
+            client,
+            client.issue_comments(number),
+            post_shard_candidate_reviews,
+            candidate["head"]["sha"],
+            BOT,
+            head_pushed_at=app_declaration["head_pushed_at"],
+            expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
+        )
+        need(
+            post_shard_candidate_comment is not None
+            and post_shard_candidate_comment.get("id") == app_declaration["comment_id"]
+            and post_shard_candidate_declaration[0] == app_declaration["selected"]
+            and post_shard_candidate_declaration[1] == set(app_declaration.get("skipped", [])),
+            "CodeRabbit candidate App declaration changed after final shard verification; re-run this gate",
+        )
+        post_shard_candidate_push = _head_pushed_at(
+            client, candidate["head"]["sha"], current)
+        need(post_shard_candidate_push == app_declaration["head_pushed_at"],
+             "candidate branch activity changed after its post-shard App declaration read; re-run this gate")
+
+        # The final candidate verdict follows the post-shard comment snapshot.
+        # This is a point-in-time ordering, not an atomic lock over GitHub's
+        # independently mutable reviews, comments, and branch activity.
+        post_evidence_reviews = client.reviews(number)
+    elif has_app_backed_shards:
+        post_evidence_reviews = client.reviews(number)
     else:
         post_evidence_reviews = final_reviews
 
-    # Manual approvals are checked against the same post-evidence review
-    # snapshot, so a dismissal or superseding review during the final
-    # declaration read cannot leave stale manual evidence in the result.
+    post_evidence_latest = latest_review(
+        post_evidence_reviews, candidate["head"]["sha"], BOT)
+    if require_head_review:
+        need(post_evidence_latest is not None
+             and post_evidence_latest.get("state") in GOOD_STATES,
+             "the latest CodeRabbit review changed after the final App declaration read or final shard verification; re-run this gate")
+    else:
+        need(post_evidence_latest is None
+             or post_evidence_latest.get("state") in GOOD_STATES,
+             "a blocking CodeRabbit verdict arrived after the final App declaration read or final shard verification; re-run this gate")
+    need(
+        candidate_review_snapshot(
+            post_evidence_reviews, candidate["head"]["sha"], BOT)
+        == candidate_review_snapshot(
+            initial_reviews, candidate["head"]["sha"], BOT),
+        "CodeRabbit review evidence changed after final shard verification; re-run this gate",
+    )
+    if app_declaration is not None:
+        # The final review-history read can overlap an App-comment edit. Read
+        # the declaration again AFTER that verdict snapshot so a withdrawn or
+        # edited candidate declaration cannot survive on stale content.
+        final_candidate_comment, final_candidate_declaration = declaring_bot_comment(
+            client,
+            client.issue_comments(number),
+            post_evidence_reviews,
+            candidate["head"]["sha"],
+            BOT,
+            head_pushed_at=app_declaration["head_pushed_at"],
+            expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
+        )
+        need(
+            final_candidate_comment is not None
+            and final_candidate_comment.get("id") == app_declaration["comment_id"]
+            and final_candidate_declaration[0] == app_declaration["selected"]
+            and final_candidate_declaration[1] == set(app_declaration.get("skipped", [])),
+            "candidate App declaration changed after final review-history read; re-run this gate",
+        )
+
+        # The declaration/editor read is itself a race window for both branch
+        # activity and review history. Re-read branch activity after it, then
+        # take a fresh review snapshot before evaluating bot verdicts/manual
+        # approvals. Keep the candidate PR identity read as the final request.
+        final_candidate_push = _head_pushed_at(
+            client, candidate["head"]["sha"], current)
+        need(final_candidate_push == app_declaration["head_pushed_at"],
+             "candidate branch push activity changed after the final App declaration read; re-run this gate")
+        final_candidate_reviews = client.reviews(number)
+        final_candidate_latest = latest_review(
+            final_candidate_reviews, candidate["head"]["sha"], BOT)
+        if require_head_review:
+            need(final_candidate_latest is not None
+                 and final_candidate_latest.get("state") in GOOD_STATES,
+                 "latest CodeRabbit review changed during the final App declaration read; re-run this gate")
+        else:
+            need(final_candidate_latest is None
+                 or final_candidate_latest.get("state") in GOOD_STATES,
+                 "a blocking CodeRabbit review arrived during the final App declaration read; re-run this gate")
+        need(
+            candidate_review_snapshot(
+                final_candidate_reviews, candidate["head"]["sha"], BOT)
+            == candidate_review_snapshot(
+                post_evidence_reviews, candidate["head"]["sha"], BOT),
+            "CodeRabbit review evidence changed during the final App declaration read; re-run this gate",
+        )
+
+        # This is the final declaration snapshot: it follows the final
+        # candidate review-history read above. Recheck branch activity and the
+        # independent CodeRabbit service status after the mutable comment read.
+        final_snapshot_comment, final_snapshot_declaration = declaring_bot_comment(
+            client,
+            client.issue_comments(number),
+            final_candidate_reviews,
+            candidate["head"]["sha"],
+            BOT,
+            head_pushed_at=app_declaration["head_pushed_at"],
+            expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
+        )
+        need(
+            final_snapshot_comment is not None
+            and final_snapshot_comment.get("id") == app_declaration["comment_id"]
+            and final_snapshot_declaration[0] == app_declaration["selected"]
+            and final_snapshot_declaration[1] == set(app_declaration.get("skipped", [])),
+            "candidate App declaration changed after final review-history read; re-run this gate",
+        )
+        final_snapshot_push = _head_pushed_at(
+            client, candidate["head"]["sha"], current)
+        need(final_snapshot_push == app_declaration["head_pushed_at"],
+             "candidate branch activity changed after the final App declaration read; re-run this gate")
+        verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
+        # The formal verdict is authoritative over the independent service
+        # check. Re-read reviews AFTER the last CodeRabbit check so a blocking
+        # review arriving during that request cannot leave a stale PASS.
+        post_check_reviews = client.reviews(number)
+        post_check_latest = latest_review(
+            post_check_reviews, candidate["head"]["sha"], BOT)
+        if require_head_review:
+            need(post_check_latest is not None
+                 and post_check_latest.get("state") in GOOD_STATES,
+                 "latest CodeRabbit review changed during the final service-check read; re-run this gate")
+        else:
+            need(post_check_latest is None
+                 or post_check_latest.get("state") in GOOD_STATES,
+                 "a blocking CodeRabbit review arrived during the final service-check read; re-run this gate")
+        need(
+            candidate_review_snapshot(
+                post_check_reviews, candidate["head"]["sha"], BOT)
+            == candidate_review_snapshot(
+                final_candidate_reviews, candidate["head"]["sha"], BOT),
+            "CodeRabbit review evidence changed during the final service-check read; re-run this gate",
+        )
+        final_candidate_reviews = post_check_reviews
+        post_check_push = _head_pushed_at(
+            client, candidate["head"]["sha"], current)
+        need(post_check_push == app_declaration["head_pushed_at"],
+             "candidate branch push activity changed during the final service-check read; re-run this gate")
+    else:
+        final_candidate_reviews = post_evidence_reviews
+
+    # Manual approvals are checked against the latest review snapshot taken
+    # after the final App declaration and branch-activity reads.
     for item in manual_review_items or []:
         if item.get("kind") != "manual-review":
             continue
@@ -646,11 +1758,11 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         author = (candidate.get("user") or {}).get("login", "")
         need(reviewer not in {author, BOT}, "manual reviewer must be independent")
         review = exact_review(
-            post_evidence_reviews, item["reviewId"], candidate["head"]["sha"],
+            final_candidate_reviews, item["reviewId"], candidate["head"]["sha"],
             reviewer, {"APPROVED"})
         need(review.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"},
              "manual reviewer must be a repository owner, member, or collaborator")
-        latest = latest_review(post_evidence_reviews, candidate["head"]["sha"], reviewer)
+        latest = latest_review(final_candidate_reviews, candidate["head"]["sha"], reviewer)
         need(latest and latest.get("id") == review["id"],
              "manual review is not latest on candidate head")
         need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
@@ -670,21 +1782,32 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
              == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
          "candidate PR head changed after the final review-history read; re-run this gate")
 
-
-# The header is matched WITHOUT requiring a numeric count: a body whose
-# header carries an unparseable count (e.g. "Files selected for processing:
-# unknown") is a malformed declaration and must reach ``processed_files``,
-# which fails closed — never be silently skipped in favour of an older
-# declaration on the same head.
-DECLARATION_HEADER = re.compile(r"Files selected for processing:", re.I)
-
-
 def declares_processed_files(body):
-    """Whether a review body opens a processed-file declaration section."""
-    return DECLARATION_HEADER.search(body or "") is not None
+    """Detect real selected-file summary headings, including malformed ones.
+
+    Detection uses the same normalized title semantics as processed_files but
+    does not require a colon or numeric count. A malformed newest declaration
+    must be sent to the strict parser and fail closed instead of falling back.
+    """
+    scan_body = mask_inline_code_spans(
+        mask_closed_html_comments(mask_closed_markdown_fences(body or "")))
+    openings = list(re.finditer(r"<summary\b[^>]*>", scan_body, re.I))
+    for index, opening in enumerate(openings):
+        next_open = (openings[index + 1].start()
+                     if index + 1 < len(openings) else len(scan_body))
+        segment = scan_body[opening.end():next_open]
+        details_close = re.search(r"</details\s*>", segment, re.I)
+        boundary = opening.end() + details_close.start() if details_close else next_open
+        before_boundary = scan_body[opening.end():boundary]
+        closing = re.search(r"</summary\s*>", before_boundary, re.I)
+        title_source = before_boundary[:closing.start()] if closing else before_boundary
+        title = " ".join(unescape(re.sub(r"<[^>]*>", "", title_source)).split())
+        if re.match(r"^Files\s+selected\s+for\s+processing\b", title, re.I):
+            return True
+    return False
 
 
-def declaring_review(reviews, sha, login, states):
+def declaring_review(reviews, sha, login, states, *, with_skipped=False):
     """Newest review on this head that declares its processed-file list.
 
     CodeRabbit's ``request_changes_workflow`` posts its substantive review
@@ -717,11 +1840,23 @@ def declaring_review(reviews, sha, login, states):
     the #819/#820 review histories), and the escape if one ever appears is
     the proven one: a fresh review on the head.
     """
+    newest_blocking = max(
+        (item.get("submitted_at") or "" for item in reviews
+         if (item.get("user") or {}).get("login") == login
+         and item.get("commit_id") == sha
+         and item.get("state") not in GOOD_STATES
+         and item.get("state") != "PENDING"),
+        default="",
+    )
     candidates = [item for item in reviews
                   if (item.get("user") or {}).get("login") == login
                   and item.get("commit_id") == sha
                   and item.get("state") in states
-                  and declares_processed_files(item.get("body", ""))]
+                  and declares_processed_files(item.get("body", ""))
+                  # A later empty approval cannot revive a declaration that
+                  # predates a blocking same-head review. Equal timestamps
+                  # fail closed because GitHub timestamps have 1-second precision.
+                  and (item.get("submitted_at") or "") > newest_blocking]
     # CodeRabbit round 12 (2026-11-17T17:46Z, inline 4603504886): a
     # submitted_at TIE resolves to the LATER position in the response.
     # GitHub returns reviews chronologically, but Python's sort is stable —
@@ -736,7 +1871,7 @@ def declaring_review(reviews, sha, login, states):
     for _, item in sorted(enumerate(candidates),
                           key=lambda pair: (pair[1].get("submitted_at") or "", pair[0]),
                           reverse=True):
-        return item, processed_files(item.get("body", ""))
+        return item, processed_files(item.get("body", ""), with_skipped=with_skipped)
     return None, None
 
 
@@ -770,9 +1905,10 @@ REVIEWED_HEAD_RANGE = re.compile(
 def head_bound_block(body, head_sha):
     """Select the declaration block bound to this exact head WITHOUT validating it.
 
-    Returns the (start, end) block bounds of the newest REVIEWED_HEAD_RANGE
-    match ending at ``head_sha`` (the raw material for later parsing), or
-    ``None`` when the comment carries no block for this head. This is the
+    Returns the newest REVIEWED_HEAD_RANGE match ending at ``head_sha``,
+    its section end offset, and the full-body Markdown-masked text. Carrying
+    the masked body through later slicing preserves the original fence context.
+    Returns ``None`` when the comment carries no block for this head. This is the
     pre-filter stage: it must NOT raise on a stale baseline start — the
     published start SHA is only checked later, against the one comment that
     survived the editor/time/blocking filters (CodeRabbit full-review round
@@ -781,34 +1917,50 @@ def head_bound_block(body, head_sha):
     aborted the whole fallback before the newer valid comment was reached).
     """
     text = body or ""
-    ranges = list(REVIEWED_HEAD_RANGE.finditer(text))
+    # Preserve offsets while masking closed code examples before choosing a
+    # review-range block for this head.
+    scan_text = mask_closed_html_comments(mask_closed_markdown_fences(text))
+    markup_text = mask_inline_code_spans(scan_text)
+    ranges = list(REVIEWED_HEAD_RANGE.finditer(markup_text))
     matching = [match for match in ranges if match.group(2) == head_sha]
     if not matching:
         return None
     selected_range = matching[-1]
     next_range = next((match for match in ranges
                        if match.start() > selected_range.start()), None)
-    section_end = next_range.start() if next_range else len(text)
-    return selected_range, section_end
+    section_end = next_range.start() if next_range else len(scan_text)
+    return selected_range, section_end, scan_text
 
 
-def processed_files_from_head_bound_block(body, block, expected_start_sha=None):
+def processed_files_from_head_bound_block(body, block, expected_start_sha=None, *, with_skipped=False):
     """Parse one already-selected head-bound declaration block.
 
     The caller selects the block before parsing so stale declarations never
     become a fallback source. Both review-body and App-comment paths share
     this exact baseline and file-list validation.
     """
-    selected_range, section_end = block
+    selected_range, section_end, scan_text = block
     if expected_start_sha is not None:
         need(selected_range.group(1) == expected_start_sha,
              "CodeRabbit review range starts at "
              f"{selected_range.group(1)!r}, expected the trusted review baseline "
              f"{expected_start_sha!r}")
-    return processed_files((body or "")[selected_range.end():section_end])
+    section_start = selected_range.end()
+    section_body = scan_text[section_start:section_end]
+    # Mask inline-code spans on the FULL comment before slicing. Otherwise an
+    # unclosed outer fence can be lost at the range boundary, causing an inner
+    # fence-like example to hide a real skipped-file declaration.
+    full_markup = mask_inline_code_spans(mask_closed_html_comments(scan_text))
+    section_markup = full_markup[section_start:section_end]
+    return processed_files(
+        section_body,
+        with_skipped=with_skipped,
+        pre_masked=True,
+        markup_body=section_markup,
+    )
 
 
-def processed_files_for_head(body, head_sha, expected_start_sha=None):
+def processed_files_for_head(body, head_sha, expected_start_sha=None, *, with_skipped=False):
     """Parse only the CodeRabbit declaration block bound to this exact range.
 
     A reused CodeRabbit App comment can contain multiple review rounds and
@@ -823,7 +1975,7 @@ def processed_files_for_head(body, head_sha, expected_start_sha=None):
     block = head_bound_block(body, head_sha)
     if block is None:
         return None
-    return processed_files_from_head_bound_block(body, block, expected_start_sha)
+    return processed_files_from_head_bound_block(body, block, expected_start_sha, with_skipped=with_skipped)
 
 
 def expected_review_range_start(client, reviews, head_sha, login,
@@ -893,7 +2045,7 @@ def expected_review_range_start(client, reviews, head_sha, login,
 
 
 def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=None,
-                         expected_range_start_sha=None):
+                         expected_range_start_sha=None, with_skipped=False):
     """Newest CodeRabbit APPLICATION summary comment carrying the declaration.
 
     Measured provider drift (2026-12-12, PR #867 and PR #860): CodeRabbit now
@@ -1008,13 +2160,17 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         # stale comment from aborting the editor lookup for a newer valid one.
         created = item.get("created_at") or ""
         updated = item.get("updated_at") or ""
-        # GitHub exposes lastEditedAt for the whole comment, not for each
-        # declaration block. A comment created before this exact branch push
-        # can retain an old block when the branch is pushed back to a previously
-        # reviewed SHA. A later edit cannot date that block. Require the comment
-        # itself to be created strictly after the server-recorded push timestamp;
-        # equal-second timestamps are ambiguous and fail closed.
-        if not created or created <= head_pushed_at:
+        # The comment must be newly created after this exact push. GitHub
+        # exposes lastEditedAt for the whole comment, not for an individual
+        # review-range block, so editing an older comment cannot prove that
+        # the block for this head was refreshed.
+        if not created or not updated:
+            continue
+        # A GitHub App comment can be reused and edited, but lastEditedAt
+        # timestamps the entire comment, not the particular review-range
+        # block. A newer edit therefore cannot prove that this head's block
+        # was rewritten; accept only a comment created after this exact push.
+        if created <= head_pushed_at:
             continue
         if newest_blocking and created <= newest_blocking:
             continue
@@ -1098,7 +2254,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         # same-second review does not prove event ordering at GitHub's
         # timestamp precision; a new formal review on this exact head must
         # strictly follow the edit before the declaration can be accepted.
-        if (effective < head_pushed_at
+        if (effective <= head_pushed_at
                 or (newest_review_time and effective >= newest_review_time)):
             continue
         # A declaration that TIMESTAMPS equal to the newest blocking review
@@ -1204,7 +2360,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
          f"{len(tied)} CodeRabbit declarations share the same effective second "
          f"{newest_effective}; coverage cannot order them — fresh evidence required")
     _, comment, block = candidates[-1]
-    selected_range, section_end = block
+    selected_range, section_end, _scan_text = block
     # Stage 2 — the fail-closed checks run only on the ONE newest surviving
     # candidate: the derived-baseline start check (raises on mismatch, never
     # falling back to an older comment) and the actual file-list parse.
@@ -1215,7 +2371,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
              f"{expected_range_start_sha!r}")
     body = comment.get("body") or ""
     selected = processed_files_from_head_bound_block(
-        body, block, expected_range_start_sha)
+        body, block, expected_range_start_sha, with_skipped=with_skipped)
     return comment, selected
 
 
@@ -1235,7 +2391,7 @@ def validate_manifest(data):
     need(data.get("maxFilesPerReview") == MAX_FILES, "manifest maxFilesPerReview must be 100")
     shards = data.get("reviewShards")
     alternatives = data.get("alternativeCoverage", [])
-    need(isinstance(shards, list) and shards, "reviewShards must be a non-empty array")
+    need(isinstance(shards, list), "reviewShards must be an array")
     need(isinstance(alternatives, list), "alternativeCoverage must be an array")
     seen = set()
     for shard in shards:
@@ -1285,10 +2441,13 @@ def validate_alternative_config(config):
              f"trusted rule for {name!r} requires events")
 
 
-def verify_alternative(item, candidate, candidate_reviews, client, alternative_config):
+def verify_alternative(item, candidate, candidate_reviews, client, alternative_config,
+                       verify_evidence=True):
     paths = set(item["paths"])
     head = candidate["head"]["sha"]
     if item["kind"] == "manual-review":
+        if not verify_evidence:
+            return paths
         reviewer = item["reviewerLogin"]
         author = (candidate.get("user") or {}).get("login", "")
         need(reviewer not in {author, BOT}, "manual reviewer must be independent")
@@ -1309,6 +2468,8 @@ def verify_alternative(item, candidate, candidate_reviews, client, alternative_c
         for path in paths:
             need(any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns),
                  f"path {path!r} is outside trusted path patterns for {check_name!r}")
+        if not verify_evidence:
+            return paths
         workflow_path = rule["workflowPath"]
         base_tree = client.tree(candidate["base"]["sha"])
         candidate_head_repo = (candidate.get("head", {}).get("repo") or {}).get("full_name")
@@ -1322,7 +2483,15 @@ def verify_alternative(item, candidate, candidate_reviews, client, alternative_c
                   and run.get("head_sha") == head
                   and (run.get("app") or {}).get("slug") in allowed_apps]
         need(checks, f"no candidate-head check {check_name!r} from a trusted GitHub App")
-        latest = max(checks, key=lambda run: (run.get("completed_at") or "", run.get("started_at") or ""))
+        # Select by launch time, not completion time: a newer in-progress
+        # run supersedes an older successful run and must keep the gate closed.
+        latest = max(
+            enumerate(checks),
+            key=lambda pair: (
+                pair[1].get("started_at") or pair[1].get("created_at") or "",
+                pair[1].get("id") if isinstance(pair[1].get("id"), int) else pair[0],
+            ),
+        )[1]
         need(latest.get("status") == "completed" and latest.get("conclusion") == "success",
              f"latest trusted {check_name} run is not successful")
         workflow_run = client.workflow_run(latest.get("details_url"))
@@ -1412,7 +2581,8 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         need(newest.get("state") in GOOD_STATES,
              f"latest CodeRabbit review on head {head_sha} is {newest.get('state')}; "
              "coverage requires a good verdict")
-        review, selected = declaring_review(candidate_reviews, head_sha, BOT, GOOD_STATES)
+        review, declaration = declaring_review(
+            candidate_reviews, head_sha, BOT, GOOD_STATES, with_skipped=True)
         declaration_source = "review body"
         if review is None:
             # Provider drift fallback (measured 2026-12-12 on #867/#860, see
@@ -1427,27 +2597,40 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
                 client, candidate_reviews, head_sha, BOT,
                 candidate_merge_base, candidate_head_repo)
             candidate_head_pushed_at = _head_pushed_at(client, head_sha, candidate)
-            comment, selected = declaring_bot_comment(
+            comment, declaration = declaring_bot_comment(
                 client, client.issue_comments(number), candidate_reviews, head_sha, BOT,
                 head_pushed_at=candidate_head_pushed_at,
-                expected_range_start_sha=expected_start_sha)
+                expected_range_start_sha=expected_start_sha,
+                with_skipped=True)
             if comment is not None:
                 review, declaration_source = comment, "CodeRabbit app comment"
+                selected, skipped = declaration
                 app_declaration = {
                     "head_pushed_at": candidate_head_pushed_at,
                     "expected_range_start_sha": expected_start_sha,
                     "comment_id": review.get("id"),
                     "selected": selected,
+                    "skipped": sorted(skipped),
                 }
+        if declaration is not None:
+            selected, skipped = declaration
+        else:
+            selected, skipped = None, None
         need(review is not None,
              "no CodeRabbit review on the current candidate head declares its processed-file list "
              "(a bare empty-bodied approval is not coverage evidence)")
-        need(0 < len(selected) <= MAX_FILES, "candidate CodeRabbit review exceeds the 100-file cap")
-        for path in selected:
-            direct.add(path)
-            record = candidate_by_name.get(path)
-            if record and record.get("previous_filename"):
-                direct.add(record["previous_filename"])
+        declared_candidate_files = set(selected) | set(skipped)
+        need(len(declared_candidate_files) <= MAX_FILES,
+             f"candidate CodeRabbit declaration lists {len(declared_candidate_files)} files, exceeding the 100-file cap; "
+             "an empty direct list must be covered by the trusted manifest/shard path")
+        declared_candidate_paths = expand_reviewed_paths(
+            declared_candidate_files, set(), candidate_by_name)
+        need(declared_candidate_paths <= set(candidate_changes),
+             "candidate CodeRabbit declaration lists paths outside its diff: "
+             f"{sorted(declared_candidate_paths-set(candidate_changes))}")
+        # Validate every declared path, including skipped ones, but count only
+        # files that CodeRabbit actually processed as direct-review evidence.
+        direct.update(expand_reviewed_paths(selected, skipped, candidate_by_name))
         need(direct <= set(candidate_changes),
              f"candidate CodeRabbit review lists paths outside its diff: {sorted(direct-set(candidate_changes))}")
         if direct == set(candidate_changes):
@@ -1475,11 +2658,26 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     validate_manifest(manifest)
     validate_alternative_config(alternative_config)
     obligation, gate_metadata = coverage_obligation(candidate_changes, manifest_path)
+    if obligation and len(candidate_by_name) > MAX_FILES:
+        need(bool(manifest["reviewShards"]),
+             "oversized candidate requires at least one independent CodeRabbit review shard")
+    elif obligation and not (direct & obligation):
+        need(bool(manifest["reviewShards"]),
+             "candidate with no direct CodeRabbit-reviewed obligation paths requires at least one independent review shard")
     if gate_metadata:
         print(f"Gate metadata excluded from the coverage obligation (inert schema-validated JSON, "
               f"never silently omitted): {', '.join(gate_metadata)}")
 
-    reviewed, alternatives = {}, set()
+    reviewed, alternatives, alternative_claims = {}, set(), set()
+    # Preserve valid direct-review evidence when skipped paths are completed
+    # through the trusted manifest. The same overlap guard applies to all
+    # candidate, shard, and alternative evidence.
+    if direct:
+        add_reviewed_paths(
+            reviewed,
+            direct & obligation,
+            "candidate direct review",
+        )
     shard_review_items = []
     for shard in manifest["reviewShards"]:
         number_for_shard = shard["prNumber"]
@@ -1497,8 +2695,44 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         r = exact_review(reviews, shard["reviewId"], shard_head, BOT, GOOD_STATES)
         newest_shard = latest_review(reviews, shard_head, BOT)
         need(newest_shard and newest_shard["id"] == r["id"], f"shard PR #{number_for_shard} review is stale")
-        selected_files = processed_files(r.get("body", ""))
-        need(0 < len(selected_files) <= MAX_FILES, "a CodeRabbit shard exceeded 100 files")
+        shard_merge_base = client.merge_base(base_sha, shard_head, shard_head_repo)
+
+        shard_app_declaration = None
+        if declares_processed_files(r.get("body", "")):
+            selected_files, skipped_files = processed_files(
+                r.get("body", ""), with_skipped=True)
+        else:
+            # CodeRabbit may publish the declaration in its authenticated App
+            # issue comment and leave the formal review body empty. Bind that
+            # comment to this shard head, its GitHub push activity, and the
+            # review-range baseline exactly as on the candidate PR.
+            expected_start_sha = expected_review_range_start(
+                client, reviews, shard_head, BOT, shard_merge_base, shard_head_repo)
+            shard_head_pushed_at = _head_pushed_at(client, shard_head, pull)
+            comment, declaration = declaring_bot_comment(
+                client,
+                client.issue_comments(number_for_shard),
+                reviews,
+                shard_head,
+                BOT,
+                head_pushed_at=shard_head_pushed_at,
+                expected_range_start_sha=expected_start_sha,
+                with_skipped=True,
+            )
+            need(comment is not None,
+                 f"shard PR #{number_for_shard} review has no verified processed-file declaration")
+            selected_files, skipped_files = declaration
+            shard_app_declaration = {
+                "head_pushed_at": shard_head_pushed_at,
+                "expected_range_start_sha": expected_start_sha,
+                "comment_id": comment.get("id"),
+                "selected": selected_files,
+                "skipped": sorted(skipped_files),
+            }
+
+        declared_shard_files = set(selected_files) | set(skipped_files)
+        need(0 < len(selected_files) <= MAX_FILES and len(declared_shard_files) <= MAX_FILES,
+             "a CodeRabbit shard must process at least one file and declare no more than 100 files")
         shard_review_items.append({
             "pr_number": number_for_shard,
             "head_sha": shard_head,
@@ -1509,53 +2743,70 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             "review_id": r["id"],
             "review_snapshot": candidate_review_snapshot(reviews, shard_head, BOT),
             "selected_files": selected_files,
+            "skipped_files": sorted(skipped_files),
+            "app_declaration": shard_app_declaration,
         })
 
         records = client.files(number_for_shard)
         names, expanded, by_name = fileset(records)
         need(0 < len(records) <= MAX_FILES, f"shard PR #{number_for_shard} exceeds 100 files")
-        need(set(selected_files) == names, f"CodeRabbit did not process every file in shard PR #{number_for_shard}")
+        declared_shard_paths = expand_reviewed_paths(
+            declared_shard_files, set(), by_name)
+        need(declared_shard_paths == expanded,
+             f"CodeRabbit declaration does not match the complete REST file list and rename diff "
+             f"in shard PR #{number_for_shard}")
         # The shard's REST file list is computed against the shard's own
         # merge base (three-dot compare), not the candidate's. When main moved
         # after the candidate base, a shard cut from the current main tip
         # carries main-only files (e.g. this gate's own workflow); comparing
         # its head tree against the candidate merge-base tree would report them
         # as shard changes and fail every shard. Use the shard's merge base.
-        shard_merge_base = client.merge_base(base_sha, shard_head, shard_head_repo)
         shard_base = client.tree(shard_merge_base)
         shard_head_tree = client.tree(shard_head, shard_head_repo)
         need(set(tree_changes(shard_base, shard_head_tree)) == expanded,
              f"shard PR #{number_for_shard} REST file list differs from full Git-tree diff")
 
-        _, _, by_name = fileset(records)
-        paths = set()
-        for path in selected_files:
-            paths.add(path)
-            if path in by_name and by_name[path].get("previous_filename"):
-                paths.add(by_name[path]["previous_filename"])
+        paths = expand_reviewed_paths(selected_files, skipped_files, by_name)
         for path in paths:
-            need(path not in reviewed, f"path covered by more than one CodeRabbit shard: {path}")
             verify_path_content(path, candidate_changes, shard_base, shard_head_tree,
                                 base_tree, head_tree)
-            reviewed[path] = f"PR #{number_for_shard} review {r['id']}"
+        direct_overlap = {
+            path for path in paths
+            if reviewed.get(path) == "candidate direct review"
+        }
+        add_reviewed_paths(
+            reviewed,
+            paths - direct_overlap,
+            f"PR #{number_for_shard} review {r['id']}",
+        )
 
+    counted_alternative_items = []
     for item in manifest.get("alternativeCoverage", []):
-        paths = verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
-        need(not (paths & (set(reviewed) | alternatives)), "alternative evidence overlaps existing coverage")
+        declared_paths = set(item["paths"])
+        evidence_paths = alternative_paths_requiring_evidence(declared_paths, reviewed)
+        paths = verify_alternative(
+            item, candidate, candidate_reviews, client, alternative_config,
+            verify_evidence=bool(evidence_paths),
+        )
         need(paths <= set(candidate_changes), f"alternative evidence outside candidate: {sorted(paths-set(candidate_changes))}")
-        alternatives.update(paths)
+        add_alternative_paths(reviewed, alternatives, alternative_claims, paths)
+        if evidence_paths:
+            counted_alternative_items.append(item)
 
     ensure_exact_coverage(obligation, reviewed, alternatives)
 
-    # Alternative check evidence is mutable independently of the PR review
-    # history. Re-read every counted trusted check after shard verification
-    # and immediately before the final candidate review-history read; an
-    # earlier successful Dependency Review must not survive a newer failure.
-    # Manual-review alternatives are revalidated against the final review
-    # snapshot inside verify_final_candidate_state().
-    for item in manifest.get("alternativeCoverage", []):
-        if item.get("kind") == "check":
-            verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
+    # Only alternatives that actually contribute paths are live merge evidence.
+    # A stale or failing redundant check must not veto files already proven by
+    # direct CodeRabbit review; counted checks are revalidated after shard reads.
+    # Counted manual reviews are checked against the final review snapshot below.
+    counted_alternative_checks = [
+        item for item in counted_alternative_items if item.get("kind") == "check"
+    ]
+    counted_manual_reviews = [
+        item for item in counted_alternative_items if item.get("kind") == "manual-review"
+    ]
+    for item in counted_alternative_checks:
+        verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
 
     # The manifest route may follow a partial direct declaration or an
     # oversized diff. Revalidate the live PR and review verdict only after
@@ -1564,8 +2815,114 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         client, number, candidate, candidate_reviews,
         require_head_review=(len(candidate_by_name) <= MAX_FILES),
         app_declaration=app_declaration,
-        manual_review_items=manifest.get("alternativeCoverage", []),
+        manual_review_items=counted_manual_reviews,
         shard_review_items=shard_review_items)
+
+    # Check runs can change while the final shard/candidate evidence is being
+    # read. Re-fetch every counted trusted check only AFTER that work, then
+    # take a fresh candidate activity/review/App-declaration snapshot.
+    for item in counted_alternative_checks:
+        verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
+
+    post_check_pull = client.pull(number)
+    need(post_check_pull.get("state") == "open",
+         "candidate PR closed after final alternative-check verification; re-run this gate")
+    need(post_check_pull.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
+         and post_check_pull.get("base", {}).get("sha") == candidate["base"]["sha"],
+         "candidate PR base changed after final alternative-check verification; re-run this gate")
+    post_check_head = post_check_pull.get("head") or {}
+    need(post_check_head.get("sha") == candidate["head"]["sha"]
+         and post_check_head.get("ref") == candidate["head"].get("ref")
+         and (post_check_head.get("repo") or {}).get("full_name")
+             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
+         "candidate PR head changed after final alternative-check verification; re-run this gate")
+
+    if app_declaration is not None:
+        post_check_push = _head_pushed_at(client, candidate["head"]["sha"], post_check_pull)
+        need(post_check_push == app_declaration["head_pushed_at"],
+             "candidate branch activity changed during final alternative-check verification; re-run this gate")
+
+    # The latest candidate review snapshot follows the final branch-activity
+    # read, so verdicts and manual approvals cannot be stale across that read.
+    post_check_reviews = client.reviews(number)
+    post_check_latest = latest_review(post_check_reviews, candidate["head"]["sha"], BOT)
+    if len(candidate_by_name) <= MAX_FILES:
+        need(post_check_latest is not None and post_check_latest.get("state") in GOOD_STATES,
+             "latest CodeRabbit review changed during final alternative-check verification; re-run this gate")
+    else:
+        need(post_check_latest is None or post_check_latest.get("state") in GOOD_STATES,
+             "a blocking CodeRabbit review arrived during final alternative-check verification; re-run this gate")
+    need(
+        candidate_review_snapshot(post_check_reviews, candidate["head"]["sha"], BOT)
+        == candidate_review_snapshot(candidate_reviews, candidate["head"]["sha"], BOT),
+        "CodeRabbit review evidence changed during final alternative-check verification; re-run this gate",
+    )
+
+    final_candidate_reviews = post_check_reviews
+
+    if app_declaration is not None:
+        post_check_comment, post_check_declaration = declaring_bot_comment(
+            client,
+            client.issue_comments(number),
+            post_check_reviews,
+            candidate["head"]["sha"],
+            BOT,
+            head_pushed_at=app_declaration["head_pushed_at"],
+            expected_range_start_sha=app_declaration["expected_range_start_sha"],
+            with_skipped=True,
+        )
+        need(
+            post_check_comment is not None
+            and post_check_comment.get("id") == app_declaration["comment_id"]
+            and post_check_declaration[0] == app_declaration["selected"]
+            and post_check_declaration[1] == set(app_declaration.get("skipped", [])),
+            "candidate App declaration changed after final alternative-check verification; re-run this gate",
+        )
+
+        # The final App comment/editor read is mutable too. Re-read exact
+        # branch activity after it, then re-fetch candidate review history so
+        # a newly blocking verdict/dismissed manual approval cannot survive.
+        post_app_push = _head_pushed_at(
+            client, candidate["head"]["sha"], post_check_pull)
+        need(post_app_push == app_declaration["head_pushed_at"],
+             "candidate branch push activity changed after final App declaration read; re-run this gate")
+        final_candidate_reviews = client.reviews(number)
+        final_candidate_latest = latest_review(
+            final_candidate_reviews, candidate["head"]["sha"], BOT)
+        if len(candidate_by_name) <= MAX_FILES:
+            need(final_candidate_latest is not None
+                 and final_candidate_latest.get("state") in GOOD_STATES,
+                 "latest CodeRabbit review changed during final App declaration read; re-run this gate")
+        else:
+            need(final_candidate_latest is None
+                 or final_candidate_latest.get("state") in GOOD_STATES,
+                 "a blocking CodeRabbit review arrived during final App declaration read; re-run this gate")
+        need(
+            candidate_review_snapshot(
+                final_candidate_reviews, candidate["head"]["sha"], BOT)
+            == candidate_review_snapshot(
+                post_check_reviews, candidate["head"]["sha"], BOT),
+            "CodeRabbit review evidence changed during final App declaration read; re-run this gate",
+        )
+
+    # Revalidate manual-review alternatives against the last review snapshot.
+    for item in counted_manual_reviews:
+        verify_alternative(item, candidate, final_candidate_reviews, client, alternative_config)
+
+    # Final candidate identity read follows the last mutable evidence read.
+    final_candidate = client.pull(number)
+    need(final_candidate.get("state") == "open",
+         "candidate PR closed after final review and coverage verification; re-run this gate")
+    need(final_candidate.get("base", {}).get("ref") == candidate["base"]["ref"] == "main"
+         and final_candidate.get("base", {}).get("sha") == candidate["base"]["sha"],
+         "candidate PR base changed after final review and coverage verification; re-run this gate")
+    final_candidate_head = final_candidate.get("head") or {}
+    need(final_candidate_head.get("sha") == candidate["head"]["sha"]
+         and final_candidate_head.get("ref") == candidate["head"].get("ref")
+         and (final_candidate_head.get("repo") or {}).get("full_name")
+             == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
+         "candidate PR head changed after final review and coverage verification; re-run this gate")
+
     print(f"PASS — candidate {head_sha}; paths={len(candidate_changes)} "
           f"(coverage obligation {len(obligation)} + gate metadata {len(gate_metadata)}), "
           f"CodeRabbit={len(reviewed)}, alternatives={len(alternatives)}, "
