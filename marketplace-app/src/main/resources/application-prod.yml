@@ -130,12 +130,26 @@ server:
   # Host-neutral readiness (adopted client & hosting strategy plan, Phase A):
   # the application runs behind a trusted TLS-terminating proxy, so forwarded
   # headers must be honored (official Spring Boot how-to "Running Behind a
-  # Front-end Proxy Server" + Spring Security 7.1.1 reference). FRAMEWORK (the
-  # ForwardedHeaderFilter, registered at Ordered.HIGHEST_PRECEDENCE) covers both
-  # the RFC 7239 "Forwarded" header and the full X-Forwarded-* set — including
-  # host and port, which NATIVE (Tomcat RemoteIpValve) does not honor.
-  forward-headers-strategy: FRAMEWORK
-  # Railway edge supplies X-Real-IP; RailwayClientIpFilter consumes it only in this prod profile.
+  # Front-end Proxy Server" + Spring Security 7.1.1 reference). framework
+  # (the ForwardedHeaderFilter, registered at Ordered.HIGHEST_PRECEDENCE)
+  # honors the full X-Forwarded-* set — including host and port, which
+  # web-server (Tomcat RemoteIpValve) does not.
+  # Boot 4.2 platform wave (2026-12-21): forwarded properties were unified
+  # beneath server.request.header.forwarded — the official 4.2 release notes:
+  # "server.forward-headers-strategy has been deprecated in favor of
+  # server.request.header.forwarded.strategy" ("web-server (formerly
+  # native), framework, and none"), and setting BOTH keys fails startup, so
+  # the deprecated key migrates away in this same wave. The header contract
+  # is deliberately narrowed to X-Forwarded-* only: Spring Framework 7.1
+  # requires choosing one style (the dual-acceptance no-arg constructor is
+  # deprecated for removal), Boot 4.2 defaults naming to X-Forwarded, and
+  # Tomcat "supports neither rfc-7239 nor use-prefix" (4.2 release notes) —
+  # pinned by ForwardedHeaderFilterBehaviorTest's standard-Forwarded and
+  # forwarded-prefix cases.
+  request:
+    header:
+      forwarded:
+        strategy: framework
   tomcat:
     # Official javadoc: "When using SSL terminated at a proxy, this property
     # should be set to false" (server.tomcat.redirect-context-root).
