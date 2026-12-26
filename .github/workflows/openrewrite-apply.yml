@@ -276,7 +276,7 @@ jobs:
           mkdir -p target/openrewrite
           set -o pipefail
           ./mvnw --settings "${RUNNER_TEMP}/openrewrite-settings.xml" --batch-mode --no-transfer-progress \
-            -DskipTests -Popenrewrite install 2>&1 | tee target/openrewrite/reactor-install.log
+            -DskipTests -DskipITs -Popenrewrite install 2>&1 | tee target/openrewrite/reactor-install.log
 
       - name: Apply the explicitly activated OpenRewrite recipes
         if: steps.target.outputs.apply_required == 'true'
