@@ -37,6 +37,17 @@
 | 9 | **Instancio** | **6.0.0** | **مجتمع** | **GA صدر بعد RC — الاستثناء باقٍ (ليس في Boot BOM) لكن لم يعد RC** | **https://www.instancio.org** |
 | 10 | **commons-logging** | **1.4.0** | **رسمي (override)** | **spring-session-core 4.1.1 (Boot 4.1.1) يتطلب 1.4.0 بينما Boot 4.1.1 BOM يدير 1.3.6 — كشفها RequireUpperBoundDeps؛ يُلغى الاستثناء عند ترقية Boot تدار فيها 1.4.0** | https://commons.apache.org/proper/commons-logging |
 | 11 | **Jackson-2 BOM** | **2.22.2** | **رسمي (override)** | **swagger-core-jakarta 2.2.52 (springdoc 3.1.0) يتطلب 2.22.0 بينما Boot 4.1.1 يدير 2.21.5 — كشفها RequireUpperBoundDeps؛ يُلغى الاستثناء عندما يرفع Boot الإدارة إلى ≥ 2.22.0** | https://github.com/FasterXML/jackson-bom |
+| 15 | **GraphQL Java** | **25.2** | **رسمي (security override)** | **إصدار صيانة لمعالجة نتيجة فحص أمني في Guava المضمّن (CVE-2026-102554)؛ يبقى ضمن خط 25.x، ومتوافق مع أساس Spring GraphQL 2.0 (25.0+)؛ يُزال عند تقارب BOMs على نسخة آمنة ≥25.2. المالك: Platform maintainers؛ المراجعة التالية: 2027-01-19.** | https://github.com/graphql-java/graphql-java/releases/tag/v25.2 |
+
+### استثناء #15 — GraphQL Java 25.2
+
+- **المالك:** Platform maintainers.
+- **موعد المراجعة التالية:** 2027-01-19.
+- **السبب:** أظهر فحص الحاوية نتيجة HIGH في نسخة Guava المظللة داخل GraphQL Java 25.1. يصف إصدار GraphQL Java 25.2 نفسه بأنه إصدار صيانة لمعالجة نتائج فحص أمني في Guava المضمّن، ويذكر أن معالجة GraphQL Java للطلبات لا تستخدم Java native deserialization. لا نصف ذلك بأنه ثغرة في تنفيذ GraphQL نفسه؛ سبب التثبيت هو إزالة النسخة القديمة المضمّنة التي أبلغ عنها Trivy.
+- **دليل التوافق:** Spring for GraphQL 2.0 يحدد GraphQL Java 25.0+ كحد أساس ويدعم Spring Boot 4.0.x–4.1.x. لذلك 25.2 تحديث patch داخل خط 25.x وليس انتقالاً إلى GraphQL Java 26. وبحسب ملف البناء الحالي، Boot 4.1.2 يدير 25.1 وDGS BOM يدير 25.0؛ يظل التثبيت 25.2 أعلى من الحدين. بوابات Maven convergence والبناء والتكامل وGraphQL compatibility وفحص الحاوية تتحقق من التركيبة الفعلية.
+- **شرط الإزالة:** إزالة graphql-java.version عندما تدير جميع BOMs النشطة نسخة متوافقة وآمنة لا تقل عن 25.2؛ ثم إعادة تشغيل Enforcer واختبارات البناء والتكامل وفحص الحاوية.
+
+المراجع الرسمية: [GraphQL Java 25.2 release](https://github.com/graphql-java/graphql-java/releases/tag/v25.2)، [Spring for GraphQL version mapping](https://github.com/spring-projects/spring-graphql/wiki/Spring-for-GraphQL-Versions).
 
 ---
 
