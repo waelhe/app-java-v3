@@ -45,6 +45,13 @@ class BookingServiceTest {
     private final ListingPriceProvider listingPriceProvider = mock(ListingPriceProvider.class);
     private final AvailabilityPort availabilityPort = mock(AvailabilityPort.class);
     /**
+     * F-003: the booking's payment-proof seam. Defaulted to settled — the
+     * pre-F-003 assertions (a confirmed booking completes) stay
+     * byte-identical; the dedicated refusal test stubs the unpaid fact.
+     */
+    private final com.marketplace.shared.api.PaymentIntentLookupPort paymentIntentLookupPort =
+            mock(com.marketplace.shared.api.PaymentIntentLookupPort.class);
+    /**
      * L26: the effective-price seam mock. Defaulted to the FLAT base — the
      * port's no-calendar answer — so every pre-L26 assertion stays
      * byte-identical (the roadmap's backward-compatibility criterion);
@@ -67,7 +74,8 @@ class BookingServiceTest {
         when(effectivePricePort.calculateBookingTotalCents(any(), anyLong(), any(), any()))
                 .thenAnswer(inv -> inv.getArgument(1));
         service = new BookingService(bookingRepository, currentUserProvider, eventPublisher,
-                listingPriceProvider, availabilityPort, effectivePricePort, jdbcTemplate);
+                listingPriceProvider, availabilityPort, effectivePricePort, paymentIntentLookupPort,
+                jdbcTemplate);
     }
 
     @Test
@@ -244,10 +252,41 @@ class BookingServiceTest {
         when(bookingRepository.findById(id)).thenReturn(Optional.of(booking));
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(providerId);
         when(currentUserProvider.isAdmin(authentication)).thenReturn(false);
+        // F-003: the settled payment fact — the completion gate's open door.
+        when(paymentIntentLookupPort.isBookingPayableSettled(id)).thenReturn(true);
 
         Booking completed = service.complete(id, authentication);
 
         assertEquals(BookingStatus.COMPLETED, completed.getStatus());
+    }
+
+    @Test
+    void complete_refusesBeforeThePaymentIsSettled() {
+        // F-003: the provider's bare word is not payment — a confirmed
+        // booking whose money never landed must not reach the terminal
+        // COMPLETED state (the consumer would walk away with a rendered
+        // stay and no capture). The refusal is total: no state move, no
+        // cache invalidation, the booking stays CONFIRMED.
+        UUID id = Instancio.create(UUID.class);
+        UUID providerId = Instancio.create(UUID.class);
+        Booking booking = Instancio.of(Booking.class)
+                .set(field(Booking::getProviderId), providerId)
+                .set(field(Booking::getPriceCents), 5000L)
+                .set(field(Booking::getNotes), "notes")
+                .set(field(Booking::getStatus), BookingStatus.PENDING)
+                .set(field(Booking::getStartsAt), null)
+                .set(field(Booking::getEndsAt), null)
+                .create();
+        booking.confirm();
+        when(bookingRepository.findById(id)).thenReturn(Optional.of(booking));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(providerId);
+        when(currentUserProvider.isAdmin(authentication)).thenReturn(false);
+        when(paymentIntentLookupPort.isBookingPayableSettled(id)).thenReturn(false);
+
+        assertThrows(ConflictException.class, () -> service.complete(id, authentication));
+
+        assertEquals(BookingStatus.CONFIRMED, booking.getStatus());
+        verify(eventPublisher, never()).publishEvent(any());
     }
 
     @Test

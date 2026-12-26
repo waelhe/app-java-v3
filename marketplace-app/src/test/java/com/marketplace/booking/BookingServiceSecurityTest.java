@@ -65,6 +65,15 @@ class BookingServiceSecurityTest {
     @MockitoBean
     private org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
 
+    /**
+     * F-003: the booking's payment-proof seam — the eighth constructor
+     * collaborator. Defaulted to settled in the gate's own test below; the
+     * completion test stubs the settled fact, the security cases that never
+     * reach the gate leave the honest default.
+     */
+    @MockitoBean
+    private com.marketplace.shared.api.PaymentIntentLookupPort paymentIntentLookupPort;
+
     @Test
     @WithMockUser(roles = "USER")
     void create_whenNotConsumer_thenAccessDenied() {
@@ -146,6 +155,8 @@ class BookingServiceSecurityTest {
         UUID bookingId = booking.getId();
         when(bookingRepository.findById(bookingId)).thenReturn(Optional.of(booking));
         when(currentUserProvider.getCurrentUserId(any(Authentication.class))).thenReturn(providerId);
+        // F-003: the settled payment fact — the completion gate's open door.
+        when(paymentIntentLookupPort.isBookingPayableSettled(bookingId)).thenReturn(true);
 
         Booking result = bookingService.complete(bookingId, authentication);
 

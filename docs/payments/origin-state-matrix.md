@@ -89,6 +89,7 @@
 
 ### 3.1 BOOKING
 - الإنشاء: `POST /api/v1/payments/intents` (CONSUMER) → فحص CONFIRMED والمشاركة → تجميد العمولة. نمط إعادة المحاولة الوحيد: محاولات متعددة قانونية كتاريخ، واحدة COLLECTIBLE.
+- إتمام الحجز (`complete`) يشترط حقيقة دفع مستقرة من منفذ المدفوعات (`isBookingPayableSettled` — عائلة COLLECTED بمحاولة أحدث ترتيب (createdAt, id))، لا مجرد تأكيد المزوّد؛ الرفض 409 قبل أي كتابة.
 - الإلغاء: `BookingCancelledEvent` → خريطة S12: CREATED→CANCELLED، PROCESSING→FAILED (نجاح متأخر = G7)، SUCCEEDED/PARTIALLY_REFUNDED→استرداد كامل بعقد الاسترداد الواحد، REFUNDED→no-op.
 - النزاع: REFUND_CONSUMER يحترم `refundAmountCents` **لموضوعات BOOKING فقط** (DisputeService).
 
