@@ -2303,9 +2303,24 @@ class FinalCandidateStateTests(unittest.TestCase):
 
         self.assertEqual(shard_check_reads, 2)
         self.assertTrue(blocker_visible)
-        self.assertNotIn(
-            ("pull", 50), calls,
+        late_shard_review_read = max(
+            index for index, call in enumerate(calls)
+            if call == ("reviews", 51)
+        )
+        candidate_pull_reads = [
+            index for index, call in enumerate(calls)
+            if call == ("pull", 50)
+        ]
+        self.assertTrue(candidate_pull_reads, "initial candidate identity must be checked")
+        self.assertLess(
+            max(candidate_pull_reads),
+            late_shard_review_read,
             "a blocker observed after the second shard service check must prevent the final candidate read",
+        )
+        self.assertEqual(
+            calls[-1],
+            ("reviews", 51),
+            "the blocking shard review snapshot must be the last request before rejecting coverage",
         )
 
     def test_candidate_blocking_review_arriving_during_final_shard_reads_is_rejected(self):
