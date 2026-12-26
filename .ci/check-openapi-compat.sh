@@ -3,7 +3,16 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK_DIR="$ROOT_DIR/.ci/openapi-compat"
+WRAPPER_PROPERTIES=".mvn/wrapper/maven-wrapper.properties"
 mkdir -p "$WORK_DIR"
+
+# Retry only transient Maven Central HTTP 429 responses; fail immediately for
+# unrelated build errors. The retry helper is covered by the .ci unit suite.
+source "$ROOT_DIR/maven-central-retry.sh"
+# Release-tag baselines often start with an empty Maven cache. Give only this
+# compatibility build a wider bounded window for HTTP 429; other failures still
+# fail immediately, and callers may explicitly override the attempt count.
+export MAVEN_CENTRAL_429_MAX_ATTEMPTS="${MAVEN_CENTRAL_429_MAX_ATTEMPTS:-5}"
 
 LATEST_TAG="${OPENAPI_BASELINE_TAG:-$(git tag --sort=-creatordate | head -n1)}"
 if [[ -z "$LATEST_TAG" ]]; then
@@ -20,67 +29,74 @@ fi
 
 CURRENT_SHA="$(git rev-parse HEAD)"
 
-generate_spec() {
-  local label="$1"
-  local out_file="$2"
-
-  # `clean` is load-bearing (measured 2026-09-29, content/seed-qudsayya-v1):
-  # the baseline phase does `git checkout <tag>` and rebuilds WITHOUT
-  # touching target/ — Maven's incremental resource copy keeps target/classes
-  # entries for files the checkout DELETES (deletion does not refresh source
-  # mtimes, so the stale classpath copy looks up-to-date). The baseline jar
-  # then ships resources the tag never had. Latent since the tag path was
-  # born: the geo seed ghosted in silently (checksum matched => no-op). The
-  # placeholder-gated content seed turned it into a hard boot failure
-  # (FlywayException: no value provided for placeholder ${seedContent} —
-  # the tag's application.yml does not define it). A clean build guarantees
-  # each phase's jar contains exactly its own tree.
-  # -U also retries artifacts Maven previously cached as missing. The
-  # baseline tag can reference a valid release that a transient Central
-  # response marked absent; without -U, the shared ~/.m2 cache may repeat
-  # that false negative and prevent the compatibility comparison from running.
-  ./mvnw -U -q -pl marketplace-app -am clean package -DskipTests
-  java -jar marketplace-app/target/marketplace-app-*.jar >"$WORK_DIR/${label}.log" 2>&1 &
-  local app_pid=$!
-  trap 'kill $app_pid >/dev/null 2>&1 || true' RETURN
-
-  for _ in $(seq 1 90); do
-    if curl -fsS "http://127.0.0.1:8080/v3/api-docs" -o "$out_file"; then
-      kill $app_pid >/dev/null 2>&1 || true
-      wait $app_pid 2>/dev/null || true
-      trap - RETURN
-      return 0
+# Keep the release-tag baseline in a separate detached worktree. The
+# comparison must never checkout a tag or restore files/index entries in the
+# caller's worktree: a concurrent developer edit must remain untouched.
+BASELINE_WORKTREE="$(mktemp -d "${TMPDIR:-/tmp}/marketplace-openapi-baseline.XXXXXX")"
+# Git prints and stores the physical worktree path. Normalize it before both
+# registration checks and cleanup so a symlinked TMPDIR cannot leave a stale
+# registered worktree behind after a failing post-checkout hook.
+BASELINE_WORKTREE="$(cd "$BASELINE_WORKTREE" && pwd -P)"
+rmdir "$BASELINE_WORKTREE"
+cleanup_baseline_worktree_on_exit() {
+  local exit_code=$?
+  # A post-checkout hook can fail after Git has registered the new worktree.
+  # Registration, not a flag assigned after the command returns, is the source
+  # of truth for cleanup.
+  if git -C "$ROOT_DIR" worktree list --porcelain |
+      grep -Fx -- "worktree $BASELINE_WORKTREE" >/dev/null; then
+    if ! git -C "$ROOT_DIR" worktree remove --force "$BASELINE_WORKTREE"; then
+      echo "Failed to remove isolated OpenAPI baseline worktree: $BASELINE_WORKTREE" >&2
+      if [[ "$exit_code" -eq 0 ]]; then exit_code=1; fi
     fi
-    sleep 2
-  done
+    if ! git -C "$ROOT_DIR" worktree prune; then
+      echo "Failed to prune isolated OpenAPI baseline worktree metadata." >&2
+      if [[ "$exit_code" -eq 0 ]]; then exit_code=1; fi
+    fi
+  fi
+  exit "$exit_code"
+}
+trap cleanup_baseline_worktree_on_exit EXIT
 
-  echo "Failed to fetch /v3/api-docs for $label build"
-  kill $app_pid >/dev/null 2>&1 || true
-  wait $app_pid 2>/dev/null || true
-  exit 1
+generate_spec() {
+  local repo_dir="$1"
+  local label="$2"
+  local out_file="$3"
+
+  (
+    cd "$repo_dir"
+    # `clean` is load-bearing: each jar must contain only resources from its
+    # own tree, never stale target/classes. -U retries cached missing artifacts.
+    run_maven_with_central_429_retry "$WORK_DIR/${label}-maven.log" \
+      ./mvnw -U -q -pl marketplace-app -am clean package -DskipTests
+
+    java -jar marketplace-app/target/marketplace-app-*.jar >"$WORK_DIR/${label}.log" 2>&1 &
+    local app_pid=$!
+    trap "kill \"$app_pid\" >/dev/null 2>&1 || true; wait \"$app_pid\" 2>/dev/null || true" EXIT
+
+    for _ in $(seq 1 90); do
+      if curl -fsS "http://127.0.0.1:8080/v3/api-docs" -o "$out_file"; then
+        return 0
+      fi
+      sleep 2
+    done
+
+    echo "Failed to fetch /v3/api-docs for $label build"
+    return 1
+  )
 }
 
-# Baseline tag FIRST, current SECOND (order is load-bearing — measured
-# 2026-09-29, content/seed-qudsayya-v1): both phases boot against the SAME
-# service-container database. The old order (current, then baseline) made the
-# baseline boot against a history the current build had already migrated to
-# HEAD — v0.1.0's Flyway then failed validation ("Detected applied migration
-# not resolved locally: seed geo qudsaya / seed content qudsayya") on every
-# repeatable seed added after the tag. It only ever passed because stale
-# target/classes ghosts (fixed above) accidentally shipped current resources
-# inside the "baseline" jar. Generating baseline-first on the FRESH database
-# lets the tag migrate its own chain cleanly; the current phase afterwards
-# migrates FORWARD from the tag's state: V1..V31 are frozen files with
-# identical checksums (the never-edit rule + MigrationChecksumGuardTest), and
-# the tag-era R__seed_oauth2_client checksum difference is a pending
-# repeatable, not a validation error — it re-applies as the retired no-op.
-BASELINE_BRANCH="openapi-baseline-$LATEST_TAG"
-git checkout -q "$LATEST_TAG"
-generate_spec "baseline" "$WORK_DIR/baseline-openapi.json"
+env -u GIT_INDEX_FILE git -C "$ROOT_DIR" worktree add --detach "$BASELINE_WORKTREE" "$LATEST_TAG"
+# The baseline tag may pin an older Maven Wrapper distribution not present in
+# setup-java's wrapper cache. Borrow the candidate wrapper only in this worktree.
+git -C "$ROOT_DIR" show "$CURRENT_SHA:$WRAPPER_PROPERTIES" > "$BASELINE_WORKTREE/$WRAPPER_PROPERTIES"
+generate_spec "$BASELINE_WORKTREE" "baseline" "$WORK_DIR/baseline-openapi.json"
 
-cd "$ROOT_DIR"
-git checkout -q "$CURRENT_SHA"
-generate_spec "current" "$WORK_DIR/current-openapi.json"
+git -C "$ROOT_DIR" worktree remove --force "$BASELINE_WORKTREE"
+git -C "$ROOT_DIR" worktree prune
+
+# Build the candidate in the original worktree, which this script never checks out.
+generate_spec "$ROOT_DIR" "current" "$WORK_DIR/current-openapi.json"
 
 # Breaking-change gate: endpoint deletions, schema narrowing, status/media type changes.
 # The tool runs pinned (2.1.7) and exports its OFFICIAL JSON report (--json):
