@@ -107,7 +107,15 @@ server:
   # Production parity (the same trusted TLS-terminating proxy topology): the
   # ForwardedHeaderFilter must run in the sandbox, or every host-sensitive
   # surface (issuer derivation, redirect generation) measures dev behavior.
-  forward-headers-strategy: FRAMEWORK
+  # Boot 4.2 platform wave (2026-12-21): the deprecated
+  # server.forward-headers-strategy migrated to the unified
+  # server.request.header.forwarded.strategy (setting both fails startup);
+  # X-Forwarded-* naming is the deliberate contract — see application-prod.yml
+  # for the full documented rationale.
+  request:
+    header:
+      forwarded:
+        strategy: framework
   tomcat:
     redirect-context-root: false
 

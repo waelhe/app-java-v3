@@ -39,10 +39,18 @@ class StagingProfileConfigTest {
     @Test
     void stagingCarriesTheProductionRuntimePosture() throws Exception {
         // The trusted TLS-terminating proxy topology (the same contract
-        // ForwardHeadersProdConfigTest pins for prod): without FRAMEWORK in
-        // the sandbox, every host-sensitive surface measures dev behavior.
+        // ForwardHeadersProdConfigTest pins for prod): without the framework
+        // strategy in the sandbox, every host-sensitive surface measures dev
+        // behavior. Boot 4.2 platform wave (2026-12-21): the unified key
+        // server.request.header.forwarded.strategy replaces the deprecated
+        // server.forward-headers-strategy (setting both fails startup) —
+        // the pin follows the migration, and the deprecated key must be
+        // absent for the same reason prod asserts it GONE.
+        assertThat(property("application-staging.yml", "server.request.header.forwarded.strategy"))
+                .isEqualTo("framework");
         assertThat(property("application-staging.yml", "server.forward-headers-strategy"))
-                .isEqualTo("FRAMEWORK");
+                .as("the deprecated key must be fully migrated away (setting both fails startup)")
+                .isNull();
         assertThat(property("application-staging.yml", "server.tomcat.redirect-context-root"))
                 .isEqualTo("false");
         assertThat(property("application-staging.yml", "server.shutdown"))
