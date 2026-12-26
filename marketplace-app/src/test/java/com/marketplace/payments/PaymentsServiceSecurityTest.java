@@ -235,7 +235,7 @@ class PaymentsServiceSecurityTest {
         Payment payment = Payment.create(intent.getId(), 1000L);
         payment.markCompleted("ext-1");
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
-        when(paymentIntentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
+        when(paymentIntentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentIntentRepository.save(any(PaymentIntent.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
@@ -254,7 +254,7 @@ class PaymentsServiceSecurityTest {
         Payment payment = Payment.create(intent.getId(), 1000L);
         payment.markCompleted("ext-1");
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
-        when(paymentIntentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
+        when(paymentIntentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentIntentRepository.save(any(PaymentIntent.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 

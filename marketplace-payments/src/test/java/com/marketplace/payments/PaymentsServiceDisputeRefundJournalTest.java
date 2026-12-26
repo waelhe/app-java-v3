@@ -102,7 +102,7 @@ class PaymentsServiceDisputeRefundJournalTest {
             payment.markPartiallyRefunded(refundedSoFar);
             intent.markPartiallyRefunded(refundedSoFar);
         }
-        when(intentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
         return payment;
@@ -191,6 +191,48 @@ class PaymentsServiceDisputeRefundJournalTest {
         verify(pspChannel, never()).createRemoteRefund(anyString(), any(), anyString());
         // and the journal is not re-marked either — the operation is already
         // answered by its EXECUTED record
+        verify(journalRepository, never()).save(any(PaymentRefundOperation.class));
+    }
+
+    /**
+     * F-001 follow-up round 11 (CodeRabbit, the reconciled-dispute Major) —
+     * the reviewer's exact sequence: an executed dispute refund whose books
+     * synced all the way to the payment's REFUNDED terminal (the full refund
+     * executed remotely and landed), then the dispute's retry with the
+     * explicit frozen amount. The round-10 refundability door sat BEFORE the
+     * executed-reconciled answer and rejected the REFUNDED payment at the
+     * door — the dispute could never complete its own resolution. The door
+     * now sits AFTER the answer: the reconciled terminal truth arrives with
+     * no exception, no re-submission, and no journal write.
+     */
+    @Test
+    void aFullyRefundedPaymentStillReceivesTheExecutedDisputeAnswer_TheDoorCannotBlockTheTruth() {
+        UUID disputeId = UUID.randomUUID();
+        PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
+        intent.markProcessing();
+        intent.markSucceeded();
+        intent.markRefunded();
+        intent.assignPspIntentId("pi_remote_full");
+        Payment payment = Payment.create(intent.getId(), 5000L);
+        payment.markCompleted("ch_full");
+        payment.markRefunded(); // 5000/5000 — the books reached the terminal
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
+        when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
+        when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
+        PaymentRefundOperation executed =
+                new PaymentRefundOperation(disputeKey(payment.getId(), disputeId), payment.getId(), 3000L, 0L);
+        executed.markExecuted("re_dispute_full");
+        when(journalRepository.findById(disputeKey(payment.getId(), disputeId)))
+                .thenReturn(Optional.of(executed));
+
+        PaymentsService.RefundedPayment refunded = service().refundPayment(payment.getId(), 3000L,
+                PaymentsService.StableRefundScope.forDispute(disputeId));
+
+        // the reconciled terminal truth answers — the refundability door
+        // never fired, the provider was never called, the journal untouched
+        assertThat(refunded.payment().getStatus()).isEqualTo(PaymentStatus.REFUNDED);
+        assertThat(refunded.payment().getRefundedAmountCents()).isEqualTo(5000L);
+        verify(pspChannel, never()).createRemoteRefund(anyString(), any(), anyString());
         verify(journalRepository, never()).save(any(PaymentRefundOperation.class));
     }
 
@@ -298,5 +340,54 @@ class PaymentsServiceDisputeRefundJournalTest {
         assertThat(operation.getStatus()).describedAs("the provider answer marks EXECUTED")
                 .isEqualTo("EXECUTED");
         assertThat(operation.getRemoteRefundId()).isEqualTo("re_dispute_1");
+    }
+
+    /**
+     * F-001 follow-up round 10 (CodeRabbit, the re-submission Major) — the
+     * journal's flip mechanics, proven through the REAL journal: a
+     * re-submission under a REJECTED key flips the row back to SUBMITTED
+     * (the new attempt's unknown fate must never wear the stale rejection's
+     * free pass — the provider may have deleted the old idempotency record
+     * and would create a FRESH refund), while an EXECUTED row is never
+     * flipped (the executed truth is final and the books predicate governs
+     * it). The REQUIRES_NEW journal call commits the flip BEFORE the
+     * re-submission's provider call — exactly the ordering the service's
+     * InOrder test pins.
+     */
+    @Test
+    void ensureSubmitted_flipsARejectedAttemptBackToSubmittedAndPreservesTheExecutedTruth() {
+        UUID paymentId = UUID.randomUUID();
+        // store-backed findById only: both rows are pre-seeded, and the flip
+        // path never creates a row — so no save stub (strict stubs would flag
+        // an unconsumed one)
+        java.util.Map<String, PaymentRefundOperation> store = new java.util.HashMap<>();
+        when(journalRepository.findById(anyString()))
+                .thenAnswer(inv -> Optional.ofNullable(store.get(inv.getArgument(0, String.class))));
+        PaymentRefundOperationJournal journal = new PaymentRefundOperationJournal(journalRepository);
+
+        // a definitively rejected attempt (round 9's mark)…
+        PaymentRefundOperation rejected = new PaymentRefundOperation("key-flip", paymentId, 400L, 0L);
+        rejected.markRejected();
+        store.put("key-flip", rejected);
+
+        // …re-submitted: the journal flips it back to SUBMITTED — the new
+        // attempt is in flight and its fate is unknown until the provider
+        // answers (a pending or errored re-submission blocks the gate again)
+        PaymentRefundOperation resubmitted = journal.ensureSubmitted("key-flip", paymentId, 400L, 0L);
+        assertThat(resubmitted.getStatus()).describedAs("the re-submission flips REJECTED back to SUBMITTED")
+                .isEqualTo("SUBMITTED");
+        assertThat(resubmitted.getAmountCents()).describedAs("the frozen amount survives the flip")
+                .isEqualTo(400L);
+        assertThat(resubmitted.getBooksAtSubmitCents()).isEqualTo(0L);
+
+        // an EXECUTED row is never flipped — the executed truth is final
+        PaymentRefundOperation executed = new PaymentRefundOperation("key-exec", paymentId, 400L, 0L);
+        executed.markExecuted("re_exec");
+        store.put("key-exec", executed);
+
+        PaymentRefundOperation stillExecuted = journal.ensureSubmitted("key-exec", paymentId, 400L, 0L);
+        assertThat(stillExecuted.getStatus()).describedAs("the executed truth is never flipped")
+                .isEqualTo("EXECUTED");
+        assertThat(stillExecuted.getRemoteRefundId()).isEqualTo("re_exec");
     }
 }

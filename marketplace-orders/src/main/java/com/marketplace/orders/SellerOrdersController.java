@@ -94,7 +94,9 @@ public class SellerOrdersController {
     @PostMapping("/{id}/fulfill")
     @Operation(summary = "Fulfill a confirmed order (merchant)", description = "The merchant's "
             + "completion: CONFIRMED → FULFILLED (terminal) — the stock reservation commits "
-            + "into a real deduction (ADR-0002). Only the order's own seller (or ADMIN); the "
+            + "into a real deduction (ADR-0002). Gated on the captured payment (409 before it; "
+            + "a zero-total order such as an exchange replacement owes nothing and fulfills "
+            + "without a capture). Only the order's own seller (or ADMIN); the "
             + "answer is the machine's new state. A fulfilled order does not reopen.")
     public ResponseEntity<OrderResponses.OrderResponse> fulfill(
             @PathVariable UUID id, Authentication authentication) {
