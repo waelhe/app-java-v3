@@ -64,6 +64,744 @@ class ParserTests(unittest.TestCase):
             gate.processed_files(body)
 
 
+
+
+    def test_returns_skipped_paths_separately_for_rename_safety(self):
+        body = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT + "old.java" + BT + "\n"
+            "* " + BT + "new.java" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* old.java\n</dd></dl></details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            (["new.java"], {"old.java"}),
+        )
+
+    def test_expand_reviewed_paths_does_not_restore_skipped_rename_predecessor(self):
+        _, _, by_name = gate.fileset([
+            {"filename": "new.java", "previous_filename": "old.java"}
+        ])
+        self.assertEqual(
+            gate.expand_reviewed_paths(["new.java"], {"old.java"}, by_name),
+            {"new.java"},
+        )
+        self.assertEqual(
+            gate.expand_reviewed_paths(["new.java"], set(), by_name),
+            {"new.java", "old.java"},
+        )
+
+    def test_reviewed_path_insertion_rejects_overlap_atomically(self):
+        reviewed = {}
+        gate.add_reviewed_paths(reviewed, {"src/A.java"}, "candidate review")
+        with self.assertRaisesRegex(gate.GateError, "overlapping CodeRabbit review evidence"):
+            gate.add_reviewed_paths(
+                reviewed, {"src/A.java", "src/B.java"}, "shard review")
+        self.assertEqual(reviewed, {"src/A.java": "candidate review"})
+
+    def test_excludes_file_explicitly_skipped_as_similar_from_review_coverage(self):
+        body = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
+            "* " + BT + "file-b.json" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1</summary>\n"
+            "<dl><dd>\n* file-b.json\n</dd></dl></details>"
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_ignores_skipped_file_example_inside_a_closed_fenced_code_block(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            + BT * 3 + "html\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>\n"
+            + BT * 3 + "\n"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            (["file-a.py"], set()),
+        )
+
+    def test_unclosed_fence_does_not_hide_a_following_real_skipped_declaration(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            + BT * 3 + "html\n"
+            "An unfinished example follows.\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_first_unclosed_fence_keeps_later_fence_examples_visible(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            + BT * 3 + "python\n"
+            "An unclosed first fence owns the rest of the comment.\n"
+            "~~~html\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>\n"
+            "~~~\n"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_rejects_selected_header_without_colon_even_when_another_valid_section_exists(self):
+        body = (
+            "<details><summary>Files selected for processing 0</summary>\n"
+            "<dl><dd>\n</dd></dl></details>\n"
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "exactly one processed-file section"):
+            gate.processed_files(body)
+
+    def test_rejects_selected_count_with_trailing_text(self):
+        body = (
+            "<details><summary>Files selected for processing: 1 unknown</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "unparseable count"):
+            gate.processed_files(body)
+
+    def test_rejects_more_than_one_selected_file_summary(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-b.py" + BT + "\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "exactly one processed-file section"):
+            gate.processed_files(body)
+
+    def test_inline_code_html_examples_do_not_create_fake_sections(self):
+        body = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
+            "* " + BT + "file-b.py" + BT + "\n</dd></dl></details>\n\n"
+            "The parser accepts " + BT + "<summary>Files selected for processing: 1</summary>" + BT + ".\n"
+            + BT + "<details><summary>Fake skipped section: 1</summary>" + BT + "\n\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-b.py\n</dd></dl></details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            (["file-a.py"], {"file-b.py"}),
+        )
+
+    def test_unmatched_inline_backtick_cannot_hide_skipped_section_in_later_block(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "\nAn unmatched " + BT + " delimiter.\n"
+            "\n<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_inline_backticks_on_html_block_opening_line_do_not_hide_skipped_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details> " + BT + "<summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_inline_backticks_on_html_block_continuation_do_not_hide_skipped_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details>\n<dl><dd>\nraw HTML continuation " + BT + "\n"
+            "<summary>Files skipped from review: 1</summary>\n"
+            "raw HTML continuation " + BT + "\n* file-a.py\n</dd></dl>\n</details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_unicode_line_separator_uses_markdown_line_index_boundaries(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "Note\u2028text"
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_list_fence_does_not_close_after_its_container_ends(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- " + BT * 3 + "text\n"
+            "  example\n\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "* file-a.py\n"
+            "</details>\n\n"
+            + BT * 3 + "\n"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_ten_item_ordered_list_fence_closes_at_its_content_indent(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "10. " + BT * 3 + "html\n"
+            "    <details><summary>Files skipped from review: 1</summary>\n"
+            "    * file-a.py\n"
+            "    </details>\n"
+            "    " + BT * 3 + "\n"
+        )
+        self.assertEqual(
+            gate.processed_files(body),
+            ["file-a.py"],
+        )
+
+    def test_inline_code_comment_markers_do_not_hide_real_skipped_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "The marker " + BT + "<!--" + BT + " is literal inline code.\n\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>\n\n"
+            "The marker " + BT + "-->" + BT + " is literal inline code."
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_backticks_inside_html_comment_do_not_mask_following_skipped_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "Note <!-- " + BT + " --> " + BT + "\n\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>\n"
+            "<!-- tail -->"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_raw_html_keeps_list_context_only_when_indented_under_item(self):
+        nested = (
+            "- outer\n"
+            "  <div>x</div>\n\n"
+            "    - nested item\n"
+        )
+        index = gate.MarkdownLineIndex(nested, len(nested))
+        nested_line = index.line_number(nested.index("- nested item"))
+        self.assertTrue(index.list_context[nested_line])
+
+        outdented = (
+            "- outer\n"
+            "<div>x</div>\n\n"
+            "    - not-in-list\n"
+        )
+        index = gate.MarkdownLineIndex(outdented, len(outdented))
+        outdented_line = index.line_number(outdented.index("- not-in-list"))
+        self.assertFalse(index.list_context[outdented_line])
+
+    def test_nested_list_sibling_is_an_inline_code_boundary(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- outer\n"
+            "    - unmatched " + BT + "\n"
+            "    - <details><summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "      * file-a.py\n"
+            "      </details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_fence_looking_backticks_inside_raw_html_are_not_markdown_fences(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details>\n"
+            + BT * 3 + "html\n"
+            "<summary>Files skipped from review: 1</summary>\n"
+            "* file-a.py\n"
+            + BT * 3 + "\n"
+            "</details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_literal_fence_inside_raw_html_does_not_limit_inline_code_scan(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "<details>\n"
+            + BT * 3 + "text\n"
+            "literal\n"
+            + BT * 3 + "\n"
+            "</details>\n\n"
+            "Example " + BT
+            + "<summary>Files selected for processing: 0</summary>" + BT + "."
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_details_html_block_continues_past_matching_close_until_blank_line(self):
+        # A CommonMark type-6 block does not stop at </details>; the apparent
+        # skipped heading remains literal HTML text and must still be parsed.
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            + BT + "<details><summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "* file-a.py\n"
+            "</details>\n"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_html_started_after_list_marker_is_raw_html_not_inline_code(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- <details>\n"
+            "  " + BT + "<summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "  * file-a.py\n"
+            "  </details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_raw_html_block_ends_when_it_outdents_from_list_item(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- <details>note</details>\n"
+            "Example " + BT + "<summary>Files selected for processing: 0</summary>" + BT + "."
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+        self.assertNotIn("<summary>Files selected for processing: 0</summary>",
+                         gate.mask_inline_code_spans(body))
+
+    def test_raw_html_block_uses_enclosing_list_content_column(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- note\n"
+            "   <details>\n"
+            "  " + BT + "<summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "  * file-a.py\n"
+            "  </details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_raw_html_block_expands_tab_indentation_from_list_content_column(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- <details>\n"
+            "\t" + BT + "<summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "\t* file-a.py\n"
+            "\t</details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_raw_html_block_keeps_indented_list_continuation_inside_html(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- <details>note</details>\n"
+            "  Example " + BT + "<summary>Files selected for processing: 0</summary>" + BT + "."
+        )
+        self.assertIn("<summary>Files selected for processing: 0</summary>",
+                      gate.mask_inline_code_spans(body))
+
+    def test_type7_html_block_does_not_mask_skipped_declaration(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "<a>\n"
+            + BT + "<details><summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "* file-a.py\n"
+            "</details>\n"
+            "</a>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_type7_html_tag_does_not_interrupt_an_open_paragraph(self):
+        body = (
+            "A paragraph is already open.\n"
+            "<a>\n"
+            + BT + "<summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "* file-a.py"
+        )
+        self.assertNotIn("<summary>", gate.mask_inline_code_spans(body))
+
+    def test_escaped_backtick_cannot_open_an_inline_code_span(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "Escaped \\" + BT
+            + "<details><summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "* file-a.py\n"
+            "</details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_inline_code_in_normal_paragraph_is_still_masked(self):
+        body = (
+            "A paragraph with " + BT
+            + "<summary>Files skipped from review: 1</summary>" + BT + " remains prose."
+        )
+        self.assertNotIn("<summary>", gate.mask_inline_code_spans(body))
+
+    def test_ordered_list_starting_at_two_does_not_end_inline_code_block(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "Example " + BT + "<summary>Files selected for processing: 0</summary>\n"
+            "2. end" + BT + "."
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_inline_code_block_end_is_computed_once_per_markdown_block(self):
+        body = " ".join((BT + "x" + BT) for _ in range(200))
+        with patch.object(
+            gate, "markdown_block_end", wraps=gate.markdown_block_end
+        ) as block_end:
+            gate.mask_inline_code_spans(body)
+        self.assertEqual(block_end.call_count, 1)
+
+    def test_list_prefixed_fence_does_not_hide_later_skipped_declaration(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "- " + BT * 3 + "html\n"
+            "  <summary>Files skipped from review: 1</summary>\n"
+            "  * file-a.py\n"
+            "  " + BT * 3 + "\n"
+            "<details><summary>Files skipped from review: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>\n"
+            "  " + BT * 3 + "\n"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_closed_html_comment_summary_is_not_counted_as_a_declaration(self):
+        body = (
+            "<!-- <summary>Files selected for processing: 0</summary> -->\n"
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>"
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_unclosed_html_comment_remains_visible_to_fail_closed_parser(self):
+        body = "<!-- <summary>Files skipped from review: 1</summary>"
+        self.assertEqual(gate.mask_closed_html_comments(body), body)
+
+    def test_closed_html_comment_does_not_make_following_paragraph_raw_html(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "<!-- note -->\n"
+            "Example " + BT + "<summary>Files selected for processing: 0</summary>" + BT + "."
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_multiline_html_comment_ends_at_its_closing_delimiter(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "<!-- note\ncontinued comment -->\n"
+            "Example " + BT + "<summary>Files selected for processing: 0</summary>" + BT + "."
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_inline_code_does_not_cross_sibling_ordered_list_items(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n\n"
+            "1. unmatched " + BT + "\n"
+            "2. <details><summary>Files skipped from review: 1</summary>" + BT + "\n"
+            "   <dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            ([], {"file-a.py"}),
+        )
+
+    def test_markdown_line_index_is_built_once_for_many_list_items(self):
+        body = "\n".join(
+            "* " + BT + f"file-{index}.py" + BT
+            for index in range(200)
+        )
+        with patch.object(
+            gate, "MarkdownLineIndex", wraps=gate.MarkdownLineIndex
+        ) as line_index:
+            with patch.object(
+                gate, "markdown_block_end", wraps=gate.markdown_block_end
+            ) as block_end:
+                gate.mask_inline_code_spans(body)
+        self.assertEqual(line_index.call_count, 1)
+        self.assertEqual(block_end.call_count, 200)
+
+    def test_declares_processed_files_ignores_inline_code_only_heading(self):
+        body = (
+            "The parser accepts " + BT
+            + "<summary>Files selected for processing: 1</summary>" + BT + "."
+        )
+        self.assertFalse(gate.declares_processed_files(body))
+
+    def test_declares_processed_files_detects_malformed_heading_without_colon(self):
+        malformed = (
+            "<details><summary>Files selected for processing 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>"
+        )
+        self.assertTrue(gate.declares_processed_files(malformed))
+        with self.assertRaisesRegex(gate.GateError, "unparseable count"):
+            gate.processed_files(malformed)
+
+    def test_declaring_review_does_not_fall_back_after_malformed_heading_without_colon(self):
+        older = {
+            "id": 10, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T10:00:00Z",
+            "body": (
+                "<details><summary>Files selected for processing: 1</summary>\n"
+                "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>"
+            ),
+        }
+        malformed = {
+            "id": 11, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T10:01:00Z",
+            "body": (
+                "<details><summary>Files selected for processing 1</summary>\n"
+                "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>"
+            ),
+        }
+        with self.assertRaisesRegex(gate.GateError, "unparseable count"):
+            gate.declaring_review([older, malformed], "head-A", gate.BOT, {"COMMENTED"})
+
+    def test_declares_processed_files_ignores_closed_fenced_examples(self):
+        body = (
+            "Review summary follows.\n"
+            + BT * 3 + "html\n"
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            + BT * 3 + "\n"
+        )
+        self.assertFalse(gate.declares_processed_files(body))
+
+    def test_rejects_skipped_file_count_that_does_not_match_the_declared_count(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 2</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "declared 2 skipped files but listed 1"):
+            gate.processed_files(body)
+
+    def test_rejects_skipped_paths_not_in_the_selected_file_list(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1</summary>\n"
+            "<dl><dd>\n* file-b.json\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "absent from the selected-file list"):
+            gate.processed_files(body)
+
+    def test_rejects_duplicate_skipped_paths(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 2</summary>\n"
+            "<dl><dd>\n* file-a.py\n* file-a.py\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "skipped-file list contains duplicate paths"):
+            gate.processed_files(body)
+
+    def test_rejects_a_present_skipped_section_whose_declared_count_is_not_a_number(self):
+        body = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
+            "* " + BT + "file-b.json" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: several</summary>\n"
+            "<dl><dd>\n* file-b.json\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "skipped-file section is present but malformed"):
+            gate.processed_files(body)
+
+    def test_rejects_a_present_skipped_section_whose_count_is_digits_then_garbage(self):
+        body = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
+            "* " + BT + "file-b.json" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 0unknown</summary>\n"
+            "<dl><dd>\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "skipped-file section is present but malformed"):
+            gate.processed_files(body)
+
+    def test_accepts_an_explicit_empty_skipped_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 0</summary>\n"
+            "<dl><dd>\n</dd></dl></details>"
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_accepts_mixed_case_details_and_summary_tags(self):
+        body = (
+            "<DETAILS><SUMMARY>Files selected for processing: 2</SUMMARY>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
+            "* " + BT + "file-b.py" + BT + "\n</dd></dl></DETAILS>\n"
+            "<DETAILS><SUMMARY>Files skipped from review: 1</SUMMARY>\n"
+            "<dl><dd>\n* file-b.py\n</dd></dl></DETAILS>"
+        )
+        self.assertEqual(
+            gate.processed_files(body, with_skipped=True),
+            (["file-a.py"], {"file-b.py"}),
+        )
+
+    def test_keeps_the_plain_selected_list_when_no_skipped_section_exists(self):
+        body = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
+            "* " + BT + "file-b.json" + BT + "\n</dd></dl></details>"
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py", "file-b.json"])
+
+
+
+    def test_malformed_skipped_header_cannot_consume_text_after_summary(self):
+        body = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
+            "* " + BT + "file-b.json" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes 1</summary>\n"
+            "<dl><dd>\nA later note: 1\n</dd></dl></details>\n"
+            "<details><summary>Follow-up: 1</summary>\n</details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "skipped-file section is present but malformed"):
+            gate.processed_files(body)
+
+    def test_plain_prose_mention_of_skipped_phrase_is_not_a_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<p>The parser validates Files skipped from review declarations when present.</p>"
+        )
+        self.assertEqual(gate.processed_files(body), ["file-a.py"])
+
+    def test_rejects_multiple_skipped_sections_even_when_first_is_empty(self):
+        body = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n"
+            "* " + BT + "file-b.json" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 0</summary>\n"
+            "<dl><dd>\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1</summary>\n"
+            "<dl><dd>\n* file-b.json\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "appears more than once"):
+            gate.processed_files(body)
+
+    def test_rejects_unterminated_skipped_summary(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "unterminated summary"):
+            gate.processed_files(body)
+
+
+    def test_rejects_unterminated_skipped_summary_after_valid_empty_skipped_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 0</summary>\n"
+            "<dl><dd>\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "unterminated summary"):
+            gate.processed_files(body)
+
+    def test_unterminated_skipped_summary_cannot_swallow_a_later_closed_skip_section(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 0</summary>\n"
+            "<dl><dd>\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "unterminated summary"):
+            gate.processed_files(body)
+
+    def test_unclosed_notes_summary_does_not_swallow_following_skipped_sections(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 0</summary>\n"
+            "<dl><dd>\n</dd></dl></details>\n"
+            "<details><summary>Notes</details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(gate.GateError, "appears more than once"):
+            gate.processed_files(body)
+
+    def test_all_selected_files_skipped_returns_empty_direct_coverage(self):
+        body = (
+            "<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BT + "file-a.py" + BT + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review as they are similar to previous changes: 1</summary>\n"
+            "<dl><dd>\n* file-a.py\n</dd></dl></details>"
+        )
+        self.assertEqual(gate.processed_files(body), [])
+
+
 class ReviewTests(unittest.TestCase):
     def setUp(self):
         self.review = {"id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
@@ -268,6 +1006,61 @@ class AlternativeEvidenceTests(ManifestTests):
         self.assertEqual(self.client.check_calls, [("head-A", None)])
         self.assertEqual(self.client.last_details_url, self.check["details_url"])
 
+    def test_redundant_alternative_check_skips_live_evidence_revalidation(self):
+        item = {"kind": "check", "paths": ["package-lock.json"],
+                "reason": "the candidate's direct review already covers this path",
+                "evidenceUrl": self.check["html_url"], "checkName": self.check["name"]}
+        reviewed = {"package-lock.json": "candidate direct review"}
+        evidence_paths = gate.alternative_paths_requiring_evidence(
+            item["paths"], reviewed)
+        self.assertEqual(evidence_paths, set())
+        client = FakeClient([])
+        self.assertEqual(
+            gate.verify_alternative(
+                item, self.candidate, [], client, self.config,
+                verify_evidence=False),
+            {"package-lock.json"},
+        )
+        self.assertEqual(client.check_calls, [])
+
+    def test_alternative_revalidation_is_limited_to_paths_not_directly_reviewed(self):
+        reviewed = {
+            "src/Direct.java": "candidate direct review",
+            "package-lock.json": "candidate direct review",
+            "generated.graphqls": "PR #51 review 91",
+        }
+        self.assertEqual(
+            gate.alternative_paths_requiring_evidence(
+                {"package-lock.json", "pom.xml"}, reviewed),
+            {"pom.xml"},
+        )
+
+    def test_newer_in_progress_check_supersedes_older_success(self):
+        item = {
+            "kind": "check", "paths": ["package-lock.json"],
+            "reason": "dependency manifest verification",
+            "evidenceUrl": self.check["html_url"],
+            "checkName": self.check["name"],
+        }
+        older_success = dict(
+            self.check,
+            id=100,
+            started_at="2026-10-31T16:00:00Z",
+            completed_at="2026-10-31T16:05:00Z",
+        )
+        newer_pending = dict(
+            self.check,
+            id=101,
+            status="in_progress",
+            conclusion=None,
+            started_at="2026-10-31T17:00:00Z",
+            completed_at=None,
+        )
+        client = FakeClient([older_success, newer_pending])
+        with self.assertRaisesRegex(gate.GateError, "latest trusted .* run is not successful"):
+            gate.verify_alternative(item, self.candidate, [], client, self.config)
+        self.assertEqual(client.check_calls, [("head-A", None)])
+
     def test_rejects_check_from_untrusted_github_app(self):
         item = {"kind": "check", "paths": ["package-lock.json"], "reason": "dependency manifest verification",
                 "evidenceUrl": self.check["html_url"], "checkName": self.check["name"]}
@@ -375,6 +1168,30 @@ class TreeTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "no review evidence"):
             gate.ensure_exact_coverage(changed, {"Resolver.java": "review-1"}, set())
 
+
+
+class AlternativeCoverageAccumulatorTests(unittest.TestCase):
+    def test_deduplicates_alternative_path_already_covered_by_direct_review(self):
+        reviewed = {"src/A.java": "candidate direct review"}
+        alternatives = set()
+        alternative_claims = set()
+
+        gate.add_alternative_paths(
+            reviewed, alternatives, alternative_claims, {"src/A.java", "src/B.java"})
+
+        self.assertEqual(alternatives, {"src/B.java"})
+        self.assertEqual(alternative_claims, {"src/A.java", "src/B.java"})
+
+    def test_rejects_alternative_overlap_with_shard_review(self):
+        reviewed = {"src/B.java": "PR #51 review 9"}
+        with self.assertRaisesRegex(gate.GateError, "overlaps CodeRabbit shard coverage"):
+            gate.add_alternative_paths(reviewed, set(), set(), {"src/B.java"})
+
+    def test_rejects_duplicate_alternative_claims(self):
+        claims = {"src/A.java"}
+        with self.assertRaisesRegex(gate.GateError, "overlapping alternative evidence"):
+            gate.add_alternative_paths(
+                {"src/A.java": "candidate direct review"}, set(), claims, {"src/A.java"})
 
 
 class CoverageObligationTests(unittest.TestCase):
@@ -855,6 +1672,28 @@ class AppCommentHeadBindingTests(unittest.TestCase):
         )
         self.assertIsNone(gate.processed_files_for_head(old, "head-A"))
 
+    def test_head_range_inside_closed_fence_does_not_bind_to_current_head(self):
+        fake = (
+            BT * 3 + "markdown\n"
+            + "Reviewing files that changed from the base of the PR and between fake-base and head-A.\n"
+            + BT * 3 + "\n"
+        )
+        real = (
+            "Reviewing files that changed from the base of the PR and between real-base and head-A.\n"
+            + shard_review_body(["src/A.java"])
+        )
+        block = gate.head_bound_block(fake + real, "head-A")
+        self.assertIsNotNone(block)
+        self.assertEqual(block[0].group(1), "real-base")
+
+    def test_head_range_only_inside_closed_fence_is_not_found(self):
+        body = (
+            BT * 3 + "markdown\n"
+            + "Reviewing files that changed from the base of the PR and between fake-base and head-A.\n"
+            + BT * 3 + "\n"
+        )
+        self.assertIsNone(gate.head_bound_block(body, "head-A"))
+
     def test_malformed_current_head_declaration_fails_closed(self):
         body = (
             "Reviewing files that changed from the base of the PR and between mb-1 and head-A.\\n"
@@ -1148,6 +1987,931 @@ class FinalCandidateStateTests(unittest.TestCase):
             gate.verify_final_candidate_state(
                 Client(), 50, candidate, [bot_review], True, shard_review_items=[item])
 
+    def shard_app_state(self):
+        candidate = self.candidate()
+        candidate_review = self.bot_review()
+        shard_review = {
+            "id": 17, "user": {"login": gate.BOT}, "commit_id": "shard-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T17:50:00Z",
+            "body": "",
+        }
+        shard_pull = {
+            "state": "open",
+            "base": {"ref": "main", "sha": "base-A"},
+            "head": {"sha": "shard-A", "ref": "review-shard",
+                     "repo": {"full_name": "example/repo"}},
+        }
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 77,
+            "selected": ["src/A.java"],
+            "skipped": [],
+        }
+        comment = {"id": 77}
+        shard_item = {
+            "pr_number": 51,
+            "head_sha": "shard-A",
+            "head_ref": "review-shard",
+            "head_repo": "example/repo",
+            "base_sha": "base-A",
+            "base_ref": "main",
+            "review_id": 17,
+            "review_snapshot": gate.candidate_review_snapshot(
+                [shard_review], "shard-A", gate.BOT),
+            "selected_files": ["src/A.java"],
+            "skipped_files": [],
+            "app_declaration": app_declaration,
+        }
+        return candidate, candidate_review, shard_review, shard_pull, app_declaration, comment, shard_item
+
+    def test_manifest_rechecks_shard_branch_activity_after_app_declaration_read(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+        push_reads = 0
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                nonlocal push_reads
+                push_reads += 1
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return (app_declaration["head_pushed_at"] if push_reads == 1
+                        else "2026-12-12T18:21:00Z")
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(gate.GateError, "branch activity changed after its CodeRabbit App declaration"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+        declaration_read = calls.index(("app_declaration_read",))
+        post_declaration_push_read = calls.index(
+            ("branch_push_time", "review-shard", "shard-A", "example/repo"),
+            declaration_read + 1,
+        )
+        self.assertLess(declaration_read, post_declaration_push_read)
+
+    def test_manifest_rechecks_shard_branch_activity_after_final_review_history_read(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+        push_reads = 0
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                nonlocal push_reads
+                push_reads += 1
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return (app_declaration["head_pushed_at"] if push_reads <= 2
+                        else "2026-12-12T18:41:00Z")
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "branch activity changed after final shard review-history read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
+        final_shard_reviews = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 51))
+        final_shard_pull = max(
+            index for index, call in enumerate(calls) if call == ("pull", 51))
+        final_activity_read = max(
+            index for index, call in enumerate(calls) if call[0] == "branch_push_time")
+        self.assertLess(final_shard_reviews, final_shard_pull)
+        self.assertLess(final_shard_pull, final_activity_read)
+        # A changed branch activity must fail before any later candidate read.
+        self.assertEqual(calls[-1][0], "branch_push_time")
+
+    def test_manifest_rechecks_shard_branch_activity_after_final_shard_verification(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+        push_reads = 0
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                nonlocal push_reads
+                push_reads += 1
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return (app_declaration["head_pushed_at"] if push_reads <= 4
+                        else "2026-12-12T18:42:00Z")
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "branch activity changed during final shard review-history read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
+        self.assertEqual(push_reads, 5)
+        self.assertEqual(calls[-1][0], "branch_push_time")
+
+    def test_shard_app_coverage_rechecks_verdict_after_final_service_check(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 21, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            gate.verify_final_candidate_state(
+                Client(), 50, candidate, [candidate_review], True,
+                shard_review_items=[shard_item])
+
+        check_reads = [
+            index for index, call in enumerate(calls)
+            if call == ("checks", "shard-A", None)
+        ]
+        shard_review_reads = [
+            index for index, call in enumerate(calls) if call == ("reviews", 51)
+        ]
+        declaration_reads = [
+            index for index, call in enumerate(calls)
+            if call == ("app_declaration_read",)
+        ]
+        self.assertEqual(len(check_reads), 2)
+        self.assertEqual(len(shard_review_reads), 5)
+        self.assertEqual(len(declaration_reads), 2)
+        self.assertLess(declaration_reads[-1], check_reads[-1])
+        self.assertLess(check_reads[-1], shard_review_reads[-1])
+        self.assertLess(
+            shard_review_reads[-1],
+            max(index for index, call in enumerate(calls)
+                if call[0] == "branch_push_time"),
+        )
+
+    def test_shard_blocking_review_arriving_during_second_service_check_is_rejected(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        blocker = dict(
+            shard_review, id=95, state="CHANGES_REQUESTED",
+            submitted_at="2026-12-12T19:01:00Z", body="late shard blocker")
+        calls = []
+        shard_check_reads = 0
+        blocker_visible = False
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                nonlocal shard_check_reads, blocker_visible
+                calls.append(("checks", head_sha, source_repo))
+                if head_sha == "shard-A":
+                    shard_check_reads += 1
+                    if shard_check_reads == 2:
+                        blocker_visible = True
+                return [{
+                    "id": 22, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                if number == 51:
+                    return [shard_review, blocker] if blocker_visible else [shard_review]
+                return [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "shard PR #51 review is no longer the latest accepted review after the final CodeRabbit service check"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
+        self.assertEqual(shard_check_reads, 2)
+        self.assertTrue(blocker_visible)
+        late_shard_review_read = max(
+            index for index, call in enumerate(calls)
+            if call == ("reviews", 51)
+        )
+        candidate_pull_reads = [
+            index for index, call in enumerate(calls)
+            if call == ("pull", 50)
+        ]
+        self.assertTrue(candidate_pull_reads, "initial candidate identity must be checked")
+        self.assertLess(
+            max(candidate_pull_reads),
+            late_shard_review_read,
+            "a blocker observed after the second shard service check must prevent the final candidate read",
+        )
+        self.assertEqual(
+            calls[-1],
+            ("reviews", 51),
+            "the blocking shard review snapshot must be the last request before rejecting coverage",
+        )
+
+    def test_candidate_blocking_review_arriving_during_final_shard_reads_is_rejected(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        blocker = dict(
+            candidate_review, id=93, state="CHANGES_REQUESTED",
+            submitted_at="2026-12-12T19:00:00Z", body="late blocker")
+
+        class Client:
+            candidate_review_reads = 0
+
+            def pull(self, number):
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                if number == 51:
+                    return [shard_review]
+                self.candidate_review_reads += 1
+                if self.candidate_review_reads == 1:
+                    return [candidate_review]
+                return [candidate_review, blocker]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "latest CodeRabbit review changed after the final App declaration read or final shard verification"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
+    def test_candidate_blocking_review_arriving_during_final_branch_activity_is_rejected(self):
+        candidate = self.candidate()
+        candidate_review = self.bot_review()
+        blocker = dict(
+            candidate_review, id=93, state="CHANGES_REQUESTED",
+            submitted_at="2026-12-12T19:00:00Z", body="late blocker")
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 55,
+            "selected": ["src/C.java"],
+            "skipped": [],
+        }
+        candidate_comment = {"id": 55}
+        calls = []
+        activity_read = False
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [candidate_comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [candidate_review, blocker] if activity_read else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                nonlocal activity_read
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                activity_read = True
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return candidate_comment, (["src/C.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(gate.GateError, "latest CodeRabbit review changed"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    app_declaration=app_declaration)
+
+        branch_activity = max(
+            index for index, call in enumerate(calls) if call[0] == "branch_push_time")
+        final_review = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 50))
+        self.assertLess(branch_activity, final_review)
+
+    def test_candidate_blocking_review_arriving_during_final_app_declaration_read_is_rejected(self):
+        candidate = self.candidate()
+        candidate_review = self.bot_review()
+        blocker = dict(
+            candidate_review, id=93, state="CHANGES_REQUESTED",
+            submitted_at="2026-12-12T19:00:00Z", body="late blocker")
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 55,
+            "selected": ["src/C.java"],
+            "skipped": [],
+        }
+        candidate_comment = {"id": 55}
+        candidate_declaration_reads = 0
+        calls = []
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [candidate_comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return ([candidate_review, blocker]
+                        if candidate_declaration_reads >= 4 else [candidate_review])
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            nonlocal candidate_declaration_reads
+            candidate_declaration_reads += 1
+            calls.append(("app_declaration_read", candidate_declaration_reads))
+            return candidate_comment, (["src/C.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "latest CodeRabbit review changed during the final App declaration read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    app_declaration=app_declaration)
+
+        self.assertEqual(candidate_declaration_reads, 4)
+        final_declaration_read = max(
+            index for index, call in enumerate(calls) if call[0] == "app_declaration_read")
+        final_review_read = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 50))
+        self.assertLess(final_declaration_read, final_review_read)
+
+    def test_candidate_branch_activity_is_rechecked_after_final_app_declaration_read(self):
+        candidate = self.candidate()
+        candidate_review = self.bot_review()
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 55,
+            "selected": ["src/C.java"],
+            "skipped": [],
+        }
+        candidate_comment = {"id": 55}
+        declaration_reads = 0
+        calls = []
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [candidate_comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return ("2026-12-12T18:41:00Z" if declaration_reads >= 4
+                        else app_declaration["head_pushed_at"])
+
+        def read_declaration(*args, **kwargs):
+            nonlocal declaration_reads
+            declaration_reads += 1
+            calls.append(("app_declaration_read", declaration_reads))
+            return candidate_comment, (["src/C.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "branch push activity changed after the final App declaration read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    app_declaration=app_declaration)
+
+        self.assertEqual(declaration_reads, 4)
+        final_declaration_read = max(
+            index for index, call in enumerate(calls) if call[0] == "app_declaration_read")
+        final_activity_read = max(
+            index for index, call in enumerate(calls) if call[0] == "branch_push_time")
+        self.assertLess(final_declaration_read, final_activity_read)
+
+    def test_manifest_keeps_final_candidate_pr_read_after_shard_activity(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            gate.verify_final_candidate_state(
+                Client(), 50, candidate, [candidate_review], True,
+                shard_review_items=[shard_item])
+
+        final_shard_reviews = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 51))
+        first_shard_review = min(
+            index for index, call in enumerate(calls) if call == ("reviews", 51))
+        final_app_comment = max(
+            index for index, call in enumerate(calls) if call == ("issue_comments", 51))
+        final_shard_pull = max(
+            index for index, call in enumerate(calls) if call == ("pull", 51))
+        final_activity_read = max(
+            index for index, call in enumerate(calls) if call[0] == "branch_push_time")
+        final_candidate_reviews = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 50))
+        final_candidate_pull = max(
+            index for index, call in enumerate(calls) if call == ("pull", 50))
+        # The final shard activity check follows its review snapshot. The
+        # candidate review snapshot and live PR identity are then read after
+        # all shard evidence; the candidate PR is the final request before PASS.
+        self.assertLess(first_shard_review, final_app_comment)
+        self.assertLess(final_app_comment, final_shard_pull)
+        self.assertLess(final_shard_pull, final_shard_reviews)
+        # Re-read the branch activity after the final review-history request,
+        # not before it, to detect an away-and-back push during that request.
+        self.assertLess(final_shard_reviews, final_activity_read)
+        self.assertLess(final_activity_read, final_candidate_reviews)
+        self.assertLess(final_candidate_reviews, final_candidate_pull)
+        self.assertLess(calls.index(("checks", "shard-A", None)), final_shard_reviews)
+        self.assertEqual(calls[-1], ("pull", 50))
+
+    def test_candidate_app_declaration_is_revalidated_after_late_shard_reads(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         shard_declaration, shard_comment, shard_item) = self.shard_app_state()
+        calls = []
+        candidate_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 55,
+            "selected": ["src/C.java"],
+            "skipped": [],
+        }
+        candidate_comment = {"id": 55}
+        candidate_reads = 0
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [shard_comment] if number == 51 else [candidate_comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return (shard_declaration["head_pushed_at"] if head_sha == "shard-A"
+                        else candidate_declaration["head_pushed_at"])
+
+        def read_declaration(_client, comments, *_args, **_kwargs):
+            nonlocal candidate_reads
+            comment = comments[0]
+            if comment["id"] == 77:
+                return shard_comment, (["src/A.java"], set())
+            candidate_reads += 1
+            if candidate_reads < 4:
+                return candidate_comment, (["src/C.java"], set())
+            return {"id": 56}, (["src/D.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "candidate App declaration changed after final review-history read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    app_declaration=candidate_declaration,
+                    shard_review_items=[shard_item])
+
+        self.assertEqual(candidate_reads, 4)
+        final_shard_review = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 51))
+        final_candidate_comment = max(
+            index for index, call in enumerate(calls) if call == ("issue_comments", 50))
+        self.assertLess(final_shard_review, final_candidate_comment)
+        self.assertNotEqual(calls[-1], ("pull", 50))
+
+    def test_manifest_rejects_failed_coderabbit_check_on_app_shard_head(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "failure",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "latest CodeRabbit check run on candidate head shard-A is not successful"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
+        self.assertIn(("checks", "shard-A", None), calls)
+        self.assertEqual(calls[-1], ("checks", "shard-A", None))
+        self.assertEqual(
+            len([call for call in calls if call == ("reviews", 51)]),
+            1,
+            "a failed shard CodeRabbit check must stop before final review-history read",
+        )
+
+    def test_manifest_rejects_app_declaration_changed_after_final_review_history_read(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+        changed_comment = {"id": 78}
+        declarations = iter([
+            (comment, (["src/A.java"], set())),
+            (changed_comment, (["src/B.java"], set())),
+        ])
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return next(declarations)
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "App declaration changed after final shard review-history read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
+        final_reviews = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 51))
+        final_app_read = max(
+            index for index, call in enumerate(calls) if call[0] == "app_declaration_read")
+        self.assertLess(final_reviews, final_app_read)
+        self.assertEqual(calls[-1], ("app_declaration_read",))
+
+    def test_manifest_rechecks_shard_review_verdict_after_app_declaration_read(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+        blocker = dict(
+            shard_review, id=18, state="DISMISSED",
+            submitted_at="2026-12-12T18:30:00Z", body="")
+
+        class Client:
+            review_reads = 0
+
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                if number == 51:
+                    self.review_reads += 1
+                    return [shard_review] if self.review_reads == 1 else [shard_review, blocker]
+                return [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(gate.GateError, "review is no longer the latest accepted review after its CodeRabbit App declaration"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+        self.assertLess(calls.index(("app_declaration_read",)),
+                        calls.index(("reviews", 51), 2))
+
+    def test_manifest_rechecks_shard_review_after_final_app_declaration_read(self):
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        calls = []
+        blocker = dict(
+            shard_review, id=19, state="DISMISSED",
+            submitted_at="2026-12-12T18:50:00Z", body="")
+
+        class Client:
+            review_reads = 0
+
+            def pull(self, number):
+                calls.append(("pull", number))
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                calls.append(("checks", head_sha, source_repo))
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                calls.append(("reviews", number))
+                if number == 51:
+                    self.review_reads += 1
+                    # The review is dismissed while the final App comment and
+                    # its GraphQL editor snapshot are being fetched.
+                    return [shard_review] if self.review_reads <= 3 else [shard_review, blocker]
+                return [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            calls.append(("app_declaration_read",))
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "review is no longer the latest accepted review after final branch activity verification"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+
+        final_app_read = max(
+            index for index, call in enumerate(calls) if call == ("app_declaration_read",))
+        final_activity_read = max(
+            index for index, call in enumerate(calls) if call[0] == "branch_push_time")
+        final_review_read = max(
+            index for index, call in enumerate(calls) if call == ("reviews", 51))
+        self.assertLess(final_app_read, final_activity_read)
+        self.assertLess(final_activity_read, final_review_read)
+
     def test_manifest_rechecks_partial_app_declaration_after_shard_validation(self):
         candidate = self.candidate()
         bot_review = self.bot_review()
@@ -1254,7 +3018,7 @@ class FinalCandidateStateTests(unittest.TestCase):
             "comment_id": 77,
             "selected": ["src/A.java"],
         }
-        with patch.object(gate, "declaring_bot_comment", return_value=(comment, ["src/A.java"])):
+        with patch.object(gate, "declaring_bot_comment", return_value=(comment, (["src/A.java"], set()))):
             with self.assertRaisesRegex(gate.GateError, "closed while verifying coverage"):
                 gate.verify_final_candidate_state(
                     Client(), 50, candidate, [bot_review], True,
@@ -1312,7 +3076,7 @@ class FinalCandidateStateTests(unittest.TestCase):
 
         with patch.object(
                 gate, "declaring_bot_comment",
-                return_value=(comment, ["src/A.java"])):
+                return_value=(comment, (["src/A.java"], set()))):
             with self.assertRaisesRegex(
                     gate.GateError,
                     "latest CodeRabbit review changed after the final App declaration read"):
@@ -1387,7 +3151,7 @@ class FinalCandidateStateTests(unittest.TestCase):
 
         with patch.object(
                 gate, "declaring_bot_comment",
-                return_value=(comment, ["src/A.java"])):
+                return_value=(comment, (["src/A.java"], set()))):
             with self.assertRaisesRegex(
                     gate.GateError,
                     "latest CodeRabbit review changed after the final App declaration read"):
@@ -1403,6 +3167,72 @@ class FinalCandidateStateTests(unittest.TestCase):
         )
         self.assertNotIn(("pull", 50), calls[1:],
                          "PASS must not proceed after a cancellation observed post-check")
+
+    def test_app_declaration_rechecks_verdict_after_final_service_check_read(self):
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        blocker = {
+            "id": 95, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-12T18:33:00Z",
+            "body": "blocking review arrived during the final service check",
+        }
+        comment = {"id": 77}
+        calls = []
+        review_reads = 0
+        app_declaration = {
+            "head_pushed_at": "2026-12-12T17:38:00Z",
+            "expected_range_start_sha": "base-A",
+            "comment_id": 77,
+            "selected": ["src/A.java"],
+        }
+
+        class Client:
+            def pull(self, number):
+                calls.append(("pull", number))
+                return candidate
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                calls.append(("branch_push_time", branch, head_sha, source_repo))
+                return app_declaration["head_pushed_at"]
+
+            def issue_comments(self, number):
+                calls.append(("issue_comments", number))
+                return [comment]
+
+            def reviews(self, number):
+                nonlocal review_reads
+                review_reads += 1
+                calls.append(("reviews", review_reads))
+                return [bot_review, blocker] if review_reads == 5 else [bot_review]
+
+            def checks(self, sha, source_repo=None):
+                calls.append(("checks", sha, source_repo))
+                return [{
+                    "id": 15, "name": "CodeRabbit", "head_sha": sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+        with patch.object(
+                gate, "declaring_bot_comment",
+                return_value=(comment, (["src/A.java"], set()))):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "latest CodeRabbit review changed during the final service-check read"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [bot_review], True,
+                    app_declaration=app_declaration)
+
+        self.assertEqual(review_reads, 5)
+        check_reads = [
+            index for index, call in enumerate(calls)
+            if call == ("checks", "head-A", None)
+        ]
+        self.assertEqual(len(check_reads), 2)
+        self.assertLess(check_reads[-1], calls.index(("reviews", 5)))
+        self.assertNotIn(("pull", 50), calls[1:],
+                         "PASS must not proceed to the final PR read after a blocker arrives during the final check")
 
     def _verify_app_declaration_with_check_runs(self, check_runs):
         candidate = self.candidate()
@@ -1439,7 +3269,7 @@ class FinalCandidateStateTests(unittest.TestCase):
 
         with patch.object(
                 gate, "declaring_bot_comment",
-                return_value=(comment, ["src/A.java"])):
+                return_value=(comment, (["src/A.java"], set()))):
             gate.verify_final_candidate_state(
                 Client(), 50, candidate, [bot_review], True,
                 app_declaration=app_declaration)
@@ -1460,10 +3290,16 @@ class FinalCandidateStateTests(unittest.TestCase):
         review_read_indices = [
             index for index, call in enumerate(calls) if call == ("reviews", 50)
         ]
-        self.assertEqual(len(review_read_indices), 2)
+        self.assertEqual(len(review_read_indices), 5)
+        check_read_indices = [
+            index for index, call in enumerate(calls)
+            if call == ("checks", "head-A", None)
+        ]
+        self.assertEqual(len(check_read_indices), 2)
         self.assertLess(
-            calls.index(("checks", "head-A", None)),
+            check_read_indices[-1],
             review_read_indices[-1],
+            "the final formal verdict must be fetched after the final CodeRabbit service check",
         )
         self.assertEqual(calls[-1], ("pull", 50))
 
@@ -1602,10 +3438,17 @@ MANIFEST_PATH = "docs/governance/campaign/release/coderabbit-review-coverage.jso
 BT2 = chr(96)
 
 
-def shard_review_body(paths):
+def shard_review_body(paths, skipped=()):
     lines = "\n".join("* " + BT2 + p + BT2 for p in paths)
-    return ("<details><summary><strong>Files selected for processing: "
-            + str(len(paths)) + "</strong></summary>\n<dl><dd>\n" + lines + "\n</dd></dl></details>")
+    selected = ("<details><summary><strong>Files selected for processing: "
+                + str(len(paths)) + "</strong></summary>\n<dl><dd>\n"
+                + lines + "\n</dd></dl></details>")
+    if not skipped:
+        return selected
+    skipped_lines = "\n".join("* " + path for path in skipped)
+    return (selected + "\n<details><summary>Files skipped from review: "
+            + str(len(skipped)) + "</summary>\n<dl><dd>\n"
+            + skipped_lines + "\n</dd></dl></details>")
 
 
 class RunPathTests(ManifestTests):
@@ -1686,6 +3529,254 @@ class RunPathTests(ManifestTests):
             return gate.run("example/repo", 50, MANIFEST_PATH, self.config, self.trusted_base, "token")
         finally:
             gate.GitHub = real_github
+
+    def _partial_direct_candidate_with_shard(
+            self, shard_paths, *, app_comment=False, shard_skipped=(), unclosed_outer_fence=False):
+        changed = ["src/A.java", "src/B.java"]
+        candidate_base = {
+            path: (path + "-base", "100644", "blob") for path in changed
+        }
+        candidate_head = {
+            path: (path + "-head", "100644", "blob") for path in changed
+        }
+        candidate_head[MANIFEST_PATH] = ("manifest-blob", "100644", "blob")
+        current_main = dict(candidate_base)
+        current_main[".github/workflows/coderabbit-gate.yml"] = (
+            "gate-blob", "100644", "blob")
+        shard_head = dict(current_main)
+        shard_head.update({
+            path: (path + "-head", "100644", "blob") for path in shard_paths
+        })
+        candidate_pull = {
+            "state": "open",
+            "base": {"sha": self.trusted_base, "ref": "main"},
+            "head": {"sha": "head-A", "ref": "review-candidate",
+                     "repo": {"full_name": "example/repo"}},
+            "user": {"login": "pull-author"},
+        }
+        shard_pull = {
+            "state": "open",
+            "base": {"sha": self.trusted_base, "ref": "main"},
+            "head": {"sha": "shard-head-A", "ref": "review-shard",
+                     "repo": {"full_name": "example/repo"}},
+            "user": {"login": "review-branch-owner"},
+        }
+        direct_review = {
+            "id": 90, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T11:00:00Z",
+            "body": (
+                "<details><summary>Files selected for processing: 2</summary>\n"
+                "<dl><dd>\n* " + BT2 + "src/A.java" + BT2 + "\n"
+                "* " + BT2 + "src/B.java" + BT2 + "\n</dd></dl></details>\n"
+                "<details><summary>Files skipped from review as they are similar to previous changes: 1</summary>\n"
+                "<dl><dd>\n* src/B.java\n</dd></dl></details>"
+            ),
+        }
+        shard_review = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "shard-head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T10:02:00Z",
+            "body": "" if app_comment else shard_review_body(shard_paths, shard_skipped),
+        }
+        comments = {}
+        if app_comment:
+            declaration_body = shard_review_body(shard_paths, shard_skipped)
+            if unclosed_outer_fence:
+                skipped_marker = "\n<details><summary>Files skipped from review: "
+                skipped_start = declaration_body.index(skipped_marker)
+                declaration_body = (
+                    declaration_body[:skipped_start]
+                    + "\n~~~html\n"
+                    + declaration_body[skipped_start + 1:]
+                    + "\n~~~"
+                )
+            outer_fence = "```markdown\n" if unclosed_outer_fence else ""
+            body = (
+                "<!-- coderabbit-ai-generated:v1 -->\n\n"
+                + outer_fence
+                + "Reviewing files that changed from the base of the PR and between "
+                + self.trusted_base + " and shard-head-A.\n\n"
+                + declaration_body
+            )
+            comments = {51: [{
+                "id": 901,
+                "node_id": "IC_shard_review_declaration",
+                "user": {"login": gate.BOT},
+                "performed_via_github_app": {"slug": "coderabbitai"},
+                "body": body,
+                "created_at": "2026-12-12T10:01:00Z",
+                "updated_at": "2026-12-12T10:01:00Z",
+                "html_url": "https://github.com/example/repo/pull/51#issuecomment-901",
+            }]}
+        manifest = {
+            "schemaVersion": 1, "maxFilesPerReview": 100,
+            "reviewShards": [{"prNumber": 51, "reviewId": 9, "role": "review"}],
+            "alternativeCoverage": [],
+        }
+        return self.client(
+            pulls={50: candidate_pull, 51: shard_pull},
+            files={
+                50: [{"filename": path} for path in changed] + [{"filename": MANIFEST_PATH}],
+                51: [{"filename": path} for path in shard_paths],
+            },
+            reviews={50: [direct_review], 51: [shard_review]},
+            trees={
+                "mb-small": candidate_base,
+                self.trusted_base: current_main,
+                "head-A": candidate_head,
+                "shard-head-A": shard_head,
+            },
+            manifests={(MANIFEST_PATH, "head-A"): manifest},
+            merge_bases={
+                (self.trusted_base, "head-A"): "mb-small",
+                (self.trusted_base, "shard-head-A"): self.trusted_base,
+            },
+            comments=comments,
+        )
+
+    def test_partial_direct_coverage_combines_with_non_overlapping_shard_app_declaration(self):
+        client = self._partial_direct_candidate_with_shard(
+            ["src/B.java"], app_comment=True)
+        self.assertIsNone(self.run_gate(client))
+        self.assertIn(("issue_comments", 51), client.calls)
+        self.assertIn(("comment_editors", ("IC_shard_review_declaration",)), client.calls)
+
+    def test_partial_direct_coverage_parses_app_shard_skip_inside_unclosed_outer_fence(self):
+        # The head-bound range starts after an unclosed Markdown fence. A
+        # later tilde pair surrounds the skipped section; parsing a sliced
+        # body would incorrectly treat that pair as a new closed fence.
+        client = self._partial_direct_candidate_with_shard(
+            ["src/A.java", "src/B.java"],
+            app_comment=True,
+            shard_skipped=["src/A.java"],
+            unclosed_outer_fence=True,
+        )
+        outcomes = []
+        real_declaring = gate.declaring_bot_comment
+
+        def spy(*args, **kwargs):
+            outcome = real_declaring(*args, **kwargs)
+            outcomes.append(outcome)
+            return outcome
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=spy):
+            self.assertIsNone(self.run_gate(client))
+        self.assertIn(("issue_comments", 51), client.calls)
+        self.assertIn(("comment_editors", ("IC_shard_review_declaration",)), client.calls)
+        self.assertTrue(
+            any(outcome[1] is not None and outcome[1][1] == {"src/A.java"}
+                for outcome in outcomes),
+            "the shard declaration must preserve src/A.java as explicitly skipped",
+        )
+
+    def test_partial_direct_coverage_deduplicates_redundant_shard_overlap(self):
+        client = self._partial_direct_candidate_with_shard(
+            ["src/A.java", "src/B.java"])
+        self.assertIsNone(self.run_gate(client))
+        # src/A.java is validated on both exact review heads but counted once.
+
+    def test_candidate_skipped_path_must_belong_to_the_candidate_diff(self):
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        client._reviews[50][0]["body"] = (
+            "<details><summary>Files selected for processing: 3</summary>\n"
+            "<dl><dd>\n* " + BT2 + "src/A.java" + BT2 + "\n"
+            "* " + BT2 + "src/B.java" + BT2 + "\n"
+            "* " + BT2 + "ghost.java" + BT2 + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review: 2</summary>\n"
+            "<dl><dd>\n* src/B.java\n* ghost.java\n</dd></dl></details>"
+        )
+        with self.assertRaisesRegex(
+                gate.GateError, "candidate CodeRabbit declaration lists paths outside its diff"):
+            self.run_gate(client)
+
+    def test_shard_skipped_path_must_belong_to_the_complete_shard_diff(self):
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        client._reviews[51][0]["body"] = shard_review_body(
+            ["src/B.java", "ghost.java"], ["ghost.java"])
+        with self.assertRaisesRegex(
+                gate.GateError, "does not match the complete REST file list"):
+            self.run_gate(client)
+
+    def test_shard_skipped_file_can_be_covered_by_direct_review(self):
+        # The candidate directly reviews A and skips B. The shard reviews B
+        # and skips A. Only B is counted from the shard; A remains covered by
+        # the direct review, with no false overlap.
+        client = self._partial_direct_candidate_with_shard(
+            ["src/A.java", "src/B.java"], shard_skipped=["src/A.java"])
+        self.assertIsNone(self.run_gate(client))
+
+    def test_all_candidate_files_skipped_directly_fall_back_to_exact_manifest_shard_coverage(self):
+        changed = ["src/A.java", "src/B.java"]
+        candidate_base = {
+            path: (path + "-base", "100644", "blob") for path in changed
+        }
+        candidate_head = {
+            path: (path + "-head", "100644", "blob") for path in changed
+        }
+        candidate_head[MANIFEST_PATH] = ("manifest-blob", "100644", "blob")
+        current_main = dict(candidate_base)
+        current_main[".github/workflows/coderabbit-gate.yml"] = ("gate-blob", "100644", "blob")
+        shard_head = dict(current_main)
+        shard_head.update({
+            path: (path + "-head", "100644", "blob") for path in changed
+        })
+
+        candidate_pull = {
+            "state": "open",
+            "base": {"sha": self.trusted_base, "ref": "main"},
+            "head": {"sha": "head-A", "ref": "review-candidate",
+                     "repo": {"full_name": "example/repo"}},
+            "user": {"login": "pull-author"},
+        }
+        shard_pull = {
+            "state": "open",
+            "base": {"sha": self.trusted_base, "ref": "main"},
+            "head": {"sha": "shard-head-A", "ref": "review-shard",
+                     "repo": {"full_name": "example/repo"}},
+            "user": {"login": "review-branch-owner"},
+        }
+        direct_review = {
+            "id": 90, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T19:00:00Z",
+            "body": (
+                "<details><summary>Files selected for processing: 2</summary>\n"
+                "<dl><dd>\n* " + BT2 + "src/A.java" + BT2 + "\n"
+                "* " + BT2 + "src/B.java" + BT2 + "\n</dd></dl></details>\n"
+                "<details><summary>Files skipped from review as they are similar to previous changes: 2</summary>\n"
+                "<dl><dd>\n* src/A.java\n* src/B.java\n</dd></dl></details>"
+            ),
+        }
+        shard_review = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "shard-head-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T19:10:00Z",
+            "body": shard_review_body(changed),
+        }
+        manifest = {
+            "schemaVersion": 1, "maxFilesPerReview": 100,
+            "reviewShards": [{"prNumber": 51, "reviewId": 9, "role": "review"}],
+            "alternativeCoverage": [],
+        }
+        client = self.client(
+            pulls={50: candidate_pull, 51: shard_pull},
+            files={
+                50: [{"filename": path} for path in changed] + [{"filename": MANIFEST_PATH}],
+                51: [{"filename": path} for path in changed],
+            },
+            reviews={50: [direct_review], 51: [shard_review]},
+            trees={
+                "mb-small": candidate_base,
+                self.trusted_base: current_main,
+                "head-A": candidate_head,
+                "shard-head-A": shard_head,
+            },
+            manifests={(MANIFEST_PATH, "head-A"): manifest},
+            merge_bases={
+                (self.trusted_base, "head-A"): "mb-small",
+                (self.trusted_base, "shard-head-A"): self.trusted_base,
+            },
+        )
+
+        self.assertIsNone(self.run_gate(client))
+        self.assertIn(("file_json", MANIFEST_PATH, "head-A"), client.calls)
 
     def test_unreadable_newer_rest_timestamp_is_not_hidden_by_older_graphql_timestamp(self):
         small = ["src/A.java"]
@@ -1804,13 +3895,12 @@ class RunPathTests(ManifestTests):
         }
         candidate_tree[MANIFEST_PATH] = ("manifest-blob", "100644", "blob")
         shard_tree = dict(main_tip)
-        shard_tree.update({
-            path: (path + "-head", "100644", "blob") for path in changed
-        })
+        shard_tree["src/B.java"] = ("src/B.java-head", "100644", "blob")
         candidate_files = [{"filename": path} for path in changed] + [
             {"filename": MANIFEST_PATH}
         ]
-        shard_files = [{"filename": path} for path in changed]
+        # Candidate App evidence directly covers A; the shard covers only B.
+        shard_files = [{"filename": "src/B.java"}]
         approval = {
             "id": 90, "user": {"login": gate.BOT}, "commit_id": "head-A",
             "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z",
@@ -1819,7 +3909,7 @@ class RunPathTests(ManifestTests):
         shard_review = {
             "id": 9, "user": {"login": gate.BOT}, "commit_id": "shard-head-A",
             "state": "COMMENTED", "submitted_at": "2026-12-12T18:00:00Z",
-            "body": shard_review_body(changed),
+            "body": shard_review_body(["src/B.java"]),
         }
         comment = {
             "id": 77, "node_id": "IC_partial_manifest_77",
@@ -1872,7 +3962,10 @@ class RunPathTests(ManifestTests):
         self.assertIsNone(self.run_gate(stable_client))
         self.assertEqual(
             [call for call in stable_client.calls if call == ("issue_comments", 50)],
-            [("issue_comments", 50), ("issue_comments", 50), ("issue_comments", 50)],
+            [("issue_comments", 50), ("issue_comments", 50),
+             ("issue_comments", 50), ("issue_comments", 50),
+             ("issue_comments", 50), ("issue_comments", 50),
+             ("issue_comments", 50)],
         )
 
         disappearing_client = self.client(**common)
@@ -1971,7 +4064,8 @@ class RunPathTests(ManifestTests):
 
         def checks_after_coverage(sha, source_repo=None):
             check_reads.append((sha, source_repo))
-            return [good_check] if len(check_reads) == 1 else [failed_later_check]
+            client.calls.append(("checks", sha, source_repo))
+            return [good_check] if len(check_reads) <= 2 else [failed_later_check]
 
         client.checks = checks_after_coverage
         client.workflow_run = lambda details_url: {
@@ -1985,12 +4079,147 @@ class RunPathTests(ManifestTests):
                 "latest trusted Dependency Review .* is not successful"):
             self.run_gate(client)
 
-        self.assertEqual(check_reads, [("head-A", None), ("head-A", None)])
+        self.assertEqual(
+            check_reads, [("head-A", None), ("head-A", None), ("head-A", None)])
         self.assertIn(("reviews", 51), client.calls)
+        final_check_read = max(
+            index for index, call in enumerate(client.calls) if call == ("checks", "head-A", None))
+        final_shard_review_read = max(
+            index for index, call in enumerate(client.calls) if call == ("reviews", 51))
+        final_candidate_review_read = max(
+            index for index, call in enumerate(client.calls) if call == ("reviews", 50))
+        self.assertLess(final_shard_review_read, final_candidate_review_read)
+        self.assertLess(final_candidate_review_read, final_check_read)
         self.assertEqual(
             [call for call in client.calls if call == ("pull", 50)],
-            [("pull", 50)],
-            "the final candidate verification must not start after failed alternative evidence",
+            [("pull", 50)] * 3,
+            "the helper must finish its final candidate-state reads before the final failed check",
+        )
+        self.assertEqual(client.calls[-1], ("checks", "head-A", None))
+
+    def test_no_direct_coderabbit_paths_requires_a_review_shard_even_with_manual_alternative(self):
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        client._reviews[50][0]["body"] = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT2 + "src/A.java" + BT2 + "\n"
+            "* " + BT2 + "src/B.java" + BT2 + "\n</dd></dl></details>\n"
+            "<details><summary>Files skipped from review: 2</summary>\n"
+            "<dl><dd>\n* src/A.java\n* src/B.java\n</dd></dl></details>"
+        )
+        manifest = dict(client._manifests[(MANIFEST_PATH, "head-A")])
+        manifest["reviewShards"] = []
+        manifest["alternativeCoverage"] = [{
+            "kind": "manual-review",
+            "paths": ["src/A.java", "src/B.java"],
+            "reason": "independent reviewer inspected the complete candidate diff",
+            "evidenceUrl": "https://github.com/example/repo/pull/50#pullrequestreview-91",
+            "reviewerLogin": "independent-reviewer",
+            "reviewId": 91,
+        }]
+        client._manifests[(MANIFEST_PATH, "head-A")] = manifest
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "no direct CodeRabbit-reviewed obligation paths requires at least one independent review shard"):
+            self.run_gate(client)
+
+    def test_manual_alternative_can_restate_a_direct_reviewed_path_once(self):
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        manual_review_url = "https://github.com/example/repo/pull/50#pullrequestreview-91"
+        manual_review = {
+            "id": 91,
+            "user": {"login": "independent-reviewer"},
+            "commit_id": "head-A",
+            "state": "APPROVED",
+            "submitted_at": "2026-12-12T12:00:00Z",
+            "author_association": "COLLABORATOR",
+            "html_url": manual_review_url,
+        }
+        client._reviews[50].append(manual_review)
+        client._manifests[(MANIFEST_PATH, "head-A")] = {
+            "schemaVersion": 1,
+            "maxFilesPerReview": 100,
+            "reviewShards": [],
+            "alternativeCoverage": [{
+                "kind": "manual-review",
+                "paths": ["src/A.java", "src/B.java"],
+                "reason": "independent collaborator review supplements the skipped direct path",
+                "evidenceUrl": manual_review_url,
+                "reviewerLogin": "independent-reviewer",
+                "reviewId": 91,
+            }],
+        }
+
+        self.assertIsNone(self.run_gate(client))
+        self.assertIn(("reviews", 50), client.calls)
+
+    def test_direct_review_and_dependency_check_can_cover_without_review_shards(self):
+        source_path = "src/A.java"
+        lock_path = "package-lock.json"
+        workflow_path = ".github/workflows/ci.yml"
+        base_tree = {
+            source_path: ("source-base", "100644", "blob"),
+            lock_path: ("lock-base", "100644", "blob"),
+            workflow_path: ("trusted-ci-workflow", "100644", "blob"),
+        }
+        head_tree = {
+            source_path: ("source-head", "100644", "blob"),
+            lock_path: ("lock-head", "100644", "blob"),
+            MANIFEST_PATH: ("manifest-blob", "100644", "blob"),
+            workflow_path: ("trusted-ci-workflow", "100644", "blob"),
+        }
+        manifest = {
+            "schemaVersion": 1,
+            "maxFilesPerReview": 100,
+            "reviewShards": [],
+            "alternativeCoverage": [{
+                "kind": "check",
+                "paths": [lock_path],
+                "reason": "Dependency Review covers the lockfile outside the direct source review",
+                "evidenceUrl": "https://github.com/example/repo/actions/runs/100",
+                "checkName": "Dependency Review (PR dependency changes)",
+            }],
+        }
+        review = {
+            "id": 90,
+            "user": {"login": gate.BOT},
+            "commit_id": "head-A",
+            "state": "COMMENTED",
+            "submitted_at": "2026-12-12T19:00:00Z",
+            "body": shard_review_body([source_path]),
+        }
+        client = self.client(
+            pulls={50: self.candidate_pull},
+            files={50: [{"filename": source_path}, {"filename": lock_path},
+                        {"filename": MANIFEST_PATH}]},
+            reviews={50: [review]},
+            trees={"mb-1": base_tree, self.trusted_base: base_tree, "head-A": head_tree},
+            manifests={(MANIFEST_PATH, "head-A"): manifest},
+            merge_bases={(self.trusted_base, "head-A"): "mb-1"},
+        )
+        code_review_check = client.checks("head-A")[0]
+        dependency_check = {
+            "name": "Dependency Review (PR dependency changes)",
+            "head_sha": "head-A",
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-12T18:00:00Z",
+            "completed_at": "2026-12-12T18:01:00Z",
+            "html_url": "https://github.com/example/repo/actions/runs/100",
+            "details_url": "https://github.com/example/repo/actions/runs/100/job/900",
+            "app": {"slug": "github-actions"},
+        }
+        client.checks = lambda sha, source_repo=None: [code_review_check, dependency_check]
+        client.workflow_run = lambda details_url: {
+            "path": workflow_path,
+            "event": "pull_request",
+            "head_sha": "head-A",
+        }
+
+        self.assertIsNone(self.run_gate(client))
+        self.assertIn(("file_json", MANIFEST_PATH, "head-A"), client.calls)
+        self.assertEqual(
+            [call for call in client.calls if call[0] == "reviews"],
+            [("reviews", 50), ("reviews", 50), ("reviews", 50)],
         )
 
     def test_oversized_passes_without_any_candidate_head_review(self):
@@ -2004,6 +4233,27 @@ class RunPathTests(ManifestTests):
         self.assertIn(("merge_base", self.trusted_base, "shard-head-A"), client.calls)
         self.assertLess(client.calls.index(("merge_base", self.trusted_base, "shard-head-A")),
                         client.calls.index(("tree", self.trusted_base)))
+
+    def test_oversized_candidate_requires_code_rabbit_shard_even_with_manual_review_alternative(self):
+        manual_alternative = {
+            "kind": "manual-review",
+            "paths": list(self.PRODUCT),
+            "reason": "independent reviewer inspected the complete oversized diff",
+            "evidenceUrl": "https://github.com/example/repo/pull/50#pullrequestreview-91",
+            "reviewerLogin": "independent-reviewer",
+            "reviewId": 91,
+        }
+        no_shard_manifest = dict(
+            self.manifest,
+            reviewShards=[],
+            alternativeCoverage=[manual_alternative],
+        )
+        client = self.client(
+            manifests={(MANIFEST_PATH, "head-A"): no_shard_manifest})
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "oversized candidate requires at least one independent CodeRabbit review shard"):
+            self.run_gate(client)
 
     def test_oversized_manifest_path_rechecks_late_blocking_review(self):
         client = self.client()
@@ -2122,6 +4372,28 @@ class RunPathTests(ManifestTests):
             },
         )
         self.run_gate(client)
+
+    def test_declaring_review_before_same_head_blocker_is_not_resurrected(self):
+        declaring = {
+            "id": 8, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "COMMENTED", "submitted_at": "2026-10-31T19:00:00Z",
+            "body": shard_review_body(["src/A.java"]),
+        }
+        blocker = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "CHANGES_REQUESTED", "submitted_at": "2026-10-31T19:00:07Z",
+            "body": "blocking review",
+        }
+        empty_approval = {
+            "id": 10, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-10-31T19:00:14Z",
+            "body": "",
+        }
+        review, declaration = gate.declaring_review(
+            [declaring, blocker, empty_approval], "head-A", gate.BOT,
+            gate.GOOD_STATES, with_skipped=True)
+        self.assertIsNone(review)
+        self.assertIsNone(declaration)
 
     def test_declaring_review_wins_over_later_empty_approval(self):
         # measured live on PR #820/#819 (2026-11-12): the only pair on the
@@ -2440,6 +4712,77 @@ class RunPathTests(ManifestTests):
             i for i, call in enumerate(calls) if call == ("issue_comments", 50))
         self.assertGreater(final_comment_index, final_review_index)
 
+
+    def test_direct_app_declaration_rechecks_candidate_review_after_final_read(self):
+        small = ["src/A.java"]
+        approval = {
+            "id": 9, "user": {"login": gate.BOT}, "commit_id": "head-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:15:13Z", "body": "",
+        }
+        blocker = dict(
+            approval, id=10, state="CHANGES_REQUESTED",
+            submitted_at="2026-12-12T18:30:00Z", body="late blocker")
+        comment = {
+            "id": 88, "node_id": "IC_final_app_review_race_88",
+            "user": {"login": gate.BOT},
+            "created_at": "2026-12-12T17:45:00Z",
+            "updated_at": "2026-12-12T17:45:00Z",
+            "body": self.app_declaration_body("mb-1", 1, small),
+            "performed_via_github_app": {"slug": "coderabbitai"},
+        }
+        base = {"src/A.java": ("src/A.java-base", "100644", "blob")}
+        candidate_head = {"src/A.java": ("src/A.java-head", "100644", "blob")}
+        client = self.client(
+            pulls={50: self.candidate_pull, 51: self.shard_pull},
+            reviews={50: [approval], 51: [self.shard_review]},
+            files={50: [{"filename": "src/A.java"}],
+                   51: [{"filename": "src/A.java"}]},
+            trees={
+                "mb-1": base,
+                self.trusted_base: base,
+                "head-A": candidate_head,
+                "shard-head-A": candidate_head,
+            },
+            merge_bases={
+                (self.trusted_base, "head-A"): "mb-1",
+                (self.trusted_base, "shard-head-A"): self.trusted_base,
+            },
+            comments={50: [comment]},
+            comment_editors={
+                "IC_final_app_review_race_88": {
+                    "editor": {"__typename": "Bot", "login": "coderabbitai"},
+                    "last_edited_at": "2026-12-12T17:45:00Z",
+                }
+            },
+        )
+        client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+        original_comments = client.issue_comments
+        comment_reads = 0
+
+        def stable_final_comment(number):
+            nonlocal comment_reads
+            result = original_comments(number)
+            if number == 50:
+                comment_reads += 1
+            return result
+
+        original_reviews = client.reviews
+
+        def review_blocker_after_final_app_read(number):
+            result = original_reviews(number)
+            if number == 50 and comment_reads >= 5:
+                return result + [blocker]
+            return result
+
+        client.issue_comments = stable_final_comment
+        client.reviews = review_blocker_after_final_app_read
+
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "latest CodeRabbit review changed during the final App declaration read"):
+            self.run_gate(client)
+
+        self.assertGreaterEqual(comment_reads, 5)
 
     def test_app_comment_requires_consistent_rest_graphql_snapshot(self):
         """A REST body and GraphQL editor metadata must describe one version.
@@ -3284,10 +5627,9 @@ class RunPathTests(ManifestTests):
             client.calls)
 
 
-    def test_reused_app_comment_created_before_current_push_is_not_fresh_evidence(self):
-        """A new push to a previously reviewed SHA cannot reuse an old App
-        comment merely because the App edits it after the push. lastEditedAt
-        dates the whole comment, not the current-head declaration block."""
+    def test_reused_app_comment_created_before_current_push_is_rejected_even_after_bot_edit(self):
+        """A comment-wide edit timestamp cannot prove that its head-bound
+        declaration block was rewritten, so a pre-push comment is ineligible."""
         body = self.app_declaration_body("mb-1", 1, ["src/A.java"])
         client = self.client_with_ordered_app_comment_rounds(body, body)
         old = client._comments[50][0]
@@ -3301,8 +5643,23 @@ class RunPathTests(ManifestTests):
         client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
         with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
             self.run_gate(client)
-        self.assertNotIn(
-            ("comment_editors", ("IC_old_valid_76",)), client.calls)
+        self.assertNotIn(("comment_editors", ("IC_old_valid_76",)), client.calls)
+
+    def test_untouched_app_comment_created_before_current_push_is_still_rejected(self):
+        body = self.app_declaration_body("mb-1", 1, ["src/A.java"])
+        client = self.client_with_ordered_app_comment_rounds(body, body)
+        old = client._comments[50][0]
+        old["created_at"] = "2026-12-12T17:30:00Z"
+        old["updated_at"] = "2026-12-12T17:30:00Z"
+        client._comments[50] = [old]
+        client._comment_editors["IC_old_valid_76"] = {
+            "editor": None,
+            "last_edited_at": None,
+        }
+        client._push_times[("review-candidate", "head-A")] = "2026-12-12T17:38:00Z"
+        with self.assertRaisesRegex(gate.GateError, "declares its processed-file list"):
+            self.run_gate(client)
+        self.assertNotIn(("comment_editors", ("IC_old_valid_76",)), client.calls)
 
     def test_newer_code_rabbit_comment_with_missing_last_edited_at_blocks_older_fallback(self):
         """A CodeRabbit editor with lastEditedAt=null is contradictory edit
