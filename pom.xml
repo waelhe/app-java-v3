@@ -7,7 +7,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.1.2</version>
+        <version>4.2.1</version>
         <relativePath/>
     </parent>
 
@@ -67,8 +67,11 @@
              pairing. Bump BOTH together (core via this property is not
              enough: core comes transitively from modulith-core — an override
              would recreate the mix; upgrade Modulith itself, which re-pins
-             the pair). -->
-        <archunit.version>1.4.2</archunit.version>
+             the pair). 2026-12-20 platform wave: Modulith 2.1.2 → 2.2.0
+             re-pins the pair — spring-modulith-core-2.2.0.pom resolves
+             archunit 1.5.1 (measured from the official artifact, 2026-12-20);
+             the property follows the framework's own pairing. -->
+        <archunit.version>1.5.1</archunit.version>
         <jacoco.version>0.8.15</jacoco.version>
         <!-- CycloneDX aggregate application SBOM; pinned and reviewed as build tooling. -->
         <cyclonedx-maven-plugin.version>2.9.3</cyclonedx-maven-plugin.version>
@@ -110,23 +113,31 @@
         <!-- Netflix DGS Framework (GraphQL target architecture Phase 2, the
              DGS adoption — the corrected plan of PR #585): the single
              GraphQL programming model over its official Spring for GraphQL
-             integration. 12.1.0 is the latest GA measured from Maven
-             Central's maven-metadata.xml (2026-10-16); "DGS 11+ is only
+             integration. 2026-12-20 platform wave: 12.2.0 is the latest GA
+             measured from Maven Central's maven-metadata.xml (2026-12-20);
+             the official release (github.com/netflix/dgs-framework,
+             v12.2.0) states it is "based on Spring Boot 4.2, graphql-java
+             26.+, spring-graphql 2.1" — the exact line this Boot 4.2.1
+             wave moves the parent to; "DGS 11+ is only
              compatible with Spring Boot 4 and above" (the framework's own
              version check, DgsSpringGraphQLEnvironmentPostProcessor) —
-             this project is Boot 4.1.2 (the 4-and-above check still
+             this project is Boot 4.2.1 (the 4-and-above check still
              satisfied). The platform BOM (imported below)
              manages ZERO org.springframework artifacts (measured from
-             graphql-dgs-platform-12.1.0.pom: DGS modules + graphql-java
-             25.0 + java-dataloader 6.0.0 + five non-Spring shared
-             libraries). Measured drift on Boot 4.1.2
-             (spring-boot-dependencies-4.1.2.pom, 2026-10-23): the parent
-             now manages graphql-java.version=25.1 directly (spring-graphql
-             2.0.6) — parent-direct beats the DGS child-import per the
-             measured precedence map, so resolved graphql-java is 25.1
-             while java-dataloader stays 6.0.0 on both sides; 25.1 > 25.0
-             keeps RequireUpperBoundDeps satisfied — a benign one-patch
-             drift, no pin needed. The five shared
+             graphql-dgs-platform-12.2.0.pom: DGS modules + graphql-java
+             26.2 + java-dataloader 6.0.0 + shared libraries) — the
+             graphql-java 26.2 entry is identical to the Boot 4.2.1
+             parent's own management (measured from
+             spring-boot-dependencies-4.2.1.pom), so import precedence has
+             no effect on it; the reactor-core/reactor-test 3.8.0 and
+             context-propagation 1.2.0 entries are the SAME downward
+             collisions the #19a repair pins below already hold (updated to
+             the Boot 4.2.1 line). The previous measurements against
+             graphql-dgs-platform-12.1.0.pom are historical context:
+             Boot 4.1.2 managed graphql-java 25.1 directly
+             (spring-graphql 2.0.6) — parent-direct beat the DGS
+             child-import per the measured precedence map, a benign
+             one-patch drift, no pin needed. The five shared
              libraries are NOT identical to the Boot parent's management,
              and because a child-level BOM import overrides the parent's
              imported BOMs, CI round 1 (run 38827181251) measured the
@@ -150,7 +161,7 @@
              spring-graphql 2.0.0, spring-web 7.0.1, kotlin-stdlib
              2.2.20) resolves to the Boot/house versions the same way —
              the enforcer's convergence rules stay the authority. -->
-        <dgs.version>12.1.0</dgs.version>
+        <dgs.version>12.2.0</dgs.version>
         <!-- GraphQL DGS CodeGen (target architecture §11 Phase 3): the
              community Maven adapter io.github.deweyjose:
              graphqlcodegen-maven-plugin. Netflix publishes its official
@@ -179,14 +190,14 @@
              metadata is the measure). No Boot 4.1.1 management for either. -->
         <bucket4j.version>8.21.0</bucket4j.version>
         <firebase-admin.version>9.11.0</firebase-admin.version>
-        <spring-ai.version>2.0.2</spring-ai.version>
+        <spring-ai.version>2.1.1</spring-ai.version>
         <!-- Community extension: event-sourced, tool-call-safe session history and JDBC repository. -->
         <spring-ai-session.version>0.10.0</spring-ai-session.version>
         <!-- Official community extension for TypeSafe AI System One; opt-in via its profile and separate credential. -->
         <spring-ai-typesafe.version>0.4.0</spring-ai-typesafe.version>
         <!-- Cloud train for the edge BFF (exception #14): single property,
              per-artifact versions stay managed by the BOM below. -->
-        <spring-cloud.version>2025.1.4</spring-cloud.version>
+        <spring-cloud.version>2026.0.1</spring-cloud.version>
         <!-- Test-only: WireMock (exception #15) — managed by NEITHER Boot 4.1.1 BOM
              (verified: no wiremock entry in spring-boot-dependencies-4.1.1.pom)
              NOR Cloud 2025.1.3 BOM (verified absent). Stable 3.x line only
@@ -209,13 +220,30 @@
              the Boot 4.1.1 BOM (verified absent). Stable line only. -->
         <jqwik.version>1.10.2</jqwik.version>
         <git-commit-id.version>10.0.1</git-commit-id.version>
-        <!-- Boot managed versions lag behind transitive dep requirements; 3.2.2 → 3.2.3: CVE-2026-91776 + CVE-2026-91777 on tools.jackson.core:jackson-databind (HIGH, fixed in 3.2.3 — the same trivy gate measurement as the Jackson-2 bump); 3.2.3 → 3.2.4: same-line patch, latest stable of the 3.2.x line (Maven Central maven-metadata.xml, 2026-10-23). Boot 4.1.2 manages jackson-bom 3.1.7 (measured from spring-boot-dependencies-4.1.2.pom) — still below this security pin, override stays. -->
+        <!-- Boot managed versions lag behind transitive dep requirements; 3.2.2 → 3.2.3: CVE-2026-91776 + CVE-2026-91777 on tools.jackson.core:jackson-databind (HIGH, fixed in 3.2.3 — the same trivy gate measurement as the Jackson-2 bump); 3.2.3 → 3.2.4: same-line patch, latest stable of the 3.2.x line (Maven Central maven-metadata.xml, 2026-10-23). Boot 4.1.2 manages jackson-bom 3.1.7 (measured from spring-boot-dependencies-4.1.2.pom) — still below this security pin, override stays. 2026-12-20 platform wave: Boot 4.2.1 manages jackson-bom 3.1.9 (measured from spring-boot-dependencies-4.2.1.pom) — STILL below the pin, and spring-security-oauth2-authorization-server 7.2.1 (Boot 4.2.1's Security line, measured from its POM) requires jackson-databind 3.2.4 exactly — the pin now matches the Security requirement verbatim, override stays. -->
         <jackson.version>3.2.4</jackson.version>
+        <!-- Override REMOVED 2026-12-20 (Boot 4.2.1 platform wave): the
+             removal condition this block used to document has FIRED —
+             "Remove when Boot and DGS BOMs converge on GraphQL Java
+             >= 25.2". Measured from the official artifacts
+             (spring-boot-dependencies-4.2.1.pom and
+             graphql-dgs-platform-12.2.0.pom, 2026-12-20): Boot 4.2.1
+             manages graphql-java 26.2 (spring-graphql 2.1.1) AND the
+             DGS platform BOM 12.2.0 manages the identical 26.2 — both
+             sides of the old conflict now converge ABOVE the security
+             floor (25.2+ shades guava 33.8.0-jre, CVE-2026-102554
+             closed). The house pin returned the artifact to parent
+             management — automatic management only (version-policy §6).
+             The .trivyignore.yaml entry was already removed with #868;
+             the pin follows it out. -->
         <!-- kafka-clients' managed lz4-java lags behind the trivy gate's
              measured CVE: 1.10.1 → 1.11.4 — CVE-2026-106451 on
              at.yawk.lz4:lz4-java (HIGH, fixed in 1.11.4; the container
              gate fails on HIGH/CRITICAL *fixed* findings — the same
-             trivy-gate measurement class as the Jackson bump above). -->
+             trivy-gate measurement class as the Jackson bump above).
+             2026-12-20 platform wave: kafka-clients 4.4.0 (Boot 4.2.1
+             BOM) manages lz4-java 1.11.2 (measured from kafka-clients
+             4.4.0.pom) — still below the pin, override stays. -->
         <lz4-java.version>1.11.4</lz4-java.version>
         <!-- kafka-clients 4.2.1 (Boot 4.1.1 BOM) managed deps lag behind the
              measured native-codec CVEs — the same measurement class as the
@@ -239,9 +267,15 @@
         <snappy-java.version>1.1.10.11</snappy-java.version>
         <zstd-jni.version>1.5.7-22</zstd-jni.version>
         <prometheus-client.version>1.10.0</prometheus-client.version>
-        <!-- Override: commons-logging — spring-session-core 4.1.1 (Boot 4.1.1) requires 1.4.0, Boot 4.1.1 BOM manages 1.3.6 (RequireUpperBoundDeps) -->
-        <commons-logging.version>1.4.0</commons-logging.version>
-        <!-- Override: Jackson-2 BOM — swagger-core-jakarta 2.2.55 (springdoc 3.1.1) requires 2.22.1 (measured from swagger-project-2.2.55.pom, 2026-10-24; the 3.1.0-era 2.2.52 chain required 2.22.0), Boot 4.1.1 managed 2.21.5 (RequireUpperBoundDeps); 2.22.2 → 2.22.3: CVE-2026-91776 (TypeDeserializerBase._findDeserializer()) + CVE-2026-91777 (forward-reference completion for @JsonIdentityInfo object IDs) — both HIGH with fixed versions (trivy scan on main 98e619cd, 2026-09-30T20:26Z; the DB entry landed between the PR-head scan [green, 19:50Z] and main's); 2.22.3 → 2.22.4: same-line patch, latest stable of the 2.22.x line (Maven Central maven-metadata.xml, 2026-10-24 — re-measured with the 3.1.1 bump: 2.22.4 is still the line's latest). Boot 4.1.2 manages jackson-2-bom 2.21.7 (measured) — still below both the requirement and the pin, override stays. -->
+        <!-- Override REMOVED 2026-12-20 (Boot 4.2.1 platform wave): removal
+             condition FIRED — the override existed because spring-session-core
+             4.1.1 required commons-logging 1.4.0 while the Boot 4.1.1 BOM
+             managed 1.3.6 (RequireUpperBoundDeps). Measured from
+             spring-boot-dependencies-4.2.1.pom: Boot 4.2.1 manages
+             commons-logging 1.4.0 itself — parent management and the
+             requirement agree; the redundant property override is removed,
+             automatic management only (version-policy §6). -->
+        <!-- Override: Jackson-2 BOM — swagger-core-jakarta 2.2.55 (springdoc 3.1.1) requires 2.22.1 (measured from swagger-project-2.2.55.pom, 2026-10-24; the 3.1.0-era 2.2.52 chain required 2.22.0), Boot 4.1.1 managed 2.21.5 (RequireUpperBoundDeps); 2.22.2 → 2.22.3: CVE-2026-91776 (TypeDeserializerBase._findDeserializer()) + CVE-2026-91777 (forward-reference completion for @JsonIdentityInfo object IDs) — both HIGH with fixed versions (trivy scan on main 98e619cd, 2026-09-30T20:26Z; the DB entry landed between the PR-head scan [green, 19:50Z] and main's); 2.22.3 → 2.22.4: same-line patch, latest stable of the 2.22.x line (Maven Central maven-metadata.xml, 2026-10-24 — re-measured with the 3.1.1 bump: 2.22.4 is still the line's latest). Boot 4.1.2 manages jackson-2-bom 2.21.7 (measured) — still below both the requirement and the pin, override stays. 2026-12-20 platform wave: Boot 4.2.1 manages jackson-2-bom 2.21.9 (measured from spring-boot-dependencies-4.2.1.pom) — still below both, override stays. -->
         <jackson-2-bom.version>2.22.4</jackson-2-bom.version>
         <!-- Override REMOVED 2026-10-23 (Boot 4.1.2 platform wave): the removal
              condition this block used to document has FIRED — measured from
@@ -304,7 +338,7 @@
             <dependency>
                 <groupId>org.springframework.modulith</groupId>
                 <artifactId>spring-modulith-bom</artifactId>
-                <version>2.1.2</version>
+                <version>2.2.0</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -316,7 +350,12 @@
                  spring.ai.model.chat provider selector).
                  Compatibility evidence (docs.spring.io/spring-ai, v2.0.2):
                  "Spring AI 2.0.x supports Spring Boot 4.0.x and 4.1.x."
-                 (reference/getting-started.html); releases publish to Maven
+                 (reference/getting-started.html); 2026-12-20 platform wave:
+                 measured from docs.spring.io/spring-ai v2.1.1
+                 (reference/get-started/project-setup.html): "Spring AI
+                 2.1.x requires Java 17 or later and Spring Boot 4.2.x" —
+                 the Boot 4.2.1 wave moves the BOM to the 2.1.1 line it
+                 documents; releases publish to Maven
                  Central with no extra repository
                  (reference/getting-started.html#artifact-repositories); the
                  coordinates below are the documented
@@ -368,11 +407,24 @@
                  module (Gateway Server MVC TokenRelay + oauth2-client + shared
                  sessions) serving client-hosting-strategy-plan §4 pattern (1).
                  Compatibility evidence (spring.io/projects/spring-cloud):
-                 "2025.1.x aka Oakwood → 4.0.x, 4.1.x (Starting with 2025.1.2)";
-                 this project is Boot 4.1.1. Coordinates verified against the
-                 official Initializr output for Boot 4.1.1
-                 (start.spring.io → spring-cloud-starter-gateway-server-webmvc,
-                 spring-cloud-dependencies 2025.1.3, measured 2026-09-20).
+                 "2025.1.x aka Oakwood → 4.0.x, 4.1.x (Starting with
+                 2025.1.2)". 2026-12-20 platform wave (Boot 4.2.1): the
+                 Oakwood train does NOT cover Boot 4.2.x (the official
+                 table has no 4.2.x row for 2025.1.x — measured from the
+                 spring.io compatibility matrix, 2026-12-20), so the train
+                 moves to Paddington: the official release announcement
+                 (spring.io/blog 2026-11-20, "Spring Cloud 2026.0.0 (aka
+                 Paddington) Has Been Released") and the official
+                 @springcloud announcement state it is "based on Spring
+                 Boot 4.2"; the BOM itself declares
+                 <spring-boot.version>4.2.1</spring-boot.version>
+                 (measured from spring-cloud-dependencies-2026.0.1.pom,
+                 Maven Central, 2026-12-20) — exactly this project's new
+                 parent version. Coordinates stay the Initializr-verified
+                 spring-cloud-starter-gateway-server-webmvc recipe
+                 (start.spring.io, measured 2026-09-20; the Initializr's
+                 default catalog no longer lists the cloud starters, the
+                 starter coordinates are unchanged on the 2026.0.x train).
                  PRECEDENCE (Maven first-import-wins; measured 2026-09-20):
                  this import sits AFTER resilience4j-bom on purpose — the Cloud
                  train also manages resilience4j artifacts (older line), and the
@@ -433,12 +485,21 @@
                    3.8.0 lost to the tree's 3.8.7 (Boot reactor-bom
                    2025.0.7); pinned back to the Boot line. Boot 4.1.2's
                    reactor-bom 2025.0.8 line is 3.8.8 (measured
-                   2026-10-23) — the pins follow the Boot line.
+                   2026-10-23) — the pins follow the Boot line. 2026-12-20
+                   platform wave: Boot 4.2.1's reactor-bom is 2026.0.1,
+                   line 3.9.1 (measured from reactor-bom-2026.0.1.pom);
+                   the DGS 12.2.0 platform BOM still manages 3.8.0
+                   (measured from graphql-dgs-platform-12.2.0.pom) — the
+                   downward collision persists and the repair pins move
+                   to the new Boot line 3.9.1.
                  - io.micrometer:context-propagation: the BOM's 1.2.0 lost
                    to spring-ai-commons' 1.2.1 (Boot micrometer-bom
                    1.17.1); pinned back to the Boot line. Boot 4.1.2's
                    micrometer-bom 1.17.2 still manages 1.2.1 (measured
-                   2026-10-23) — pin unchanged.
+                   2026-10-23) — pin unchanged. 2026-12-20 platform wave:
+                   Boot 4.2.1's micrometer-bom 1.18.1 still manages 1.2.1
+                   (measured) and the DGS 12.2.0 BOM still carries 1.2.0
+                   — pin unchanged at 1.2.1.
                  Round 2 (run 38828342440) measured two more, one in each
                  direction:
                  - org.jetbrains:annotations: the DGS tree itself carries
@@ -476,12 +537,12 @@
             <dependency>
                 <groupId>io.projectreactor</groupId>
                 <artifactId>reactor-core</artifactId>
-                <version>3.8.8</version>
+                <version>3.9.1</version>
             </dependency>
             <dependency>
                 <groupId>io.projectreactor</groupId>
                 <artifactId>reactor-test</artifactId>
-                <version>3.8.8</version>
+                <version>3.9.1</version>
             </dependency>
             <dependency>
                 <groupId>io.micrometer</groupId>
@@ -584,6 +645,13 @@
                 <artifactId>lz4-java</artifactId>
                 <version>${lz4-java.version}</version>
             </dependency>
+            <!-- Override REMOVED 2026-12-20 (Boot 4.2.1 platform wave): removal
+                 condition FIRED — Boot 4.2.1's BOM manages graphql-java 26.2
+                 (spring-graphql 2.1.1) and the DGS platform BOM 12.2.0 manages
+                 the identical 26.2; both sides converge above the 25.2
+                 security floor. See the properties block for the full
+                 measurement. graphql-java returns to Boot parent management —
+                 automatic management only (version-policy §6). -->
             <!-- Override: snappy-java — kafka-clients 4.2.1 manages 1.1.10.7;
                  three measured CVEs affect "through 1.1.10.8" (fixed in
                  1.1.10.9): see the properties block above for the full CVE
@@ -646,11 +714,16 @@
                  requires 3.16.4 while the Google GenAI SDK tree (okhttp 4.12.0,
                  exception #13) requires 3.6.0 (DependencyConvergence, measured
                  2026-09-17). Pin the max — okio 3.x is binary-compatible
-                 within the major version; the full suite below confirms. -->
+                 within the major version; the full suite below confirms.
+                 2026-12-20 platform wave: Boot 4.2.1's otel line
+                 (spring-boot-starter-opentelemetry 4.2.1 → otel 1.68.0 →
+                 okhttp-jvm 5.5.1) raises the upper bound to 3.18.1 (measured
+                 by RequireUpperBoundDeps on marketplace-app, 2026-12-20) —
+                 the pin follows the new bound. -->
             <dependency>
                 <groupId>com.squareup.okio</groupId>
                 <artifactId>okio-jvm</artifactId>
-                <version>3.16.4</version>
+                <version>3.18.1</version>
             </dependency>
             <!-- Override: antlr4-runtime — Boot/Hibernate require 4.13.2 while
                  spring-ai-template-st 2.0.1 (exception #13) requires 4.13.1
@@ -802,11 +875,17 @@
                  micrometer-tracing-bridge-otel requests 1.41.1 (the
                  2026-10-11 LOCAL JDK 25 reactor measured the enforcer's
                  RequireUpperBoundDeps fail on marketplace-app). The same
-                 #17b discipline: managed at the highest measured version. -->
+                 #17b discipline: managed at the highest measured version.
+                 2026-12-20 platform wave: Boot 4.2.1's micrometer 1.18.1
+                 line raises the bridge's requirement —
+                 micrometer-tracing-bridge-otel 1.8.1 requests semconv
+                 1.45.0 (measured by RequireUpperBoundDeps on
+                 marketplace-app, 2026-12-20); the pin follows the new
+                 upper bound. -->
             <dependency>
                 <groupId>io.opentelemetry.semconv</groupId>
                 <artifactId>opentelemetry-semconv</artifactId>
-                <version>1.41.1</version>
+                <version>1.45.0</version>
             </dependency>
             <dependency>
                 <groupId>com.google.j2objc</groupId>
