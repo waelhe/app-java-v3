@@ -415,6 +415,15 @@ def add_reviewed_paths(reviewed, paths, source):
         reviewed[path] = source
 
 
+def alternative_paths_requiring_evidence(paths, reviewed):
+    """Return alternative paths not already proved by the candidate's direct review."""
+    paths = set(paths)
+    return {
+        path for path in paths
+        if reviewed.get(path) != "candidate direct review"
+    }
+
+
 def add_alternative_paths(reviewed, alternatives, alternative_claims, paths):
     """Count redundant direct-review evidence once, keeping other overlap strict."""
     paths = set(paths)
@@ -2432,10 +2441,13 @@ def validate_alternative_config(config):
              f"trusted rule for {name!r} requires events")
 
 
-def verify_alternative(item, candidate, candidate_reviews, client, alternative_config):
+def verify_alternative(item, candidate, candidate_reviews, client, alternative_config,
+                       verify_evidence=True):
     paths = set(item["paths"])
     head = candidate["head"]["sha"]
     if item["kind"] == "manual-review":
+        if not verify_evidence:
+            return paths
         reviewer = item["reviewerLogin"]
         author = (candidate.get("user") or {}).get("login", "")
         need(reviewer not in {author, BOT}, "manual reviewer must be independent")
@@ -2456,6 +2468,8 @@ def verify_alternative(item, candidate, candidate_reviews, client, alternative_c
         for path in paths:
             need(any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns),
                  f"path {path!r} is outside trusted path patterns for {check_name!r}")
+        if not verify_evidence:
+            return paths
         workflow_path = rule["workflowPath"]
         base_tree = client.tree(candidate["base"]["sha"])
         candidate_head_repo = (candidate.get("head", {}).get("repo") or {}).get("full_name")
@@ -2766,22 +2780,33 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             f"PR #{number_for_shard} review {r['id']}",
         )
 
+    counted_alternative_items = []
     for item in manifest.get("alternativeCoverage", []):
-        paths = verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
+        declared_paths = set(item["paths"])
+        evidence_paths = alternative_paths_requiring_evidence(declared_paths, reviewed)
+        paths = verify_alternative(
+            item, candidate, candidate_reviews, client, alternative_config,
+            verify_evidence=bool(evidence_paths),
+        )
         need(paths <= set(candidate_changes), f"alternative evidence outside candidate: {sorted(paths-set(candidate_changes))}")
         add_alternative_paths(reviewed, alternatives, alternative_claims, paths)
+        if evidence_paths:
+            counted_alternative_items.append(item)
 
     ensure_exact_coverage(obligation, reviewed, alternatives)
 
-    # Alternative check evidence is mutable independently of the PR review
-    # history. Re-read every counted trusted check after shard verification
-    # and immediately before the final candidate review-history read; an
-    # earlier successful Dependency Review must not survive a newer failure.
-    # Manual-review alternatives are revalidated against the final review
-    # snapshot inside verify_final_candidate_state().
-    for item in manifest.get("alternativeCoverage", []):
-        if item.get("kind") == "check":
-            verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
+    # Only alternatives that actually contribute paths are live merge evidence.
+    # A stale or failing redundant check must not veto files already proven by
+    # direct CodeRabbit review; counted checks are revalidated after shard reads.
+    # Counted manual reviews are checked against the final review snapshot below.
+    counted_alternative_checks = [
+        item for item in counted_alternative_items if item.get("kind") == "check"
+    ]
+    counted_manual_reviews = [
+        item for item in counted_alternative_items if item.get("kind") == "manual-review"
+    ]
+    for item in counted_alternative_checks:
+        verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
 
     # The manifest route may follow a partial direct declaration or an
     # oversized diff. Revalidate the live PR and review verdict only after
@@ -2790,15 +2815,14 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         client, number, candidate, candidate_reviews,
         require_head_review=(len(candidate_by_name) <= MAX_FILES),
         app_declaration=app_declaration,
-        manual_review_items=manifest.get("alternativeCoverage", []),
+        manual_review_items=counted_manual_reviews,
         shard_review_items=shard_review_items)
 
     # Check runs can change while the final shard/candidate evidence is being
     # read. Re-fetch every counted trusted check only AFTER that work, then
     # take a fresh candidate activity/review/App-declaration snapshot.
-    for item in manifest.get("alternativeCoverage", []):
-        if item.get("kind") == "check":
-            verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
+    for item in counted_alternative_checks:
+        verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
 
     post_check_pull = client.pull(number)
     need(post_check_pull.get("state") == "open",
@@ -2882,9 +2906,8 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         )
 
     # Revalidate manual-review alternatives against the last review snapshot.
-    for item in manifest.get("alternativeCoverage", []):
-        if item.get("kind") == "manual-review":
-            verify_alternative(item, candidate, final_candidate_reviews, client, alternative_config)
+    for item in counted_manual_reviews:
+        verify_alternative(item, candidate, final_candidate_reviews, client, alternative_config)
 
     # Final candidate identity read follows the last mutable evidence read.
     final_candidate = client.pull(number)
