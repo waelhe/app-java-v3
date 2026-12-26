@@ -1,0 +1,35 @@
+{
+ "schemaVersion": 1,
+ "pullRequest": 874,
+ "status": "merged",
+ "mergedAs": "8b9394d0",
+ "mergedAt": "2026-12-22T16:41:27Z",
+ "change": "Spring Boot platform wave 4.1.2 -> 4.2.1 (parent inheritance; Modulith 2.2.0, DGS 12.2.0, Spring Cloud 2026.0.1 Paddington, Spring AI 2.1.1, ArchUnit 1.5.1)",
+ "governingFiles": [
+  "pom.xml",
+  "docs/governance/version-policy.md",
+  "docs/security/client-hosting-strategy-plan.md",
+  "marketplace-app/src/main/resources/application-prod.yml",
+  "marketplace-app/src/main/resources/application-staging.yml",
+  "marketplace-edge/src/main/resources/application-prod.yml"
+ ],
+ "reviewHistory": {
+  "fullReviewRounds": 14,
+  "finalHead": "a999bb71",
+  "finalDeclaration": "Files selected for processing: 19 (COMMENTED 6464160713 @16:33:37Z) + APPROVED 6464164251 @16:33:48Z",
+  "threadsResolvedTotal": 5,
+  "note": "rounds 11-12 published nothing while two review threads stayed unresolved — resolving the threads immediately released 5 reviews incl. APPROVED (request_changes_workflow documented behavior)"
+ },
+ "invariants": [
+  "A review thread left unresolved blocks publication of the next CodeRabbit review on the same head — check threads BEFORE requesting any review round.",
+  "The coverage verifier accepts the App-comment declaration only when it lists every changed path exactly; the 19/19 declaration matched the REST file list exactly.",
+  "Transient infra failures (Maven Central HTTP 429, kafka container launch) are re-run, not code changes.",
+  "The gate check for a moved-head PR requires re-running the ORIGINAL pull_request_target run (its re-run re-reads the current head and issues a fresh check-run); workflow_dispatch lands its verdict on main's head."
+ ],
+ "operationalGates": "hosting-strategy-plan items 16/17/18/19 + risk-register row — cutover-boundary family; first 4.2.1 production deploy must run the item-16/18 verification through an isolated measurement target (item 19)",
+ "ci": "all six required checks green on a999bb71; two transient infra failures re-run to green; snyk external status failing (3 tests) since 2026-12-22, NOT among the six required checks (ruleset 22305466) — details need snyk credentials",
+ "sourceUrls": [
+  "https://github.com/spring-projects/spring-boot",
+  "https://docs.spring.io/spring-boot/index.html"
+ ]
+}
