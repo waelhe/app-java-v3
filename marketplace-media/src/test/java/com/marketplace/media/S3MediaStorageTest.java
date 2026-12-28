@@ -15,7 +15,9 @@ import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -94,6 +96,21 @@ class S3MediaStorageTest {
 
             assertTrue(url.contains("X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost"),
                     "the signed headers must carry content-length alongside content-type and host: " + url);
+        }
+    }
+
+    @Test
+    void presignUpload_signsTheExactDeclaredContentLengthValue() {
+        try (S3Presigner presigner = realPresigner()) {
+            S3MediaStorage storage = new S3MediaStorage(presigner, client, BUCKET, Duration.ofMinutes(15), neverOpens());
+
+            var signed1024 = storage.presignUploadRequest(
+                    "listings/abc/photo-1024.jpg", "image/jpeg", 1024L);
+            var signed2048 = storage.presignUploadRequest(
+                    "listings/abc/photo-2048.jpg", "image/jpeg", 2048L);
+
+            assertEquals(List.of("1024"), signed1024.signedHeaders().get("content-length"));
+            assertEquals(List.of("2048"), signed2048.signedHeaders().get("content-length"));
         }
     }
 
