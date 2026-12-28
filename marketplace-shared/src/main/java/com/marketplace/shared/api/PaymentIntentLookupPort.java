@@ -49,6 +49,7 @@ public interface PaymentIntentLookupPort {
      */
     boolean isOrderPayableSettledForUpdate(UUID orderId);
 
+    /**
      * F-001 (adversarial review 2026-12-01): the merchant fulfillment
      * edge's PAYMENT PROOF — distinct from {@link #isOrderPayableSettled}.
      * The delivery leg's settled family deliberately includes the refunded
