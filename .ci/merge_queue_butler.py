@@ -355,11 +355,23 @@ def main():
         if r.get("state") == "draft-skip":
             continue
         if can_enable_auto_merge(r):
-            out = enable_auto_merge(node_ids[n])
-            ok = bool(out.get("data", {}).get("enablePullRequestAutoMerge"))
-            actions.append((n, "auto-merge-enable" if ok else
-                            f"auto-merge-fail:{str(out.get('errors'))[:60]}"))
-            r["automerge"] = ok
+            # The enable path re-verifies the approval at EXECUTION time too
+            # (CodeRabbit major — the withdrawn-approval window the merge path
+            # already closes): an auto-merge armed on a stale approval snapshot
+            # would let GitHub complete the merge the moment its checks go
+            # green, with no fresh re-read anywhere left in the chain.
+            fresh = human_approval_summary(
+                n, details[n]["head"]["sha"], details[n]["user"]["login"], cfg
+            )
+            if fresh["approved"] is not True:
+                actions.append((n, "auto-merge-skipped:human-approval-withdrawn"))
+                r["human_approved"] = False
+            else:
+                out = enable_auto_merge(node_ids[n])
+                ok = bool(out.get("data", {}).get("enablePullRequestAutoMerge"))
+                actions.append((n, "auto-merge-enable" if ok else
+                                f"auto-merge-fail:{str(out.get('errors'))[:60]}"))
+                r["automerge"] = ok
         if should_direct_merge(r):
             try:
                 # The merge path itself re-verifies the approval at EXECUTION
