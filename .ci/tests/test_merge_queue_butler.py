@@ -38,6 +38,22 @@ class MergeQueueButlerPolicyTests(unittest.TestCase):
             self.assertFalse(butler.can_enable_auto_merge(row), number)
             self.assertFalse(butler.should_direct_merge(row), number)
 
+    def test_tracking_shard_draft_still_cancels_existing_auto_merge(self):
+        row = self.green_row(806, never_merge=True)
+        row["state"] = "draft-skip"
+        row["draft"] = True
+        row["automerge"] = True
+        self.assertTrue(butler.should_disable_auto_merge(row))
+        self.assertFalse(butler.can_enable_auto_merge(row))
+        self.assertFalse(butler.should_direct_merge(row))
+
+    def test_non_tracking_draft_does_not_cancel_auto_merge_as_policy_action(self):
+        row = self.green_row(862)
+        row["state"] = "draft-skip"
+        row["draft"] = True
+        row["automerge"] = True
+        self.assertFalse(butler.should_disable_auto_merge(row))
+
     def test_release_candidate_is_not_confused_with_tracking_shards(self):
         row = self.green_row(787, never_merge=787 in self.config["never_merge"])
         self.assertFalse(row["never_merge"])
