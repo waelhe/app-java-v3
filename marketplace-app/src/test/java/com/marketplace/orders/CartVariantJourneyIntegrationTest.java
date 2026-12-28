@@ -167,7 +167,9 @@ class CartVariantJourneyIntegrationTest {
         assertThat(suspendShort.statusCode()).as("variant suspend: %s", body(suspendShort)).isEqualTo(200);
 
         String username = "it-cartv-buyer-" + UUID.randomUUID().toString().substring(0, 8);
-        registerUser(username);
+        // F-001: CONSUMER — the buyer must process the payment intent before
+        // the merchant's fulfill edge (the captured-payment gate).
+        registerUser(username, "CONSUMER");
         GateResult gate = loginGate(username, PASSWORD);
         assertThat(getWithBearer("/api/v1/users/me", gate.accessToken()).statusCode())
                 .as("the buyer's /me provisioning sync").isEqualTo(200);
@@ -272,9 +274,32 @@ class CartVariantJourneyIntegrationTest {
         assertThat(objectMapper.readTree(intent.body()).path("amountCents").asLong())
                 .isEqualTo(1249600L);
 
-        // (7) The merchant transitions commit BOTH shelves: the variant
-        // reservations become real deductions, the product-level one too.
+        // (6b) F-001: merchant acceptance is not payment — the money loop
+        // closes BEFORE the shelves commit. The confirm comes FIRST (the
+        // machine's own edge), then the buyer processes the intent and an
+        // administrator captures it — the settlement's COMPLETED event
+        // finds the order already CONFIRMED (the listener's honest no-op) —
+        // and only then does the fulfill edge pass the captured-payment
+        // gate (the old journey fulfilled with no capture at all).
         ordersService.confirm(orderId);
+        UUID intentId = UUID.fromString(
+                objectMapper.readTree(intent.body()).path("paymentIntentId").asString());
+        assertThat(postJson("/api/v1/payments/intents/" + intentId + "/process",
+                gate.accessToken(), "").statusCode())
+                .as("process intent").isEqualTo(200);
+        String adminName = "it-cartv-admin-" + UUID.randomUUID().toString().substring(0, 8);
+        registerUser(adminName, "ADMIN");
+        GateResult adminGate = loginGate(adminName, PASSWORD);
+        assertThat(getWithBearer("/api/v1/users/me", adminGate.accessToken()).statusCode())
+                .as("the admin's /me provisioning sync").isEqualTo(200);
+        assertThat(postJson("/api/v1/payments/intents/" + intentId + "/confirm",
+                adminGate.accessToken(),
+                "{\"externalId\":\"it-cartv-capture-" + intentId + "\"}").statusCode())
+                .as("admin capture").isEqualTo(200);
+
+        // (7) The merchant's terminal transition commits BOTH shelves: the
+        // variant reservations become real deductions, the product-level
+        // one too.
         ordersService.fulfill(orderId);
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT stock_quantity FROM product_variants WHERE id = ?", Integer.class, tallId))
