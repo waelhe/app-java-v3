@@ -146,6 +146,7 @@ class PaymentIntentLookupAdapterTest {
         succeeded.markSucceeded();
         when(repository.findByOrderIdForUpdate(orderId)).thenReturn(Optional.of(succeeded));
         assertTrue(adapter.isOrderPayableSettledForUpdate(orderId));
+    }
 
     // F-001: the merchant fulfillment edge's proof is stricter than the
     // delivery leg's settled family — a refunded payment proves money
