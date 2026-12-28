@@ -130,7 +130,6 @@ class PaymentIntentLookupAdapterTest {
         when(repository.findByOrderId(orderId)).thenReturn(Optional.empty());
         assertFalse(adapter.isOrderPayableSettled(orderId));
     }
-
     @Test
     void isOrderPayableSettledForUpdate_answersTheSettledFamilyThroughTheLockingRead() {
         // F-002 + the CodeRabbit TOCTOU Major: the locked twin of the settled
@@ -146,19 +145,7 @@ class PaymentIntentLookupAdapterTest {
         succeeded.markSucceeded();
         when(repository.findByOrderIdForUpdate(orderId)).thenReturn(Optional.of(succeeded));
         assertTrue(adapter.isOrderPayableSettledForUpdate(orderId));
-    }
 
-    // F-001: the merchant fulfillment edge's proof is stricter than the
-    // delivery leg's settled family — a refunded payment proves money
-    // landed once, not that the buyer's money is captured NOW.
-    @Test
-    void isOrderPaymentCaptured_answersTrueOnlyForTheCurrentSucceededState() {
-        UUID orderId = UUID.randomUUID();
-        PaymentIntent succeeded = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
-        succeeded.markProcessing();
-        succeeded.markSucceeded();
-        when(repository.findByOrderId(orderId)).thenReturn(Optional.of(succeeded));
-        assertTrue(adapter.isOrderPaymentCaptured(orderId));
         PaymentIntent partiallyRefunded = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
         partiallyRefunded.markProcessing();
         partiallyRefunded.markSucceeded();
@@ -179,6 +166,22 @@ class PaymentIntentLookupAdapterTest {
         verify(repository, org.mockito.Mockito.never()).findByOrderId(orderId);
     }
 
+    // F-001: the merchant fulfillment edge's proof is stricter than the
+    // delivery leg's settled family — a refunded payment proves money
+    // landed once, not that the buyer's money is captured NOW.
+    @Test
+    void isOrderPaymentCaptured_answersTrueOnlyForTheCurrentSucceededState() {
+        UUID orderId = UUID.randomUUID();
+        PaymentIntent succeeded = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        succeeded.markProcessing();
+        succeeded.markSucceeded();
+        when(repository.findByOrderId(orderId)).thenReturn(Optional.of(succeeded));
+        assertTrue(adapter.isOrderPaymentCaptured(orderId));
+
+        PaymentIntent partiallyRefunded = new PaymentIntent(UUID.randomUUID(), null, UUID.randomUUID(), 5000L, null);
+        partiallyRefunded.markProcessing();
+        partiallyRefunded.markSucceeded();
+        partiallyRefunded.markPartiallyRefunded(1000L);
         when(repository.findByOrderId(orderId)).thenReturn(Optional.of(partiallyRefunded));
         assertFalse(adapter.isOrderPaymentCaptured(orderId));
 
@@ -361,4 +364,5 @@ class PaymentIntentLookupAdapterTest {
         when(refundOperationRepository.findByPaymentIdIn(java.util.List.of(payment.getId())))
                 .thenReturn(java.util.List.of(rejected, retriedAttemptInFlight));
         assertFalse(adapter.isOrderPaymentCapturedForUpdate(orderId));
-    }}
+    }
+}
