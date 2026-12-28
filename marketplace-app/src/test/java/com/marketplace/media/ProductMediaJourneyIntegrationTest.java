@@ -102,7 +102,7 @@ class ProductMediaJourneyIntegrationTest {
         // copyVerifiedObject verification below — the staging path's
         // anti-forgery gate is the atomic conditional copy (F3), so the
         // outer HEAD stub only fed a call the code no longer makes.
-        when(storage.presignUpload(anyString(), anyString())).thenReturn("https://signed-put");
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://signed-put");
         when(storage.presignDownload(anyString())).thenReturn("https://signed-get");
     }
 

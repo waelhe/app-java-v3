@@ -119,7 +119,10 @@ public class ReviewMediaService {
                 // (greptile W1 r10).
                 sizeBytes, reviewMediaRepository.findMaxPositionByReviewId(reviewId) + 1));
 
-        String uploadUrl = s3.presignUpload(uploadObjectKey, normalizedType);
+        // F-004 unioned with G3's staging design — the review channel's twin:
+        // the declared size rides the signature on the staging key (the
+        // storage itself refuses a PUT of any other length).
+        String uploadUrl = s3.presignUpload(uploadObjectKey, normalizedType, sizeBytes);
         return new ReviewMediaUploadView(asset.getId(), uploadObjectKey, uploadUrl, properties.limits().presignTtl());
     }
 

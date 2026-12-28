@@ -82,7 +82,7 @@ class PostMediaJourneyIntegrationTest {
     void seedTheIdentityAndStorageSeams() {
         when(currentUserProvider.getCurrentUserId(any(Authentication.class))).thenReturn(authorId);
         when(currentUserProvider.isAdmin(any(Authentication.class))).thenReturn(false);
-        when(storage.presignUpload(anyString(), anyString())).thenReturn("https://signed-put");
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://signed-put");
         when(storage.presignDownload(anyString())).thenReturn("https://signed-get");
         // F3 (the full review 2026-11-28): the staging confirm's anti-forgery
         // gate is the atomic conditional copy itself — the journey's failed

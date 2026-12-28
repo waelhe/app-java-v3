@@ -34,6 +34,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -152,7 +153,8 @@ class MediaServiceTest {
         // the unstubbed findMaxPositionByPostId mock answers 0, so the first
         // upload still takes position 1 without a stale count stub.
         when(repository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-        when(storage.presignUpload(any(), eq("image/jpeg"))).thenReturn("https://storage.example/signed-put");
+        when(storage.presignUpload(any(), eq("image/jpeg"), anyLong()))
+                .thenReturn("https://storage.example/signed-put");
 
         var view = service.requestPostUpload(postId, "image/jpeg", 2048L, authentication);
 
@@ -164,7 +166,9 @@ class MediaServiceTest {
         assertTrue(saved.getValue().getObjectKey().startsWith("posts/" + postId + "/"));
         assertEquals(view.objectKey(), saved.getValue().getUploadObjectKey());
         verify(repository).lockPostPositionAllocation(postId.toString());
-        verify(storage).presignUpload(view.objectKey(), "image/jpeg");
+        // F-004 unioned with G3's staging design: the declared size rides the
+        // signature — the verify carries it on the staging key.
+        verify(storage).presignUpload(view.objectKey(), "image/jpeg", 2048L);
         var authorizationOrder = org.mockito.Mockito.inOrder(repository, currentUserProvider);
         authorizationOrder.verify(repository).lockAccountMediaMutation(userId.toString());
         authorizationOrder.verify(currentUserProvider).getCurrentUserId(authentication);
@@ -215,7 +219,7 @@ class MediaServiceTest {
         assertThrows(AccessDeniedException.class,
                 () -> service.requestPostUpload(postId, "image/jpeg", 1024L, authentication));
         verify(repository, never()).save(any());
-        verify(storage, never()).presignUpload(any(), any());
+        verify(storage, never()).presignUpload(any(), any(), anyLong());
     }
 
     /**
@@ -240,7 +244,7 @@ class MediaServiceTest {
         assertThrows(AccessDeniedException.class,
                 () -> service.requestPostUpload(postId, "image/jpeg", 1024L, authentication));
         verify(repository, never()).save(any());
-        verify(storage, never()).presignUpload(any(), any());
+        verify(storage, never()).presignUpload(any(), any(), anyLong());
         // The re-read is real: the port was consulted twice (snapshot + fence).
         verify(postLookupPort, org.mockito.Mockito.times(2)).getPostInfo(postId);
     }
@@ -419,7 +423,7 @@ class MediaServiceTest {
 
         assertThrows(BadRequestException.class,
                 () -> service.requestUpload(listingId, "video/mp4", 1024L, authentication));
-        verify(storage, never()).presignUpload(any(), any());
+        verify(storage, never()).presignUpload(any(), any(), anyLong());
     }
 
     /**
@@ -432,7 +436,7 @@ class MediaServiceTest {
 
         assertThrows(BadRequestException.class,
                 () -> service.requestUpload(listingId, "image/jpeg", 10_485_761L, authentication));
-        verify(storage, never()).presignUpload(any(), any());
+        verify(storage, never()).presignUpload(any(), any(), anyLong());
     }
 
     /**
@@ -463,7 +467,8 @@ class MediaServiceTest {
         // Greptile W1 r10 (adopted): max-based allocation — same as the post
         // twin above, no stale count stub.
         when(repository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-        when(storage.presignUpload(any(), eq("image/jpeg"))).thenReturn("https://storage.example/signed-put");
+        when(storage.presignUpload(any(), eq("image/jpeg"), anyLong()))
+                .thenReturn("https://storage.example/signed-put");
 
         var view = service.requestUpload(listingId, "IMAGE/JPEG", 2048L, authentication);
 
@@ -474,9 +479,13 @@ class MediaServiceTest {
         assertTrue(view.objectKey().startsWith("media-upload-staging/"));
         var saved = org.mockito.ArgumentCaptor.forClass(MediaAsset.class);
         verify(repository).save(saved.capture());
+        // server-generated key: listings/{listingId}/{uuid}.jpg — extension from the normalized type
         assertTrue(saved.getValue().getObjectKey().startsWith("listings/" + listingId + "/"));
+        assertEquals("jpg", saved.getValue().getObjectKey().split("/")[2].split("\\.")[1]);
         assertEquals(view.objectKey(), saved.getValue().getUploadObjectKey());
-        verify(storage).presignUpload(view.objectKey(), "image/jpeg");
+        // F-004 unioned with G3's staging design: the declared size rides the
+        // signature — the verify carries it on the staging key.
+        verify(storage).presignUpload(view.objectKey(), "image/jpeg", 2048L);
         var authorizationOrder = org.mockito.Mockito.inOrder(repository, currentUserProvider);
         authorizationOrder.verify(repository).lockAccountMediaMutation(providerId.toString());
         authorizationOrder.verify(currentUserProvider).getCurrentUserId(authentication);
