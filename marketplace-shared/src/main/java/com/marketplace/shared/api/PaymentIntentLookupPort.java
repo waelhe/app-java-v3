@@ -51,7 +51,8 @@ public interface PaymentIntentLookupPort {
      */
     Optional<PaymentIntentDetails> findCurrentByOrderId(UUID orderId);
 
-    * F-001 (adversarial review 2026-12-01): the merchant fulfillment
+    /**
+     * F-001 (adversarial review 2026-12-01): the merchant fulfillment
      * edge's PAYMENT PROOF — distinct from {@link #isOrderPayableSettled}.
      * The delivery leg's settled family deliberately includes the refunded
      * states (the money landed at least once), but a seller's completion
