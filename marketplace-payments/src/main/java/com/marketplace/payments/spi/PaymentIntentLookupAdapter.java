@@ -83,6 +83,7 @@ public class PaymentIntentLookupAdapter implements PaymentIntentLookupPort {
                 .findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
                         bookingId, com.marketplace.payments.PaymentIntentStatus.COLLECTED)
                 .isPresent();
+    }
 
     @Override
     public boolean isOrderPaymentCaptured(UUID orderId) {
