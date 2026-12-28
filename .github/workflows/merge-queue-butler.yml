@@ -1,0 +1,68 @@
+name: Merge Queue Butler
+
+# The automatic merge-problem solver (owner directive 2026-12-28: "solve merge
+# problems automatically — system improvement, not governance-by-hand").
+# Full rationale and mechanism references:
+# docs/governance/automation/merge-queue-butler.md
+#
+# Documented mechanisms only:
+# - GitHub auto-merge (enablePullRequestAutoMerge) — GitHub itself merges when
+#   every required check passes and review threads are resolved. The branch
+#   ruleset (22305466) stays sovereign; this workflow cannot bypass it.
+# - PUT /repos/{owner}/{repo}/pulls/{n}/update-branch ("Update a pull request branch").
+# - POST /repos/{owner}/{repo}/actions/runs/{id}/rerun-failed and .../rerun.
+# - CodeRabbit auto-review on synchronize (.coderabbit.yaml auto_review) and the
+#   documented "@coderabbitai review" command for stale heads.
+#
+# Queue discipline: ONE review-consuming action per cycle, never while any
+# CodeRabbit review is in flight (serial vendor quota), never while the target
+# PR's own checks are still running. Draft/dirty/held PRs are reported only.
+#
+# BUTLER_TOKEN (optional repo secret, user-scoped PAT): makes update-branch
+# pushes fire the full natural event chain (pull_request CI + pull_request_target
+# gate + CodeRabbit review). Without it, GITHUB_TOKEN mode dispatches the four
+# CI workflows directly (documented exception: workflow_dispatch CAN be
+# triggered by GITHUB_TOKEN) and reports the gate gap for moved heads.
+
+on:
+  schedule:
+    # Every 20 minutes — measured vendor serial-review window is 45-75 min per
+    # round, so a 20-min sweep keeps the queue saturated without flooding it.
+    - cron: '7,27,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      note:
+        description: "Optional note for this manual run"
+        required: false
+
+permissions:
+  contents: write        # update-branch pushes, squash merges, checkout
+  pull-requests: write  # auto-merge enablement, review re-request comments
+  actions: write        # rerun-failed / rerun of gate runs
+  checks: read         # reading check runs on PR heads
+
+concurrency:
+  group: merge-queue-butler
+  cancel-in-progress: false
+
+jobs:
+  butler:
+    name: Merge queue butler cycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout butler script from the run's ref (main when scheduled)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run the merge queue butler cycle
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BUTLER_TOKEN: ${{ secrets.BUTLER_TOKEN }}
+        run: python .ci/merge_queue_butler.py

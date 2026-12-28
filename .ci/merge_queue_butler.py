@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Merge queue butler — the automatic merge-problem solver for this repository.
+
+Authority chain (official GitHub docs only, no invented mechanisms):
+- Auto-merge: "Automatically merging a pull request" — GitHub merges the PR
+  itself once every required status check passes and required review-thread
+  resolution is satisfied. The branch ruleset stays fully sovereign; the
+  butler can never merge around it (GitHub rejects with 403).
+- Update a pull request branch: PUT /repos/{owner}/{repo}/pulls/{n}/update-branch
+  ("Update a pull request branch", REST API) — keeps stale heads current.
+- Re-running failed jobs: POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed
+  and POST .../runs/{run_id}/rerun ("Re-run a workflow").
+- workflow_dispatch: POST /repos/{owner}/{repo}/actions/workflows/{id}/dispatches
+  (GITHUB_TOKEN CAN trigger workflow_dispatch — documented exception).
+- CodeRabbit: reviews fire automatically on each synchronize (repo
+  .coderabbit.yaml: auto_review.enabled, auto_pause_after_reviewed_commits: 0);
+  "@coderabbitai review" is the documented re-request command for a stale head.
+
+Queue discipline (protects the vendor's serial review quota):
+- At most ONE review-consuming action (branch update / review re-request)
+  per cycle, and only when no CodeRabbit review is in flight anywhere.
+- Never while the target PR's own checks are still running.
+- Draft PRs, conflict-dirty PRs, and configured holds are reported, not touched.
+
+The butler NEVER: approves reviews, resolves threads, forges check-runs, or
+merges a PR whose required checks/threads are not already green (and GitHub
+enforces the ruleset server-side on every merge anyway).
+
+Exit code: 0 always (a queue report, not a gate). Failures are logged per-item.
+"""
+import json
+import os
+import urllib.error
+import urllib.request
+
+API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+REPO_PATH = os.environ.get("GITHUB_REPOSITORY", "waelhe/app-java-v3")
+GQL = "https://api.github.com/graphql"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # repo root
+
+REQUIRED_CHECKS = [
+    "Build & Test (JDK 25)",
+    "Full Integration Test (JDK 25)",
+    "CodeQL Analyze (Java 25)",
+    "Container Image Scan (Docker)",
+    "CodeRabbit",
+    "CodeRabbit Gate",
+]
+
+# Identity note: BUTLER_TOKEN (a user-scoped PAT secret, when configured) makes the
+# update-branch pushes fire the full natural event chain (pull_request CI +
+# pull_request_target gate + CodeRabbit app review). With GITHUB_TOKEN only, the
+# documented event suppression applies (docs.github.com/actions/using-workflows/
+# triggering-a-workflow: GITHUB_TOKEN events do not create workflow runs except
+# workflow_dispatch/repository_dispatch), so the butler dispatches the four CI
+# workflows directly and reports the CodeRabbit-Gate gap for that head.
+BUTLER_TOKEN = os.environ.get("BUTLER_TOKEN") or ""
+TOKEN = BUTLER_TOKEN if BUTLER_TOKEN else os.environ.get("GITHUB_TOKEN", "")
+
+CI_WORKFLOWS = ["ci.yml", "integration-test.yml", "codeql.yml", "container-scan.yml"]
+
+
+def call(url, method="GET", payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": f"token {TOKEN}",
+        "User-Agent": "merge-queue-butler",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json"})
+    with urllib.request.urlopen(req) as r:
+        body = r.read()
+        return json.loads(body) if body else {}
+
+
+def gql(query, variables=None):
+    req = urllib.request.Request(GQL,
+        data=json.dumps({"query": query, "variables": variables or {}}).encode(),
+        headers={"Authorization": f"bearer {TOKEN}",
+                 "Content-Type": "application/json",
+                 "User-Agent": "merge-queue-butler"})
+    with urllib.request.urlopen(req) as r:
+        return json.load(r)
+
+
+def load_config():
+    path = os.path.join(ROOT, ".ci", "merge_queue_butler.json")
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"hold": [], "order": "lifo", "max_reruns": 3, "comment_reviews": True}
+
+
+def unresolved_threads(number):
+    q = ("query($n:Int!){repository(owner:\"waelhe\",name:\"app-java-v3\"){pullRequest(number:$n)"
+         "{reviewThreads(first:100){nodes{isResolved isOutdated}}}}}")
+    try:
+        nodes = gql(q, {"n": number})["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+        return [t for t in nodes if not t.get("isResolved")]
+    except Exception:
+        return None
+
+
+def enable_auto_merge(node_id):
+    m = ("mutation($id:ID!){enablePullRequestAutoMerge(input:{pullRequestId:$id, mergeMethod:SQUASH})"
+         "{pullRequest{number autoMergeRequest{enabledAt mergeMethod}}}}")
+    return gql(m, {"id": node_id})
+
+
+def summarize(text):
+    target = os.environ.get("GITHUB_STEP_SUMMARY")
+    if target:
+        with open(target, "a") as f:
+            f.write(text + "\n")
+
+
+def run_id_from_check(check):
+    url = check.get("details_url") or ""
+    if "/actions/runs/" in url:
+        return url.split("/actions/runs/")[1].split("/")[0]
+    return None
+
+
+def main():
+    cfg = load_config()
+    hold = set(cfg.get("hold", []))
+    order = cfg.get("order", "lifo")
+    max_reruns = int(cfg.get("max_reruns", 3))
+
+    opens = call(f"{API}/repos/{REPO_PATH}/pulls?state=open&per_page=100")
+    rows, node_ids, details = [], {}, {}
+    coderabbit_inflight = False
+
+    for p in opens:
+        n = p["number"]
+        if p.get("draft"):
+            rows.append({"n": n, "state": "draft-skip", "title": p["title"][:72]})
+            continue
+        d = call(f"{API}/repos/{REPO_PATH}/pulls/{n}")
+        details[n] = d
+        try:
+            cmp = call(f"{API}/repos/{REPO_PATH}/compare/{d['base']['ref']}...{d['head']['ref']}")
+            behind_by = cmp.get("behind_by", 0)
+        except urllib.error.HTTPError:
+            behind_by = None
+        q = ("query($n:Int!){repository(owner:\"waelhe\",name:\"app-java-v3\"){pullRequest(number:$n)"
+             "{id autoMergeRequest{enabledAt}}}}")
+        info = gql(q, {"n": n})["data"]["repository"]["pullRequest"]
+        node_ids[n] = info["id"]
+        threads = unresolved_threads(n)
+        try:
+            crs = call(f"{API}/repos/{REPO_PATH}/commits/{d['head']['sha']}/check-runs?per_page=100")
+            checks = {c["name"]: c for c in crs.get("check_runs", [])}
+        except urllib.error.HTTPError:
+            checks = {}
+        cr = checks.get("CodeRabbit")
+        if cr and cr.get("status") in ("queued", "in_progress"):
+            coderabbit_inflight = True
+        required = {c: checks.get(c) for c in REQUIRED_CHECKS}
+        rows.append({
+            "n": n, "title": p["title"][:72], "state": d.get("mergeable_state"),
+            "held": n in hold, "behind": behind_by, "head": d["head"]["sha"][:10],
+            "ref": d["head"]["ref"],
+            "threads_unresolved": len(threads) if threads is not None else "?",
+            "automerge": bool(info.get("autoMergeRequest")), "required": required,
+        })
+
+    def green(r):
+        return all((r["required"].get(c) or {}).get("conclusion") == "success"
+                   for c in REQUIRED_CHECKS)
+
+    def inflight(r):
+        return any((r["required"].get(c) or {}).get("status") in ("queued", "in_progress")
+                   for c in REQUIRED_CHECKS)
+
+    actions = []
+    # ---------------- free actions (no review quota consumed) ----------------
+    for r in rows:
+        if r.get("state") == "draft-skip":
+            continue
+        n = r["n"]
+        if not r["automerge"] and r["state"] in ("blocked", "has_hooks", "unknown"):
+            out = enable_auto_merge(node_ids[n])
+            ok = bool(out.get("data", {}).get("enablePullRequestAutoMerge"))
+            actions.append((n, "auto-merge-enable" if ok else
+                            f"auto-merge-fail:{str(out.get('errors'))[:60]}"))
+            r["automerge"] = ok
+        if r["state"] == "clean" and green(r) and r["threads_unresolved"] == 0 and not inflight(r):
+            try:
+                call(f"{API}/repos/{REPO_PATH}/pulls/{n}/merge", "PUT",
+                     {"merge_method": "squash", "sha": details[n]["head"]["sha"]})
+                actions.append((n, "merged-clean"))
+            except urllib.error.HTTPError as e:
+                actions.append((n, f"merge-rejected:{e.code}"))
+        for name in REQUIRED_CHECKS:
+            chk = r["required"].get(name)
+            if chk and chk.get("conclusion") == "failure" and chk.get("status") == "completed":
+                rid = run_id_from_check(chk)
+                if not rid:
+                    continue
+                try:
+                    runinfo = call(f"{API}/repos/{REPO_PATH}/actions/runs/{rid}")
+                    if runinfo.get("run_attempt", 1) <= max_reruns and name != "CodeRabbit":
+                        call(f"{API}/repos/{REPO_PATH}/actions/runs/{rid}/rerun-failed", "POST")
+                        actions.append((n, f"rerun-failed:{name}"))
+                except urllib.error.HTTPError:
+                    pass
+
+    # ------------- dispatch the CI workflows for tokenless updates -------------
+    # (only relevant in GITHUB_TOKEN mode; PAT pushes fire everything naturally)
+    # ---------------- one review-consuming action per cycle ----------------
+    acted = None
+    if not coderabbit_inflight:
+        candidates = [r for r in rows
+                      if r.get("state") != "draft-skip" and not r.get("held")
+                      and r.get("threads_unresolved") == 0 and not inflight(r)
+                      and not green(r)]
+        candidates.sort(key=lambda r: -r["n"] if order == "lifo" else r["n"])
+        for r in candidates:
+            cr = r["required"].get("CodeRabbit")
+            cr_ok = bool(cr) and cr.get("conclusion") == "success"
+            gate = r["required"].get("CodeRabbit Gate")
+            if r.get("behind") and r.get("state") != "dirty" and not cr_ok:
+                try:
+                    call(f"{API}/repos/{REPO_PATH}/pulls/{r['n']}/update-branch", "PUT", {})
+                    actions.append((r["n"], "update-branch"))
+                    if not BUTLER_TOKEN:  # tokenless: dispatch CI on the new head
+                        for wf in CI_WORKFLOWS:
+                            try:
+                                call(f"{API}/repos/{REPO_PATH}/actions/workflows/{wf}/dispatches",
+                                     "POST", {"ref": r["ref"]})
+                            except urllib.error.HTTPError:
+                                pass
+                        actions.append((r["n"], "dispatched-4-ci-workflows (gate needs event)"))
+                except urllib.error.HTTPError as e:
+                    actions.append((r["n"], f"update-branch-fail:{e.code}"))
+                acted = r["n"]
+                break
+            if not cr_ok and cfg.get("comment_reviews", True):
+                call(f"{API}/repos/{REPO_PATH}/issues/{r['n']}/comments", "POST",
+                     {"body": "@coderabbitai review"})
+                actions.append((r["n"], "request-code-rabbit-review"))
+                acted = r["n"]
+                break
+            if cr_ok and gate and gate.get("status") == "completed" and gate.get("conclusion") != "success":
+                rid = run_id_from_check(gate)
+                if rid:
+                    try:
+                        runinfo = call(f"{API}/repos/{REPO_PATH}/actions/runs/{rid}")
+                        if runinfo.get("head_sha", "").startswith(r["head"]):
+                            call(f"{API}/repos/{REPO_PATH}/actions/runs/{rid}/rerun", "POST")
+                            actions.append((r["n"], "rerun-gate-run (same head)"))
+                            acted = r["n"]
+                            break
+                    except urllib.error.HTTPError:
+                        pass
+
+    # ---------------- report ----------------
+    lines = ["# Merge Queue Butler — cycle report", "",
+             f"open PRs: {len(opens)} | identity: "
+             f"{'PAT (full chain)' if BUTLER_TOKEN else 'GITHUB_TOKEN (dispatch mode)'} | "
+             f"CodeRabbit in-flight: {coderabbit_inflight} | action this cycle: {acted}",
+             "", "| # | state | behind | threads | auto-merge | 6 required checks | note |",
+             "|---|---|---|---|---|---|---|"]
+    for r in sorted(rows, key=lambda r: -r.get("n", 0)):
+        if r.get("state") == "draft-skip":
+            lines.append(f"| {r['n']} | draft | - | - | - | - | skipped |")
+            continue
+        cells = ", ".join(
+            ("✔" if (r["required"].get(c) or {}).get("conclusion") == "success" else
+             ("…" if (r["required"].get(c) or {}).get("status") in ("queued", "in_progress") else
+              ("✖" if (r["required"].get(c) or {}).get("conclusion") == "failure" else "–")))
+            for c in REQUIRED_CHECKS)
+        note = "held (campaign)" if r.get("held") else ""
+        if isinstance(r.get("threads_unresolved"), int) and r["threads_unresolved"] > 0:
+            note += f" needs agent: {r['threads_unresolved']} unresolved threads"
+        if r.get("state") == "dirty":
+            note += " needs rebase (conflicts)"
+        lines.append(f"| {r['n']} | {r.get('state')} | {r.get('behind')} | "
+                     f"{r.get('threads_unresolved')} | {'✔' if r.get('automerge') else '–'} "
+                     f"| {cells} | {note} |")
+    for (n, a) in actions:
+        lines.append(f"- action #{n}: {a}")
+    summarize("\n".join(lines))
+    print(json.dumps({"cycle": {"actions": actions, "coderabbit_inflight": coderabbit_inflight,
+                                "identity": "pat" if BUTLER_TOKEN else "github_token"}},
+                     ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,7 @@
+{
+  "comment": "Merge queue butler configuration. 'hold' lists PRs the butler must NOT spend review quota on — they stay fully gated and are simply excluded from automatic branch updates because they follow a documented campaign sequence (see docs/governance/automation/merge-queue-butler.md). Remove a number from 'hold' to hand that PR back to the automatic queue.",
+  "order": "lifo",
+  "hold": [787, 806, 807, 808, 809, 810, 811],
+  "max_reruns": 3,
+  "comment_reviews": true
+}
