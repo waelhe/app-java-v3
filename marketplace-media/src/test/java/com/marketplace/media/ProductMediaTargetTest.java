@@ -91,13 +91,14 @@ class ProductMediaTargetTest {
         when(repository.findMaxPositionByProductId(productId)).thenReturn(0);
         when(repository.save(any(MediaAsset.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
-        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://signed-put");
+        when(storage.presignUpload(anyString(), org.mockito.ArgumentMatchers.eq("image/jpeg"), org.mockito.ArgumentMatchers.eq(1024L))).thenReturn("https://signed-put");
 
         MediaService.MediaUploadView view =
                 service.requestProductUpload(productId, "image/jpeg", 1024L, authentication);
 
         assertThat(view.objectKey()).startsWith("products/" + productId + "/");
         assertThat(view.uploadUrl()).isEqualTo("https://signed-put");
+        verify(storage).presignUpload(view.objectKey(), "image/jpeg", 1024L);
         verify(repository).lockProductPositionAllocation(productId.toString());
         verify(repository).save(any(MediaAsset.class));
     }
