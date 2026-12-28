@@ -178,7 +178,14 @@ def should_disable_auto_merge(row):
     return bool(row.get("never_merge") and row.get("automerge"))
 
 def should_disable_auto_merge_for_missing_human_approval(row):
-    return bool(row.get("automerge") and row.get("human_approved") is not True)
+    """Pure policy: a current-head human approval is missing.
+
+    This predicate carries the invariant itself (auto-merge and direct merge
+    both require a trusted non-author human approval on the exact current
+    head); whether an auto-merge request currently exists is an operational
+    detail checked by the caller before issuing the disable mutation.
+    """
+    return row.get("human_approved") is not True
 
 
 def can_enable_auto_merge(row):
@@ -299,7 +306,7 @@ def main():
                     actions.append((n, f"auto-merge-disable-failed:{str(e)[:100]}"))
             actions.append((n, "never-merge:tracking-only"))
             continue
-        if should_disable_auto_merge_for_missing_human_approval(r):
+        if r.get("automerge") and should_disable_auto_merge_for_missing_human_approval(r):
             try:
                 disable_auto_merge(node_ids[n])
                 r["automerge"] = False
