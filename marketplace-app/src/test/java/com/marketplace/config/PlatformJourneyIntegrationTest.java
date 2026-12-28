@@ -172,7 +172,9 @@ class PlatformJourneyIntegrationTest {
         // ---- The buyer enters through the real login gate (the five-legged
         // PKCE public-client flow — §7 moment 4, the standing fact).
         String username = "it-journey-buyer-" + UUID.randomUUID().toString().substring(0, 8);
-        registerUser(username);
+        // F-001: CONSUMER — the buyer must process the payment intent before
+        // the fulfill edge (the captured-payment gate).
+        registerUser(username, "CONSUMER");
         GateResult gate = loginGate(username, PASSWORD);
         assertThat(gate.accessToken()).isNotBlank();
 
@@ -264,6 +266,29 @@ class PlatformJourneyIntegrationTest {
                         + " AND message LIKE '%' || ? || '%'",
                 Integer.class, orderId, orderId);
         assertThat(confirmedRows).as("the ORDER_CONFIRMED notification row").isEqualTo(1);
+
+        // ---- FACET: المال (F-001) — merchant acceptance is not payment: the
+        // machine's fulfill edge now requires the captured payment, so the
+        // journey closes the money loop first (the buyer processes the intent,
+        // an administrator captures it — the same shapes the order journey
+        // rides).
+        HttpResponse<String> intent = postJson(
+                "/api/v1/orders/" + orderId + "/payment-intent", gate.accessToken(), "");
+        assertThat(intent.statusCode()).as("payment intent: %s", body(intent)).isEqualTo(201);
+        UUID intentId = UUID.fromString(
+                objectMapper.readTree(intent.body()).path("paymentIntentId").asString());
+        assertThat(postJson("/api/v1/payments/intents/" + intentId + "/process",
+                gate.accessToken(), "").statusCode())
+                .as("process intent").isEqualTo(200);
+        String adminName = "it-journey-admin-" + UUID.randomUUID().toString().substring(0, 8);
+        registerUser(adminName, "ADMIN");
+        GateResult adminGate = loginGate(adminName, PASSWORD);
+        assertThat(getWithBearer("/api/v1/users/me", adminGate.accessToken()).statusCode())
+                .as("the admin's /me provisioning sync").isEqualTo(200);
+        assertThat(postJson("/api/v1/payments/intents/" + intentId + "/confirm",
+                adminGate.accessToken(),
+                "{\"externalId\":\"it-journey-capture-" + intentId + "\"}").statusCode())
+                .as("admin capture").isEqualTo(200);
 
         // The closing honesty: the terminal guard answers the honest 409.
         ordersService.fulfill(orderId);

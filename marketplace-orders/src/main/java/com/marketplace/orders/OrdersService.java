@@ -10,6 +10,7 @@ import com.marketplace.shared.api.OrderPaymentPort;
 import com.marketplace.shared.api.OrderDeliveryPort;
 import com.marketplace.shared.api.OrderDeliveryDetails;
 import com.marketplace.shared.api.PaymentIntentDetails;
+import com.marketplace.shared.api.PaymentIntentLookupPort;
 import com.marketplace.shared.api.ProductPricingPort;
 import com.marketplace.shared.api.ProductStockPort;
 import com.marketplace.shared.api.ResourceNotFoundException;
@@ -90,6 +91,7 @@ public class OrdersService implements OrderDeliveryPort {
     private final CommercialPricingPort commercialPricingPort;
     private final OrderPriceComponentRepository orderPriceComponentRepository;
     private final com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort;
+    private final PaymentIntentLookupPort paymentIntentLookupPort;
 
     public OrdersService(CartRepository cartRepository,
                          CartItemRepository cartItemRepository,
@@ -102,7 +104,8 @@ public class OrdersService implements OrderDeliveryPort {
                          OrderPaymentPort orderPaymentPort,
                          CommercialPricingPort commercialPricingPort,
                          OrderPriceComponentRepository orderPriceComponentRepository,
-                         com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort) {
+                         com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort,
+                         PaymentIntentLookupPort paymentIntentLookupPort) {
         this.cartRepository = cartRepository;
         this.cartItemRepository = cartItemRepository;
         this.orderRepository = orderRepository;
@@ -115,6 +118,7 @@ public class OrdersService implements OrderDeliveryPort {
         this.commercialPricingPort = commercialPricingPort;
         this.orderPriceComponentRepository = orderPriceComponentRepository;
         this.checkoutDeliveryPort = checkoutDeliveryPort;
+        this.paymentIntentLookupPort = paymentIntentLookupPort;
     }
 
     // ------------------------------------------------------------------
@@ -502,6 +506,35 @@ public class OrdersService implements OrderDeliveryPort {
         } else if (!deliveryRequestId.equals(order.getDeliveryRequestId())) {
             throw new ConflictException("Delivery completion does not match the confirmed linked order");
         }
+        // F-001 (this review's second Major + its follow-up): the
+        // delivery-completion lever is the SAME completion edge as the seller's
+        // direct one — it writes the terminal FULFILLED and commits the
+        // reserved stock — so the capture gate applies here too: the same
+        // locked read (the intent row's PESSIMISTIC_WRITE, serialized against
+        // a concurrent refund's intent UPDATE) and the same zero-total
+        // exemption.
+        //
+        // The failure behavior rides the Modulith at-least-once contract —
+        // THE COMPLETION PATH IS THE RETRIED EVENT ITSELF: the refusal throws
+        // (the honest 409, exactly like the direct edge's), the
+        // DeliveryCompletedEvent publication stays incomplete, and the
+        // event-publication registry's resubmission (on restart / the
+        // republish) retries this edge — when the capture lands (the intent
+        // door stays open for a seller-confirmed unpaid order), the next
+        // retry's locked read answers captured and the order completes
+        // through THIS delivery-lifecycle edge, respecting the link's
+        // ownership. The never-resolving cases (an abandoned unpaid order, a
+        // refunded-mid-flight payment) surface as the stale incomplete
+        // publication the observability layer (#841) already monitors — the
+        // honest operator signal — instead of the silent no-op that leaked
+        // the reserved stock invisibly with no completion path at all.
+        Long totalMinor = order.getTotalAmountMinor();
+        boolean moneyToCapture = totalMinor != null && totalMinor > 0;
+        if (moneyToCapture && !paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(orderId)) {
+            throw new ConflictException("Order " + orderId
+                    + " is not fulfilled from its delivery before its payment is captured"
+                    + " — the completion event stays pending and retries when the capture lands");
+        }
         Instant at = Instant.now();
         order.fulfill(at);
         if (order.isStockReserved()) {
@@ -723,6 +756,43 @@ public class OrdersService implements OrderDeliveryPort {
         }
         requireStatus(order, OrderStatus.CONFIRMED, "fulfill");
         requireDirectFulfillableAggregate(order);
+        // F-001 (adversarial review 2026-12-01): the seller's completion
+        // lever must be gated on the payments module's own captured-money
+        // fact — a bare CONFIRMED never proves the money moved. The same
+        // PaymentIntentLookupPort proof the checkout delivery leg already
+        // uses (row 41) is the single choke point; an unpaid or unprocessed
+        // intent answers the house 409 BEFORE the stock commit and the
+        // terminal FULFILLED transition. This closes the seller-first
+        // sequence that could ship goods with no payment and leave the
+        // order terminal when the payment later failed.
+        //
+        // F-001 follow-up (CodeRabbit full review, Major): the captured
+        // read rides the intent row's PESSIMISTIC_WRITE lock — a
+        // concurrent RMA refund's intent UPDATE serializes against this
+        // check on the same row, so the refunded-mid-fulfillment race
+        // cannot ship goods on returned money (the plain read could sail
+        // past a refund committing between the check and the save; the
+        // lock holds until THIS transaction commits, so the refund either
+        // landed first — and this read answers the refunded truth — or
+        // waits and lands on the FULFILLED order, the legitimate
+        // fulfill-then-RMA flow).
+        // F-001 follow-up (CodeRabbit review, Major): a ZERO-total order owes
+        // no money — the payments module rejects a zero-amount intent by
+        // design (PaymentsService.createOrderIntent: "An order intent
+        // requires a positive amount"), so no capture can ever exist for it.
+        // Two legitimate orders freeze an honest zero: the EXCHANGE
+        // replacement (OrderReturnsService.complete — same seller, same
+        // lines, ZERO payment, the buyer already paid the original) and a
+        // fully discounted basket. Gating those on a capture that cannot
+        // exist would pin their reserved stock behind a permanent 409 (the
+        // seller could never ship the replacement). The gate — and its
+        // locked read — applies exactly where there is money to capture.
+        Long totalMinor = order.getTotalAmountMinor();
+        boolean moneyToCapture = totalMinor != null && totalMinor > 0;
+        if (moneyToCapture && !paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(order.getId())) {
+            throw new ConflictException("Order " + orderId
+                    + " cannot be fulfilled before its payment is captured");
+        }
         order.fulfill(Instant.now());
         if (order.isStockReserved()) {
             productStockPort.commit(productStockMapOf(order.getId()));
@@ -847,12 +917,46 @@ public class OrdersService implements OrderDeliveryPort {
      * V184 partial-unique index as the second line of defense) and links
      * it to the machine. The total is the frozen lines' sum — the intent
      * carries exactly what the buyer agreed to at placement.
+     *
+     * <p><b>F-001 (adversarial review 2026-12-01):</b> the intent is legal
+     * while the order is PLACED <em>or</em> CONFIRMED-but-unpaid. The old
+     * PLACED-only guard let a seller-first confirmation close the payment
+     * door forever (the buyer could never create the intent after the
+     * merchant accepted); the payments engine's deterministic key still
+     * makes the call idempotent, and a terminal order (FULFILLED or
+     * CANCELLED) still refuses it. A captured payment closes the door on
+     * this edge too (the "unpaid" the four documented places state — the
+     * CodeRabbit F-001 follow-up): the money landed, there is nothing for
+     * the buyer to open; the deeper captured-payment gate stays on the
+     * fulfillment edge — merchant acceptance is not payment, so a
+     * CONFIRMED order that is still unpaid keeps the door open.</p>
+     *
+     * <p><b>Round 13 (CodeRabbit, the refunded-door Minor):</b> the door's
+     * read is the settled family ({@link PaymentIntentLookupPort#isOrderPayableSettled}),
+     * not the strict SUCCEEDED-only capture check: a refunded (fully or
+     * partially) order's money LANDED once — the door stays closed after a
+     * refund too, or an admin-refunded CONFIRMED order would hand the
+     * client a 201 returning the refunded intent instead of the honest
+     * 409, re-opening the double-charge window this door exists to close.
+     * The strict SUCCEEDED-only read stays EXACTLY where it belongs: the
+     * fulfillment gate's locked captured-proof.</p>
      */
     @Transactional
     @Observed(name = "order.payment-intent")
     public PaymentIntentDetails requestPaymentIntent(UUID orderId, Authentication authentication) {
         Order order = getOrderForUser(orderId, authentication);
-        requireStatus(order, OrderStatus.PLACED, "payment-intent creation");
+        if (order.getStatus() != OrderStatus.PLACED && order.getStatus() != OrderStatus.CONFIRMED) {
+            throw new ConflictException("Order " + orderId + " is " + order.getStatus()
+                    + " — a payment intent is legal while PLACED or CONFIRMED and unpaid");
+        }
+        if (paymentIntentLookupPort.isOrderPayableSettled(order.getId())) {
+            // Round 13: the settled family — SUCCEEDED and the refunded
+            // states that imply the money landed at least once. The strict
+            // SUCCEEDED-only read stays on the fulfillment gate; this door
+            // closes once ANY money landed, refund or not.
+            throw new ConflictException("Order " + orderId + "'s payment has been collected"
+                    + " — a payment intent is legal while the order is still unpaid");
+        }
         PaymentIntentDetails details = orderPaymentPort.createForOrder(
                 order.getId(), order.getConsumerId(), order.getTotalAmountMinor(), order.getCurrency());
         if (!details.paymentIntentId().equals(order.getPaymentIntentId())) {

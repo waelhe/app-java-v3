@@ -82,7 +82,7 @@ class PostMediaJourneyIntegrationTest {
     void seedTheIdentityAndStorageSeams() {
         when(currentUserProvider.getCurrentUserId(any(Authentication.class))).thenReturn(authorId);
         when(currentUserProvider.isAdmin(any(Authentication.class))).thenReturn(false);
-        when(storage.presignUpload(anyString(), anyString())).thenReturn("https://signed-put");
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://signed-put");
         when(storage.presignDownload(anyString())).thenReturn("https://signed-get");
         when(storage.verifyUploaded(anyString(), anyString(), eq(2048L))).thenReturn(true);
         when(storage.verifyUploaded(anyString(), anyString(), eq(4096L))).thenReturn(false);

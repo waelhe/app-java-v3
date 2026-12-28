@@ -426,7 +426,7 @@ class PaymentsServiceTest {
                 .set(field(PaymentIntent::getRefundedAmountCents), 0L)
                 .create();
         when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
-        when(intentRepository.findById(intentId)).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intentId)).thenReturn(Optional.of(intent));
         when(paymentRepository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
         when(intentRepository.save(any(PaymentIntent.class))).thenAnswer(inv -> inv.getArgument(0));
 
@@ -455,7 +455,7 @@ class PaymentsServiceTest {
                 .set(field(PaymentIntent::getRefundedAmountCents), 0L)
                 .create();
         when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
-        when(intentRepository.findById(intentId)).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intentId)).thenReturn(Optional.of(intent));
         when(paymentRepository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
         when(intentRepository.save(any(PaymentIntent.class))).thenAnswer(inv -> inv.getArgument(0));
 
@@ -484,7 +484,7 @@ class PaymentsServiceTest {
                 .set(field(PaymentIntent::getRefundedAmountCents), 0L)
                 .create();
         when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
-        when(intentRepository.findById(intentId)).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intentId)).thenReturn(Optional.of(intent));
         when(paymentRepository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
         when(intentRepository.save(any(PaymentIntent.class))).thenAnswer(inv -> inv.getArgument(0));
 
@@ -513,7 +513,7 @@ class PaymentsServiceTest {
                 .set(field(PaymentIntent::getRefundedAmountCents), 0L)
                 .create();
         when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
-        when(intentRepository.findById(intentId)).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intentId)).thenReturn(Optional.of(intent));
         when(paymentRepository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
         when(intentRepository.save(any(PaymentIntent.class))).thenAnswer(inv -> inv.getArgument(0));
 
@@ -542,7 +542,7 @@ class PaymentsServiceTest {
                 .set(field(PaymentIntent::getRefundedAmountCents), 3000L)
                 .create();
         when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
-        when(intentRepository.findById(intentId)).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intentId)).thenReturn(Optional.of(intent));
         when(paymentRepository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
         when(intentRepository.save(any(PaymentIntent.class))).thenAnswer(inv -> inv.getArgument(0));
 
@@ -571,7 +571,7 @@ class PaymentsServiceTest {
                 .set(field(PaymentIntent::getRefundedAmountCents), 8000L)
                 .create();
         when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
-        when(intentRepository.findById(intentId)).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intentId)).thenReturn(Optional.of(intent));
         when(paymentRepository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
         when(intentRepository.save(any(PaymentIntent.class))).thenAnswer(inv -> inv.getArgument(0));
 
@@ -608,7 +608,7 @@ class PaymentsServiceTest {
                 .set(field(PaymentIntent::getRefundedAmountCents), 8000L)
                 .create();
         when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
-        when(intentRepository.findById(intentId)).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intentId)).thenReturn(Optional.of(intent));
 
         assertThrows(ConflictException.class, () -> service.refundPayment(paymentId, 5000L));
     }
@@ -632,7 +632,7 @@ class PaymentsServiceTest {
                 .set(field(PaymentIntent::getRefundedAmountCents), 9000L)
                 .create();
         when(paymentRepository.findById(paymentId)).thenReturn(Optional.of(payment));
-        when(intentRepository.findById(intentId)).thenReturn(Optional.of(intent));
+        when(intentRepository.findByIdForUpdate(intentId)).thenReturn(Optional.of(intent));
         when(paymentRepository.save(any(Payment.class))).thenAnswer(inv -> inv.getArgument(0));
         when(intentRepository.save(any(PaymentIntent.class))).thenAnswer(inv -> inv.getArgument(0));
 
