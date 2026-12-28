@@ -1,5 +1,5 @@
 {
-  "comment": "Merge queue butler configuration. 'hold' lists PRs that do not consume review quota or receive automated branch updates. 'never_merge' is a stronger permanent policy: those PRs are tracking-only and cannot be enabled for auto-merge or merged by the butler. The trusted CodeRabbit Gate also fails closed for these PRs, so an existing GitHub auto-merge request cannot bypass this list. See docs/governance/automation/merge-queue-butler.md.",
+  "comment": "Merge queue butler configuration. 'hold' lists PRs that do not consume review quota or receive automated branch updates. 'never_merge' is a stronger permanent policy: those PRs are tracking-only and cannot be enabled for auto-merge or merged by the butler. The trusted CodeRabbit Gate also fails closed for these PRs, so an existing GitHub auto-merge request cannot bypass this list. See docs/governance/automation/merge-queue-butler.md. Human-authored and bot-authored PRs also require one current-head approval by a non-author trusted human reviewer; CodeRabbit COMMENTED is not an approval.",
   "order": "lifo",
   "hold": [
     787,
@@ -19,5 +19,11 @@
     809,
     810,
     811
+  ],
+  "required_human_approvals": 1,
+  "trusted_human_review_associations": [
+    "OWNER",
+    "MEMBER",
+    "COLLABORATOR"
   ]
 }
