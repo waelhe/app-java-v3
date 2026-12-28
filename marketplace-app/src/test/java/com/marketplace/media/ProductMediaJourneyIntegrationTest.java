@@ -26,6 +26,7 @@ import java.util.Optional;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -97,7 +98,7 @@ class ProductMediaJourneyIntegrationTest {
         when(providerLookupPort.findByUserId(ownerId))
                 .thenReturn(Optional.of(new ProviderSummary(providerId, "P", "VERIFIED", ownerId)));
         when(storage.verifyUploaded(anyString(), anyString(), eq(1024L))).thenReturn(true);
-        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://signed-put");
+        when(storage.presignUpload(anyString(), eq("image/jpeg"), eq(1024L))).thenReturn("https://signed-put");
         when(storage.presignDownload(anyString())).thenReturn("https://signed-get");
     }
 
@@ -136,6 +137,8 @@ class ProductMediaJourneyIntegrationTest {
                 // /media/{id}/complete path and dies at a 400 with no handler.
                 .andReturn().getResponse().getContentAsString()
                 .replaceAll(".*\"mediaId\":\"([^\"]+)\".*", "$1");
+
+        verify(storage).presignUpload(anyString(), eq("image/jpeg"), eq(1024L));
 
         // (3) The confirm runs the server-side verification (the storage
         // seam) and moves the asset to UPLOADED.
