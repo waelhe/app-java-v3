@@ -445,7 +445,7 @@ class MediaUploadFlowIntegrationTest {
         // the same id here mirrors CatalogController's create contract and
         // the MediaAsset.providerId account-erasure key.
         mockOwner(userId, userId, listingId);
-        when(storage.presignUpload(anyString(), anyString())).thenReturn("https://u");
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://u");
         when(storage.verifyUploaded(anyString(), anyString(), any(Long.class))).thenReturn(true);
         when(storage.presignDownload(anyString())).thenReturn("https://g");
 
@@ -542,7 +542,7 @@ class MediaUploadFlowIntegrationTest {
         UUID userId = UUID.randomUUID();
         UUID listingId = UUID.randomUUID();
         mockOwner(userId, userId, listingId);
-        when(storage.presignUpload(anyString(), anyString())).thenReturn("https://u");
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://u");
         when(storage.verifyUploaded(anyString(), anyString(), any(Long.class))).thenReturn(true);
         when(storage.presignDownload(anyString())).thenReturn("https://g");
 
