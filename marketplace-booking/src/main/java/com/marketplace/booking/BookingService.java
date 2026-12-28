@@ -249,7 +249,17 @@ public class BookingService implements BookingSpi {
         // "money landed" vocabulary, so a partially-refunded stay (a
         // disputed discount) still completes honestly. The refusal is
         // total: no state move, no event, before the write.
-        if (!paymentIntentLookupPort.isBookingPayableSettled(id)) {
+        //
+        // F-003 round-1 follow-up (CodeRabbit, the zero-priced Minor): a
+        // ZERO-priced booking owes no money — the payment_intents table
+        // requires amount_cents > 0 (a zero-total intent cannot exist by
+        // design), so gating it on a settled payment would pin the stay
+        // behind a permanent 409 with no completion path at all. The gate
+        // applies exactly where there is money to capture — the same
+        // zero-total exemption the F-001 orders twin already carries.
+        Long priceCents = booking.getPriceCents();
+        boolean moneyToCapture = priceCents != null && priceCents > 0;
+        if (moneyToCapture && !paymentIntentLookupPort.isBookingPayableSettled(id)) {
             throw new ConflictException("Booking " + id
                     + " cannot be completed before its payment is captured");
         }
