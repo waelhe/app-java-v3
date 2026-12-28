@@ -28,10 +28,12 @@ name: CodeRabbit Gate
 #   evaluation from main, but its verdict lands on main's head, not the
 #   PR head (measured on #727/#726).
 #
-# Verdict model (human-authored PRs): the LATEST completed coderabbitai[bot]
-# review whose commit_id equals the PR's current head decides; error/rate-
-# limited review statuses fail first; CHANGES_REQUESTED and DISMISSED fail;
-# APPROVED and COMMENTED pass. Review fetches are fully paginated.
+# Verdict model: every PR (human- or bot-authored) first needs one trusted, non-author
+# human APPROVED review on the exact current head. The most recent eligible review
+# per reviewer decides; changes-requested blocks. Human-authored PRs additionally
+# require the latest CodeRabbit review on that exact head; COMMENTED is feedback,
+# not approval. Bot-authored PRs use the documented no-seat exemption for CodeRabbit
+# only, never for the human approval requirement.
 #
 # Bot-exemption path (official CodeRabbit seat model, per
 # docs.coderabbit.ai/management/seat-assignment): accounts the Git provider
@@ -48,10 +50,8 @@ name: CodeRabbit Gate
 # security gate for dependency changes — exactly what a dependabot PR
 # changes), Trivy, Snyk and the OpenAPI/GraphQL contract gates — all of
 # which stay merge-required by the branch ruleset for every PR. Bot identity
-# comes from the Git provider (pull.user.type == "Bot" / login ending
-# "[bot]"), the same identification CodeRabbit itself uses for seat
-# assignment; a human author cannot obtain it. Human-authored PRs remain
-# 100% gated by the CodeRabbit review requirement below — unchanged.
+# comes from the Git provider. Both bot and human PRs still need the separate
+# trusted-human approval check; bot authors cannot satisfy it themselves.
 
 on:
   pull_request_target:
