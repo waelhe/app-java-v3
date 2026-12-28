@@ -5,6 +5,7 @@ import com.marketplace.shared.api.OrderCancelledEvent;
 import com.marketplace.shared.api.OrderDeliveryDetails;
 import com.marketplace.shared.api.OrderFulfilledEvent;
 import com.marketplace.shared.api.OrderPaymentPort;
+import com.marketplace.shared.api.PaymentIntentLookupPort;
 import com.marketplace.shared.api.ProductPricingPort;
 import com.marketplace.shared.api.ProductStockPort;
 import com.marketplace.shared.api.ResourceNotFoundException;
@@ -45,6 +46,7 @@ class OrdersDeliveryPortTest {
     @Mock private com.marketplace.shared.api.CommercialPricingPort commercialPricingPort;
     @Mock private OrderPriceComponentRepository orderPriceComponentRepository;
     @Mock private com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort;
+    @Mock private PaymentIntentLookupPort paymentIntentLookupPort;
     @Mock private Authentication authentication;
 
     private final UUID buyerId = UUID.randomUUID();
@@ -52,9 +54,13 @@ class OrdersDeliveryPortTest {
     private final UUID deliveryRequestId = UUID.randomUUID();
 
     private OrdersService service() {
+        org.mockito.Mockito.lenient()
+                .when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(any(UUID.class)))
+                .thenReturn(true);
         return new OrdersService(cartRepository, cartItemRepository, orderRepository, orderItemRepository,
                 currentUserProvider, eventPublisher, productPricingPort, productStockPort, orderPaymentPort,
-                commercialPricingPort, orderPriceComponentRepository, checkoutDeliveryPort);
+                commercialPricingPort, orderPriceComponentRepository, checkoutDeliveryPort,
+                paymentIntentLookupPort);
     }
 
     private Order confirmedOrder() {
@@ -192,6 +198,107 @@ class OrdersDeliveryPortTest {
 
         verify(orderRepository, never()).save(any(Order.class));
         verifyNoInteractions(orderItemRepository, productStockPort, eventPublisher);
+    }
+
+    @Test
+    void deliveryCompletionRefusesTheUncapturedOrderAndTheRetryCompletesItWhenTheCaptureLands() {
+        // F-001 (this review's second Major + its follow-up): the
+        // delivery-completion lever is the SAME completion edge — terminal
+        // FULFILLED plus the stock commit — so an uncaptured (or
+        // refunded-mid-flight) payment refuses it with the honest 409, exactly
+        // like the direct edge. THE COMPLETION PATH IS THE RETRIED EVENT
+        // ITSELF (the Modulith at-least-once contract): the refusal keeps the
+        // DeliveryCompletedEvent publication incomplete, the registry's
+        // resubmission retries this edge, and once the capture lands the
+        // retry's locked read answers captured and the order completes through
+        // THIS delivery-lifecycle edge — the ownership the link's constraint
+        // demands. The never-resolving case surfaces as the stale incomplete
+        // publication the observability layer (#841) monitors.
+        // Construct the service FIRST (the codeRabbit review's Major): the
+        // helper registers its lenient captured=true default INSIDE the
+        // construction call, and Mockito answers a matching invocation with
+        // the LATEST registered stub — a specific not-captured stub
+        // registered before the construction would be shadowed by the
+        // helper's broader default, and the test would assert its own hold
+        // against a captured=true answer.
+        OrdersService held = service();
+        Order order = confirmedOrder();
+        order.attachDeliveryRequest(deliveryRequestId);
+        order.markStockReserved();
+        when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
+        // The specific answer registers AFTER the helper's lenient default,
+        // so the not-captured truth wins the matching invocation — this
+        // leg's money never landed yet.
+        when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(order.getId()))
+                .thenReturn(false);
+
+        // (1) The uncaptured refusal: the honest 409 BEFORE any write — the
+        // order stays CONFIRMED, the reservation stays held, no commit, no
+        // event. The listener's failure is the DESIGN: it keeps the event
+        // publication pending for the retry below.
+        assertThatThrownBy(() -> held.fulfillFromDelivery(order.getId(), deliveryRequestId))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("before its payment is captured");
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.CONFIRMED);
+        assertThat(order.isStockReserved()).as("the reservation stays held — no free commit").isTrue();
+        verify(orderRepository, never()).save(any(Order.class));
+        verifyNoInteractions(productStockPort, eventPublisher);
+
+        // (2) The completion path — the retried event itself: the capture
+        // lands (the intent door stayed open for the seller-confirmed unpaid
+        // order), the retry re-invokes THIS edge, the locked read now answers
+        // captured, and the order completes through the delivery lifecycle's
+        // own edge — the link's ownership respected end to end.
+        when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(order.getId()))
+                .thenReturn(true);
+        held.fulfillFromDelivery(order.getId(), deliveryRequestId);
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.FULFILLED);
+        assertThat(order.isStockReserved()).as("the reservation commits exactly once").isFalse();
+        verify(productStockPort).commit(any());
+        verify(eventPublisher).publishEvent(new OrderFulfilledEvent(order.getId(), buyerId));
+    }
+
+    @Test
+    void deliveryCompletionLetsAZeroTotalOrderThroughWithoutACapture() {
+        // The zero-total exemption's delivery twin: a fully discounted basket
+        // (or an exchange replacement) selects a delivery and owes no money —
+        // no capture can ever exist for it (the payments module rejects a
+        // zero-amount intent), so the delivery's own DELIVERED proof is the
+        // whole truth and the completion is unconditional. The settlement is
+        // the full one (the review's Minor): the reservation SETTLES — the
+        // product and variant commits with their exact quantities — and the
+        // OrderFulfilledEvent publishes exactly once, so the exemption can
+        // never degrade into a flag-only release that leaks the reservation.
+        Order order = Order.placedWithBreakdown(buyerId, "SAR", sellerId, 0, 0, 0, true);
+        order.confirm(Instant.now());
+        order.attachDeliveryRequest(deliveryRequestId);
+        order.markStockReserved();
+        UUID productId = UUID.randomUUID();
+        UUID variantId = UUID.randomUUID();
+        UUID cartId = UUID.randomUUID();
+        // The frozen line pair the reservation settled: a product line and a
+        // variant line, each with its own quantity — the same shapes the
+        // placement freezes (the product map and the variant map consume
+        // exactly these).
+        OrderItem productLine = OrderItem.snapshotOf(order.getId(),
+                CartItem.of(cartId, productId, null, 2, 0L, "SAR"));
+        OrderItem variantLine = OrderItem.snapshotOf(order.getId(),
+                CartItem.of(cartId, productId, variantId, 3, 0L, "SAR"));
+        when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
+        when(orderItemRepository.findByOrderId(order.getId()))
+                .thenReturn(List.of(productLine, variantLine));
+
+        service().fulfillFromDelivery(order.getId(), deliveryRequestId);
+
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.FULFILLED);
+        assertThat(order.isStockReserved()).isFalse();
+        // The settlement carries the frozen quantities — the product shelf and
+        // the variant shelf each commit exactly what was reserved, and the
+        // completion publishes its event exactly once.
+        verify(productStockPort).commit(java.util.Map.of(productId, 2));
+        verify(productStockPort).commitVariants(java.util.Map.of(variantId, 3));
+        verify(eventPublisher).publishEvent(new OrderFulfilledEvent(order.getId(), buyerId));
+        verify(paymentIntentLookupPort, never()).isOrderPaymentCapturedForUpdate(any(UUID.class));
     }
 
     @Test

@@ -110,4 +110,37 @@ public class PaymentRefundOperation {
         this.status = "EXECUTED";
         this.updatedAt = Instant.now();
     }
+
+    /**
+     * F-001 follow-up round 9 (CodeRabbit, the definitive-rejection Major):
+     * records the provider's DEFINITIVE negative answer — a named
+     * non-success status the channel returned, the reconciliation's negative
+     * resolution. The money never moved and never will under this key, so the
+     * attempt no longer blocks anything. Deliberately NOT used for
+     * connection-level exceptions (a channel throw never reaches the caller
+     * of this method): an unknown fate keeps the attempt SUBMITTED — the
+     * fail-closed posture. A later successful retry under the same key
+     * overwrites this with EXECUTED — the newest provider answer is the
+     * truth.
+     */
+    void markRejected() {
+        this.status = "REJECTED";
+        this.updatedAt = Instant.now();
+    }
+
+    /**
+     * F-001 follow-up round 10 (CodeRabbit, the re-submission Major): a NEW
+     * attempt under this key is in flight — flipped back from REJECTED by the
+     * journal's {@code ensureSubmitted} BEFORE the re-submission's provider
+     * call. The provider may have deleted the old idempotency record
+     * (24-hour retention) and would create a FRESH refund, so the stale
+     * REJECTED verdict must never mask the new attempt's unknown fate: a
+     * pending or errored re-submission blocks the fulfillment gate again.
+     * EXECUTED rows are never flipped — the executed truth is final and the
+     * books predicate governs them.
+     */
+    void markResubmitted() {
+        this.status = "SUBMITTED";
+        this.updatedAt = Instant.now();
+    }
 }
