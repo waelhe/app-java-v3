@@ -26,6 +26,8 @@ class MergeQueueButlerPolicyTests(unittest.TestCase):
             "draft": False,
             "automerge": True,
             "never_merge": never_merge,
+            "human_approved": True,
+            "human_approval_count": 1,
             "threads_unresolved": 0,
             "required": {
                 name: {"status": "completed", "conclusion": "success"}
@@ -62,6 +64,23 @@ class MergeQueueButlerPolicyTests(unittest.TestCase):
         row = self.green_row(787, never_merge=787 in self.config["never_merge"])
         self.assertFalse(row["never_merge"])
         self.assertTrue(butler.should_direct_merge(row))
+
+    def test_auto_merge_and_direct_merge_require_current_human_approval(self):
+        row = self.green_row(862)
+        row["human_approved"] = False
+        self.assertFalse(butler.can_enable_auto_merge(row))
+        self.assertFalse(butler.should_direct_merge(row))
+        self.assertTrue(butler.should_disable_auto_merge_for_missing_human_approval(row))
+
+    def test_human_approval_keeps_candidate_eligible_but_never_bypasses_checks(self):
+        row = self.green_row(787)
+        self.assertTrue(butler.can_enable_auto_merge({
+            **row, "automerge": False, "state": "blocked"
+        }))
+        row["required"]["CodeRabbit Gate"] = {
+            "status": "completed", "conclusion": "failure"
+        }
+        self.assertFalse(butler.should_direct_merge(row))
 
     def test_hold_list_is_not_a_hidden_no_merge_list(self):
         self.assertIn(787, self.config["hold"])
