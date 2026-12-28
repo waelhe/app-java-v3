@@ -1,7 +1,23 @@
 {
-  "comment": "Merge queue butler configuration. 'hold' lists PRs the butler must NOT spend review quota on — they stay fully gated and are simply excluded from automatic branch updates because they follow a documented campaign sequence (see docs/governance/automation/merge-queue-butler.md). Remove a number from 'hold' to hand that PR back to the automatic queue.",
+  "comment": "Merge queue butler configuration. 'hold' lists PRs that do not consume review quota or receive automated branch updates. 'never_merge' is a stronger permanent policy: those PRs are tracking-only and cannot be enabled for auto-merge or merged by the butler. The trusted CodeRabbit Gate also fails closed for these PRs, so an existing GitHub auto-merge request cannot bypass this list. See docs/governance/automation/merge-queue-butler.md.",
   "order": "lifo",
-  "hold": [787, 806, 807, 808, 809, 810, 811],
+  "hold": [
+    787,
+    806,
+    807,
+    808,
+    809,
+    810,
+    811
+  ],
   "max_reruns": 3,
-  "comment_reviews": true
+  "comment_reviews": true,
+  "never_merge": [
+    806,
+    807,
+    808,
+    809,
+    810,
+    811
+  ]
 }

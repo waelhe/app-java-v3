@@ -92,7 +92,7 @@ jobs:
           PR: ${{ github.event.pull_request.number || github.event.inputs.pr }}
         run: |
           python3 - <<'PY'
-          import json, os, re, sys, time, urllib.request
+          import base64, json, os, re, sys, time, urllib.request
 
           repo = os.environ["REPO"]
           pr = int(os.environ["PR"])
@@ -151,6 +151,20 @@ jobs:
           if base != "main":
               print(f"Gate scoped to PRs targeting main; this PR targets '{base}' — passing without enforcement.")
               sys.exit(0)
+
+          # The no-merge list is read from trusted main, never from the PR head.
+          # This blocks legacy GitHub auto-merge requests as well as the butler.
+          try:
+              policy_file = call("/contents/.ci/merge_queue_butler.json?ref=main")
+              policy_bytes = base64.b64decode(policy_file["content"], validate=True)
+              policy = json.loads(policy_bytes.decode("utf-8"))
+              never_merge = {int(value) for value in policy.get("never_merge", [])}
+          except Exception as exc:
+              print(f"FAIL — could not load trusted merge policy from main: {exc}")
+              sys.exit(1)
+          if pr in never_merge:
+              print(f"FAIL — PR #{pr} is registered as tracking-only in trusted main; this PR must never merge.")
+              sys.exit(1)
 
           print(f"CodeRabbit Gate: PR #{pr} head={head[:10]} base={base} author={author} (type={author_type})")
 

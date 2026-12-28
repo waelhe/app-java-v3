@@ -26,11 +26,13 @@ Queue discipline (protects the vendor's serial review quota):
 - Draft PRs, conflict-dirty PRs, and configured holds are reported, not touched.
 
 The butler NEVER: approves reviews, resolves threads, forges check-runs, or
-merges a PR whose required checks/threads are not already green (and GitHub
-enforces the ruleset server-side on every merge anyway).
+merges a PR whose required checks/threads are not already green. The permanent
+never_merge list is enforced by the trusted required CodeRabbit Gate and by
+cancelling existing auto-merge requests; GitHub's ruleset remains authoritative.
 
 Exit code: 0 always (a queue report, not a gate). Failures are logged per-item.
 """
+import base64
 import json
 import os
 import urllib.error
@@ -91,7 +93,7 @@ def load_config():
         with open(path) as f:
             return json.load(f)
     except (OSError, ValueError):
-        return {"hold": [], "order": "lifo", "max_reruns": 3, "comment_reviews": True}
+        return {"hold": [], "never_merge": [], "order": "lifo", "max_reruns": 3, "comment_reviews": True}
 
 
 def unresolved_threads(number):
@@ -103,6 +105,56 @@ def unresolved_threads(number):
     except Exception:
         return None
 
+
+
+def disable_auto_merge(node_id):
+    """Remove an existing GitHub auto-merge request for a never-merge PR."""
+    mutation = (
+        "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id})"
+        "{pullRequest{number}}}"
+    )
+    result = gql(mutation, {"id": node_id})
+    if result.get("errors"):
+        raise RuntimeError(f"GitHub could not disable auto-merge: {result['errors']}")
+    pull = result.get("data", {}).get("disablePullRequestAutoMerge", {}).get("pullRequest")
+    if not pull or not pull.get("number"):
+        raise RuntimeError("GitHub did not confirm removal of the auto-merge request")
+    return True
+
+
+def required_checks_green(row):
+    required = row.get("required", {})
+    return bool(REQUIRED_CHECKS) and all(
+        (required.get(name) or {}).get("status") == "completed"
+        and (required.get(name) or {}).get("conclusion") == "success"
+        for name in REQUIRED_CHECKS
+    )
+
+
+def required_checks_inflight(row):
+    return any(
+        (row.get("required", {}).get(name) or {}).get("status") in ("queued", "in_progress")
+        for name in REQUIRED_CHECKS
+    )
+
+
+def can_enable_auto_merge(row):
+    return (
+        not row.get("never_merge")
+        and not row.get("draft")
+        and not row.get("automerge")
+        and row.get("state") in ("blocked", "has_hooks", "unknown")
+    )
+
+
+def should_direct_merge(row):
+    return (
+        not row.get("never_merge")
+        and row.get("state") == "clean"
+        and required_checks_green(row)
+        and row.get("threads_unresolved") == 0
+        and not required_checks_inflight(row)
+    )
 
 def enable_auto_merge(node_id):
     m = ("mutation($id:ID!){enablePullRequestAutoMerge(input:{pullRequestId:$id, mergeMethod:SQUASH})"
@@ -127,6 +179,7 @@ def run_id_from_check(check):
 def main():
     cfg = load_config()
     hold = set(cfg.get("hold", []))
+    never_merge = set(cfg.get("never_merge", []))
     order = cfg.get("order", "lifo")
     max_reruns = int(cfg.get("max_reruns", 3))
 
@@ -162,19 +215,18 @@ def main():
         required = {c: checks.get(c) for c in REQUIRED_CHECKS}
         rows.append({
             "n": n, "title": p["title"][:72], "state": d.get("mergeable_state"),
-            "held": n in hold, "behind": behind_by, "head": d["head"]["sha"][:10],
+            "held": n in hold, "never_merge": n in never_merge,
+            "behind": behind_by, "head": d["head"]["sha"][:10],
             "ref": d["head"]["ref"],
             "threads_unresolved": len(threads) if threads is not None else "?",
             "automerge": bool(info.get("autoMergeRequest")), "required": required,
         })
 
     def green(r):
-        return all((r["required"].get(c) or {}).get("conclusion") == "success"
-                   for c in REQUIRED_CHECKS)
+        return required_checks_green(r)
 
     def inflight(r):
-        return any((r["required"].get(c) or {}).get("status") in ("queued", "in_progress")
-                   for c in REQUIRED_CHECKS)
+        return required_checks_inflight(r)
 
     actions = []
     # ---------------- free actions (no review quota consumed) ----------------
@@ -182,13 +234,25 @@ def main():
         if r.get("state") == "draft-skip":
             continue
         n = r["n"]
-        if not r["automerge"] and r["state"] in ("blocked", "has_hooks", "unknown"):
+        if r.get("never_merge"):
+            # GitHub auto-merge is an independent service once enabled. Cancel
+            # any existing request as well as blocking every butler merge path.
+            if r.get("automerge"):
+                try:
+                    disable_auto_merge(node_ids[n])
+                    r["automerge"] = False
+                    actions.append((n, "auto-merge-disabled:tracking-only"))
+                except Exception as e:
+                    actions.append((n, f"auto-merge-disable-failed:{str(e)[:100]}"))
+            actions.append((n, "never-merge:tracking-only"))
+            continue
+        if can_enable_auto_merge(r):
             out = enable_auto_merge(node_ids[n])
             ok = bool(out.get("data", {}).get("enablePullRequestAutoMerge"))
             actions.append((n, "auto-merge-enable" if ok else
                             f"auto-merge-fail:{str(out.get('errors'))[:60]}"))
             r["automerge"] = ok
-        if r["state"] == "clean" and green(r) and r["threads_unresolved"] == 0 and not inflight(r):
+        if should_direct_merge(r):
             try:
                 call(f"{API}/repos/{REPO_PATH}/pulls/{n}/merge", "PUT",
                      {"merge_method": "squash", "sha": details[n]["head"]["sha"]})
@@ -215,7 +279,7 @@ def main():
     acted = None
     if not coderabbit_inflight:
         candidates = [r for r in rows
-                      if r.get("state") != "draft-skip" and not r.get("held")
+                      if r.get("state") != "draft-skip" and not r.get("held") and not r.get("never_merge")
                       and r.get("threads_unresolved") == 0 and not inflight(r)
                       and not green(r)]
         candidates.sort(key=lambda r: -r["n"] if order == "lifo" else r["n"])
@@ -280,7 +344,7 @@ def main():
              ("…" if (r["required"].get(c) or {}).get("status") in ("queued", "in_progress") else
               ("✖" if (r["required"].get(c) or {}).get("conclusion") == "failure" else "–")))
             for c in REQUIRED_CHECKS)
-        note = "held (campaign)" if r.get("held") else ""
+        note = "never merge (tracking-only)" if r.get("never_merge") else ("held (review quota)" if r.get("held") else "")
         if isinstance(r.get("threads_unresolved"), int) and r["threads_unresolved"] > 0:
             note += f" needs agent: {r['threads_unresolved']} unresolved threads"
         if r.get("state") == "dirty":
