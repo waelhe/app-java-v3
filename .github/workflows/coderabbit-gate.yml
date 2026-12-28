@@ -85,6 +85,12 @@ jobs:
     # the roof, not its logic.
     timeout-minutes: 75
     steps:
+      - name: Checkout trusted human-approval policy from PR base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: trusted-policy
+          persist-credentials: false
       - name: Gate - CodeRabbit review (human PRs) or all-checks-green (bot PRs)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -93,6 +99,12 @@ jobs:
         run: |
           python3 - <<'PY'
           import base64, json, os, re, sys, time, urllib.request
+
+          sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "trusted-policy", ".ci"))
+          from human_review_policy import (
+              has_required_current_human_approval,
+              summarize_current_head_human_reviews,
+          )
 
           repo = os.environ["REPO"]
           pr = int(os.environ["PR"])
@@ -165,6 +177,42 @@ jobs:
           if pr in never_merge:
               print(f"FAIL — PR #{pr} is registered as tracking-only in trusted main; this PR must never merge.")
               sys.exit(1)
+
+          required_human_approvals = policy.get("required_human_approvals", 1)
+          trusted_associations = policy.get(
+              "trusted_human_review_associations",
+              ["OWNER", "MEMBER", "COLLABORATOR"],
+          )
+          if not isinstance(required_human_approvals, int) or isinstance(required_human_approvals, bool) or required_human_approvals < 1:
+              print("FAIL — trusted merge policy has an invalid human-approval threshold.")
+              sys.exit(1)
+          try:
+              human_reviews = all_reviews(pr)
+              human_summary = summarize_current_head_human_reviews(
+                  human_reviews,
+                  head_sha=head,
+                  pull_author=author,
+                  allowed_associations=trusted_associations,
+              )
+          except Exception as exc:
+              print(f"FAIL — could not verify current-head human approvals: {exc}")
+              sys.exit(1)
+          if not has_required_current_human_approval(
+              human_summary, required_approvals=required_human_approvals
+          ):
+              print(
+                  "FAIL — auto-merge requires "
+                  f"{required_human_approvals} approval(s) on exact current head {head[:10]} "
+                  "from a non-author OWNER/MEMBER/COLLABORATOR; "
+                  f"found {human_summary['approved_count']} qualifying approval(s), "
+                  f"changes requested by {human_summary['changes_requested_reviewers']}."
+              )
+              sys.exit(1)
+          print(
+              "PASS — current-head human approval: "
+              f"{human_summary['approved_count']}/{required_human_approvals} "
+              f"by trusted non-author reviewers on {head[:10]}."
+          )
 
           print(f"CodeRabbit Gate: PR #{pr} head={head[:10]} base={base} author={author} (type={author_type})")
 
