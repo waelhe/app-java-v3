@@ -62,3 +62,6 @@ GitHub ينصح باستخدام Fine-grained PAT بدلاً من PAT classic م
 ## 8. الاختبارات
 
 `.ci/tests/test_merge_queue_butler.py` يثبت أن الشريحة لا تُدمج حتى مع جميع الفحوص الخضراء، وأن #787 يبقى مرشحاً منفصلاً، وأن الخيوط أو الفحوص الناقصة/الجارية أو skipped لا تسمح بالدمج.
+
+
+**Ordering invariant:** the Butler evaluates permanent `never_merge` policy before Draft/hold short-circuits. A tracking-only PR that becomes Draft while an auto-merge request is already enabled must still have auto-merge disabled.
