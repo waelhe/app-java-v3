@@ -38,6 +38,11 @@ import os
 import urllib.error
 import urllib.request
 
+from human_review_policy import (
+    has_required_current_human_approval,
+    summarize_current_head_human_reviews,
+)
+
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 REPO_PATH = os.environ.get("GITHUB_REPOSITORY", "waelhe/app-java-v3")
 GQL = "https://api.github.com/graphql"
@@ -122,6 +127,35 @@ def disable_auto_merge(node_id):
     return True
 
 
+
+def all_pull_reviews(number):
+    """Fetch every review page; never decide approval from a partial list."""
+    out, page = [], 1
+    while True:
+        batch = call(f"{API}/repos/{REPO_PATH}/pulls/{number}/reviews?per_page=100&page={page}")
+        out.extend(batch)
+        if len(batch) < 100:
+            return out
+        page += 1
+
+
+def human_approval_summary(number, head_sha, pull_author, cfg):
+    reviews = all_pull_reviews(number)
+    allowed = cfg.get("trusted_human_review_associations", ["OWNER", "MEMBER", "COLLABORATOR"])
+    required = cfg.get("required_human_approvals", 1)
+    summary = summarize_current_head_human_reviews(
+        reviews,
+        head_sha=head_sha,
+        pull_author=pull_author,
+        allowed_associations=allowed,
+    )
+    summary["required_approvals"] = required
+    summary["approved"] = has_required_current_human_approval(
+        summary, required_approvals=required
+    )
+    return summary
+
+
 def required_checks_green(row):
     required = row.get("required", {})
     return bool(REQUIRED_CHECKS) and all(
@@ -143,9 +177,14 @@ def should_disable_auto_merge(row):
     """Tracking-only policy outranks draft/hold display state."""
     return bool(row.get("never_merge") and row.get("automerge"))
 
+def should_disable_auto_merge_for_missing_human_approval(row):
+    return bool(row.get("automerge") and row.get("human_approved") is not True)
+
+
 def can_enable_auto_merge(row):
     return (
         not row.get("never_merge")
+        and row.get("human_approved") is True
         and not row.get("draft")
         and not row.get("automerge")
         and row.get("state") in ("blocked", "has_hooks", "unknown")
@@ -155,6 +194,7 @@ def can_enable_auto_merge(row):
 def should_direct_merge(row):
     return (
         not row.get("never_merge")
+        and row.get("human_approved") is True
         and row.get("state") == "clean"
         and required_checks_green(row)
         and row.get("threads_unresolved") == 0
@@ -187,6 +227,9 @@ def main():
     never_merge = set(cfg.get("never_merge", []))
     order = cfg.get("order", "lifo")
     max_reruns = int(cfg.get("max_reruns", 3))
+    required_human_approvals = int(cfg.get("required_human_approvals", 1))
+    if required_human_approvals < 1:
+        raise ValueError("required_human_approvals must be at least one")
 
     opens = call(f"{API}/repos/{REPO_PATH}/pulls?state=open&per_page=100")
     rows, node_ids, details = [], {}, {}
@@ -194,9 +237,7 @@ def main():
 
     for p in opens:
         n = p["number"]
-        if p.get("draft"):
-            rows.append({"n": n, "state": "draft-skip", "title": p["title"][:72]})
-            continue
+        # Never-merge and existing auto-merge states must be observed even on Draft PRs.
         d = call(f"{API}/repos/{REPO_PATH}/pulls/{n}")
         details[n] = d
         try:
@@ -218,13 +259,22 @@ def main():
         if cr and cr.get("status") in ("queued", "in_progress"):
             coderabbit_inflight = True
         required = {c: checks.get(c) for c in REQUIRED_CHECKS}
+        review_summary = human_approval_summary(
+            n, d["head"]["sha"], d["user"]["login"], cfg
+        )
         rows.append({
-            "n": n, "title": p["title"][:72], "state": d.get("mergeable_state"),
+            "n": n, "title": p["title"][:72],
+            "state": "draft-skip" if p.get("draft") else d.get("mergeable_state"),
+            "draft": bool(p.get("draft")),
             "held": n in hold, "never_merge": n in never_merge,
             "behind": behind_by, "head": d["head"]["sha"][:10],
             "ref": d["head"]["ref"],
             "threads_unresolved": len(threads) if threads is not None else "?",
             "automerge": bool(info.get("autoMergeRequest")), "required": required,
+            "human_approved": review_summary["approved"],
+            "human_approval_count": review_summary["approved_count"],
+            "human_approval_required": review_summary["required_approvals"],
+            "human_changes_requested": review_summary["changes_requested_reviewers"],
         })
 
     def green(r):
@@ -249,6 +299,13 @@ def main():
                     actions.append((n, f"auto-merge-disable-failed:{str(e)[:100]}"))
             actions.append((n, "never-merge:tracking-only"))
             continue
+        if should_disable_auto_merge_for_missing_human_approval(r):
+            try:
+                disable_auto_merge(node_ids[n])
+                r["automerge"] = False
+                actions.append((n, "auto-merge-disabled:human-approval-missing"))
+            except Exception as e:
+                actions.append((n, f"auto-merge-disable-failed:human-approval:{str(e)[:100]}"))
         if r.get("state") == "draft-skip":
             continue
         if can_enable_auto_merge(r):
