@@ -6,6 +6,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / ".ci"))
 import merge_queue_butler as butler
+from human_review_policy import (
+    has_required_current_human_approval,
+    summarize_current_head_human_reviews,
+)
 
 
 class MergeQueueButlerPolicyTests(unittest.TestCase):
@@ -87,6 +91,64 @@ class MergeQueueButlerPolicyTests(unittest.TestCase):
             "status": "completed", "conclusion": "skipped"
         }
         self.assertFalse(butler.should_direct_merge(row))
+
+
+class HumanReviewPolicyTests(unittest.TestCase):
+    HEAD = "a" * 40
+
+    def review(self, login, state, *, commit_id=None, association="COLLABORATOR", user_type="User", submitted_at="2026-12-28T12:00:00Z", review_id=1):
+        return {
+            "id": review_id,
+            "user": {"login": login, "type": user_type},
+            "author_association": association,
+            "state": state,
+            "commit_id": commit_id or self.HEAD,
+            "submitted_at": submitted_at,
+        }
+
+    def summary(self, reviews):
+        return summarize_current_head_human_reviews(
+            reviews,
+            head_sha=self.HEAD,
+            pull_author="pr-author",
+            allowed_associations={"OWNER", "MEMBER", "COLLABORATOR"},
+        )
+
+    def test_one_trusted_non_author_current_head_approval_is_accepted(self):
+        summary = self.summary([self.review("maintainer", "APPROVED", association="OWNER")])
+        self.assertTrue(has_required_current_human_approval(summary, required_approvals=1))
+
+    def test_author_bot_stale_head_and_untrusted_association_do_not_count(self):
+        reviews = [
+            self.review("pr-author", "APPROVED", association="OWNER"),
+            self.review("bot[bot]", "APPROVED", user_type="Bot", association="OWNER"),
+            self.review("old-reviewer", "APPROVED", commit_id="b" * 40, association="OWNER"),
+            self.review("outside-user", "APPROVED", association="CONTRIBUTOR"),
+            self.review("commenter", "COMMENTED", association="MEMBER"),
+        ]
+        summary = self.summary(reviews)
+        self.assertEqual(summary["approved_count"], 0)
+        self.assertFalse(has_required_current_human_approval(summary, required_approvals=1))
+
+    def test_latest_review_by_each_reviewer_decides(self):
+        reviews = [
+            self.review("maintainer", "APPROVED", association="OWNER", submitted_at="2026-12-28T10:00:00Z", review_id=1),
+            self.review("maintainer", "CHANGES_REQUESTED", association="OWNER", submitted_at="2026-12-28T11:00:00Z", review_id=2),
+            self.review("second", "APPROVED", association="MEMBER", submitted_at="2026-12-28T12:00:00Z", review_id=3),
+        ]
+        summary = self.summary(reviews)
+        self.assertEqual(summary["approved_reviewers"], ["second"])
+        self.assertEqual(summary["changes_requested_reviewers"], ["maintainer"])
+        self.assertFalse(has_required_current_human_approval(summary, required_approvals=1))
+
+    def test_comment_or_dismissed_review_is_not_approval(self):
+        for state in ("COMMENTED", "DISMISSED", "PENDING"):
+            summary = self.summary([self.review("maintainer", state, association="OWNER")])
+            self.assertFalse(has_required_current_human_approval(summary, required_approvals=1))
+
+    def test_invalid_zero_approval_threshold_fails_closed(self):
+        summary = self.summary([self.review("maintainer", "APPROVED", association="OWNER")])
+        self.assertFalse(has_required_current_human_approval(summary, required_approvals=0))
 
 
 if __name__ == "__main__":
