@@ -7,8 +7,9 @@ name: Merge Queue Butler
 #
 # Documented mechanisms only:
 # - GitHub auto-merge (enablePullRequestAutoMerge) — GitHub itself merges when
-#   every required check passes and review threads are resolved. The branch
-#   ruleset (22305466) stays sovereign; this workflow cannot bypass it.
+#   every required check passes and review threads are resolved. The required
+#   CodeRabbit Gate additionally enforces one trusted human approval on the
+#   exact current head. The branch ruleset (22305466) stays sovereign.
 # - PUT /repos/{owner}/{repo}/pulls/{n}/update-branch ("Update a pull request branch").
 # - POST /repos/{owner}/{repo}/actions/runs/{id}/rerun-failed and .../rerun.
 # - CodeRabbit on this OSS repository: auto-review is SKIPPED by the vendor
@@ -19,7 +20,8 @@ name: Merge Queue Butler
 #
 # Queue discipline: ONE review-consuming action per cycle, never while any
 # CodeRabbit review is in flight (serial vendor quota), never while the target
-# PR's own checks are still running. Draft/dirty/held PRs are reported only.
+# PR's own checks are still running. Draft/dirty/held PRs are reported only;
+# auto-merge stays disabled until a trusted current-head human approval exists.
 #
 # BUTLER_TOKEN (optional repo secret, user-scoped PAT): makes update-branch
 # pushes fire the full natural event chain (pull_request CI + pull_request_target
