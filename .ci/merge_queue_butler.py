@@ -12,9 +12,12 @@ Authority chain (official GitHub docs only, no invented mechanisms):
   and POST .../runs/{run_id}/rerun ("Re-run a workflow").
 - workflow_dispatch: POST /repos/{owner}/{repo}/actions/workflows/{id}/dispatches
   (GITHUB_TOKEN CAN trigger workflow_dispatch — documented exception).
-- CodeRabbit: reviews fire automatically on each synchronize (repo
-  .coderabbit.yaml: auto_review.enabled, auto_pause_after_reviewed_commits: 0);
-  "@coderabbitai review" is the documented re-request command for a stale head.
+- CodeRabbit: on this OSS repository the vendor's auto-review is skipped
+  (MEASURED 2026-12-28 on #863/#879 heads: "Review skipped: manual review
+  required for this OSS repository") — the documented "@coderabbitai review"
+  comment command is the trigger that actually lands a review round (the
+  34-round history on #860 is the standing evidence). The butler posts it
+  immediately after any branch update it performs, and for stale heads.
 
 Queue discipline (protects the vendor's serial review quota):
 - At most ONE review-consuming action (branch update / review re-request)
@@ -232,6 +235,12 @@ def main():
                             except urllib.error.HTTPError:
                                 pass
                         actions.append((r["n"], "dispatched-4-ci-workflows (gate needs event)"))
+                    # The review round must be requested explicitly (measured OSS
+                    # skip); the serial vendor quota serializes the queued rounds.
+                    if cfg.get("comment_reviews", True):
+                        call(f"{API}/repos/{REPO_PATH}/issues/{r['n']}/comments", "POST",
+                             {"body": "@coderabbitai review"})
+                        actions.append((r["n"], "request-code-rabbit-review"))
                 except urllib.error.HTTPError as e:
                     actions.append((r["n"], f"update-branch-fail:{e.code}"))
                 acted = r["n"]

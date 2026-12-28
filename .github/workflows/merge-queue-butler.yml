@@ -11,8 +11,11 @@ name: Merge Queue Butler
 #   ruleset (22305466) stays sovereign; this workflow cannot bypass it.
 # - PUT /repos/{owner}/{repo}/pulls/{n}/update-branch ("Update a pull request branch").
 # - POST /repos/{owner}/{repo}/actions/runs/{id}/rerun-failed and .../rerun.
-# - CodeRabbit auto-review on synchronize (.coderabbit.yaml auto_review) and the
-#   documented "@coderabbitai review" command for stale heads.
+# - CodeRabbit on this OSS repository: auto-review is SKIPPED by the vendor
+#   (measured 2026-12-28: "Review skipped: manual review required for this OSS
+#   repository" on fresh synchronize heads), so the documented
+#   "@coderabbitai review" comment command is the trigger the butler uses to
+#   land each review round (the 34-round history on #860 is the evidence).
 #
 # Queue discipline: ONE review-consuming action per cycle, never while any
 # CodeRabbit review is in flight (serial vendor quota), never while the target
