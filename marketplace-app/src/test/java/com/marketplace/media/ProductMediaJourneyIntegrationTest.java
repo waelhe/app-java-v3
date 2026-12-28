@@ -97,7 +97,7 @@ class ProductMediaJourneyIntegrationTest {
         when(providerLookupPort.findByUserId(ownerId))
                 .thenReturn(Optional.of(new ProviderSummary(providerId, "P", "VERIFIED", ownerId)));
         when(storage.verifyUploaded(anyString(), anyString(), eq(1024L))).thenReturn(true);
-        when(storage.presignUpload(anyString(), anyString())).thenReturn("https://signed-put");
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://signed-put");
         when(storage.presignDownload(anyString())).thenReturn("https://signed-get");
     }
 
