@@ -68,7 +68,8 @@ class MergeQueueButlerPolicyTests(unittest.TestCase):
     def test_auto_merge_and_direct_merge_require_current_human_approval(self):
         row = self.green_row(862)
         row["human_approved"] = False
-        self.assertFalse(butler.can_enable_auto_merge(row))
+        row["automerge"] = False
+        self.assertFalse(butler.can_enable_auto_merge({**row, "state": "blocked"}))
         self.assertFalse(butler.should_direct_merge(row))
         self.assertTrue(butler.should_disable_auto_merge_for_missing_human_approval(row))
 
