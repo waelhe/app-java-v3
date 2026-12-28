@@ -81,7 +81,7 @@ class ReviewMediaServiceTest {
         when(reviewMediaRepository.countByReviewId(reviewId)).thenReturn(2L);
         when(reviewMediaRepository.save(any(ReviewMedia.class)))
                 .thenAnswer(call -> call.getArgument(0));
-        when(s3.presignUpload(anyString(), eq("image/jpeg"), anyLong())).thenReturn("https://upload.test");
+        when(s3.presignUpload(anyString(), eq("image/jpeg"), eq(1024L))).thenReturn("https://upload.test");
 
         ReviewMediaService.ReviewMediaUploadView view =
                 service.requestUpload(reviewId, "IMAGE/JPEG", 1024L, authentication);
@@ -92,6 +92,7 @@ class ReviewMediaServiceTest {
         assertEquals(Duration.ofMinutes(15), view.urlLifetime());
         // the position serializes per review (the #241 advisory-lock shape)
         verify(reviewMediaRepository).lockPositionAllocation(reviewId.toString());
+        verify(s3).presignUpload(view.objectKey(), "image/jpeg", 1024L);
     }
 
     @Test
@@ -122,10 +123,13 @@ class ReviewMediaServiceTest {
         when(reviewMediaRepository.countByReviewId(reviewId)).thenReturn(0L);
         when(reviewMediaRepository.save(any(ReviewMedia.class)))
                 .thenAnswer(call -> call.getArgument(0));
-        when(s3.presignUpload(anyString(), anyString(), anyLong())).thenReturn("https://upload.test");
+        when(s3.presignUpload(anyString(), eq("image/jpeg"), eq(1024L))).thenReturn("https://upload.test");
 
-        assertTrue(service.requestUpload(reviewId, "image/jpeg", 1024L, authentication).uploadUrl()
-                .equals("https://upload.test"));
+        ReviewMediaService.ReviewMediaUploadView view =
+                service.requestUpload(reviewId, "image/jpeg", 1024L, authentication);
+
+        assertEquals("https://upload.test", view.uploadUrl());
+        verify(s3).presignUpload(view.objectKey(), "image/jpeg", 1024L);
     }
 
     @Test
