@@ -17,6 +17,7 @@ import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest;
+import software.amazon.awssdk.services.s3.presigner.model.PresignedPutObjectRequest;
 import software.amazon.awssdk.services.s3.presigner.model.PutObjectPresignRequest;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 
@@ -148,6 +149,15 @@ final class S3MediaStorage implements AutoCloseable {
      * bytes before the confirm edge's HeadObject ever noticed.</p>
      */
     String presignUpload(String objectKey, String contentType, long sizeBytes) {
+        return presignUploadRequest(objectKey, contentType, sizeBytes).url().toString();
+    }
+
+    /**
+     * Builds the exact presigned PUT used by {@link #presignUpload}; package
+     * visibility lets the storage tests assert the signed header values
+     * returned by the SDK, not only the names embedded in the URL.
+     */
+    PresignedPutObjectRequest presignUploadRequest(String objectKey, String contentType, long sizeBytes) {
         PutObjectRequest putObject = PutObjectRequest.builder()
                 .bucket(bucket)
                 .key(objectKey)
@@ -158,7 +168,7 @@ final class S3MediaStorage implements AutoCloseable {
                 .signatureDuration(presignTtl)
                 .putObjectRequest(putObject)
                 .build();
-        return presigner.presignPutObject(presign).url().toString();
+        return presigner.presignPutObject(presign);
     }
 
     /**
