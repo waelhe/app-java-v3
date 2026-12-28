@@ -134,12 +134,25 @@ final class S3MediaStorage implements AutoCloseable {
 
     /**
      * Presigns a single-object PUT for the given key. Pure signing — no network.
+     *
+     * <p><b>F-004 (adversarial review 2026-12-01): the size rides the
+     * signature.</b> The declared {@code sizeBytes} becomes the signed
+     * {@code Content-Length} header ({@code X-Amz-SignedHeaders} then
+     * carries {@code content-length} alongside {@code content-type} and
+     * {@code host} — measured on the project's own SDK line, 2.57.3), so
+     * the STORAGE itself rejects a PUT whose body length differs from the
+     * size the server validated against {@code maxUploadBytes}: the
+     * signature covers exactly the declared bytes, and SigV4 validates
+     * every header it signed. The old shape signed the type alone — a
+     * client could declare 100KB, PUT 10GB, and the bucket paid for the
+     * bytes before the confirm edge's HeadObject ever noticed.</p>
      */
-    String presignUpload(String objectKey, String contentType) {
+    String presignUpload(String objectKey, String contentType, long sizeBytes) {
         PutObjectRequest putObject = PutObjectRequest.builder()
                 .bucket(bucket)
                 .key(objectKey)
                 .contentType(contentType)
+                .contentLength(sizeBytes)
                 .build();
         PutObjectPresignRequest presign = PutObjectPresignRequest.builder()
                 .signatureDuration(presignTtl)
