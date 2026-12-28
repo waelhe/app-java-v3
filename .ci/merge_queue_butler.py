@@ -35,6 +35,7 @@ Exit code: 0 always (a queue report, not a gate). Failures are logged per-item.
 import base64
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 
@@ -66,8 +67,6 @@ REQUIRED_CHECKS = [
 # workflows directly and reports the CodeRabbit-Gate gap for that head.
 BUTLER_TOKEN = os.environ.get("BUTLER_TOKEN") or ""
 TOKEN = BUTLER_TOKEN if BUTLER_TOKEN else os.environ.get("GITHUB_TOKEN", "")
-
-CI_WORKFLOWS = ["ci.yml", "integration-test.yml", "codeql.yml", "container-scan.yml"]
 
 
 def call(url, method="GET", payload=None):
@@ -102,11 +101,22 @@ def load_config():
 
 
 def unresolved_threads(number):
-    q = ("query($n:Int!){repository(owner:\"waelhe\",name:\"app-java-v3\"){pullRequest(number:$n)"
-         "{reviewThreads(first:100){nodes{isResolved isOutdated}}}}}")
+    """EVERY review-thread page (cursor-paginated); an incomplete read is
+    UNKNOWN (None), never an empty list — the first 100 being resolved must
+    not hide an unresolved thread on a later page (CodeRabbit review finding).
+    """
+    q = ("query($n:Int!,$after:String){repository(owner:\"waelhe\",name:\"app-java-v3\"){pullRequest(number:$n)"
+         "{reviewThreads(first:100,after:$after){nodes{isResolved isOutdated}"
+         "pageInfo{hasNextPage endCursor}}}}}")
     try:
-        nodes = gql(q, {"n": number})["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
-        return [t for t in nodes if not t.get("isResolved")]
+        unresolved, after = [], None
+        while True:
+            result = gql(q, {"n": number, "after": after})
+            rt = result["data"]["repository"]["pullRequest"]["reviewThreads"]
+            unresolved.extend(t for t in rt["nodes"] if not t.get("isResolved"))
+            if not rt["pageInfo"]["hasNextPage"]:
+                return unresolved
+            after = rt["pageInfo"]["endCursor"]
     except Exception:
         return None
 
@@ -238,51 +248,80 @@ def main():
     if required_human_approvals < 1:
         raise ValueError("required_human_approvals must be at least one")
 
-    opens = call(f"{API}/repos/{REPO_PATH}/pulls?state=open&per_page=100")
+    opens = []
+    page = 1
+    while True:  # every open-PR page — the 101st PR must be counted too
+        batch = call(f"{API}/repos/{REPO_PATH}/pulls?state=open&per_page=100&page={page}")
+        opens.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
     rows, node_ids, details = [], {}, {}
     coderabbit_inflight = False
+    reviews_state_unknown = False  # any unreadable review/check state blocks new review actions
 
     for p in opens:
         n = p["number"]
-        # Never-merge and existing auto-merge states must be observed even on Draft PRs.
-        d = call(f"{API}/repos/{REPO_PATH}/pulls/{n}")
-        details[n] = d
+        # Per-PR isolation (CodeRabbit review finding): one PR's read failure
+        # must never abort the whole cycle — the known cancellations for the
+        # other PRs still execute; only NEW review-consuming actions stay
+        # blocked while any review state is unverifiable.
         try:
-            cmp = call(f"{API}/repos/{REPO_PATH}/compare/{d['base']['ref']}...{d['head']['ref']}")
-            behind_by = cmp.get("behind_by", 0)
-        except urllib.error.HTTPError:
-            behind_by = None
-        q = ("query($n:Int!){repository(owner:\"waelhe\",name:\"app-java-v3\"){pullRequest(number:$n)"
-             "{id autoMergeRequest{enabledAt}}}}")
-        info = gql(q, {"n": n})["data"]["repository"]["pullRequest"]
-        node_ids[n] = info["id"]
-        threads = unresolved_threads(n)
-        try:
-            crs = call(f"{API}/repos/{REPO_PATH}/commits/{d['head']['sha']}/check-runs?per_page=100")
-            checks = {c["name"]: c for c in crs.get("check_runs", [])}
-        except urllib.error.HTTPError:
+            # Never-merge and existing auto-merge states must be observed even on Draft PRs.
+            d = call(f"{API}/repos/{REPO_PATH}/pulls/{n}")
+            details[n] = d
+            try:
+                cmp = call(f"{API}/repos/{REPO_PATH}/compare/{d['base']['ref']}...{d['head']['ref']}")
+                behind_by = cmp.get("behind_by", 0)
+            except urllib.error.HTTPError:
+                behind_by = None
+            q = ("query($n:Int!){repository(owner:\"waelhe\",name:\"app-java-v3\"){pullRequest(number:$n)"
+                 "{id autoMergeRequest{enabledAt}}}}")
+            info = gql(q, {"n": n})["data"]["repository"]["pullRequest"]
+            node_ids[n] = info["id"]
+            threads = unresolved_threads(n)
+            checks_unknown = False
             checks = {}
-        cr = checks.get("CodeRabbit")
-        if cr and cr.get("status") in ("queued", "in_progress"):
-            coderabbit_inflight = True
-        required = {c: checks.get(c) for c in REQUIRED_CHECKS}
-        review_summary = human_approval_summary(
-            n, d["head"]["sha"], d["user"]["login"], cfg
-        )
-        rows.append({
-            "n": n, "title": p["title"][:72],
-            "state": "draft-skip" if p.get("draft") else d.get("mergeable_state"),
-            "draft": bool(p.get("draft")),
-            "held": n in hold, "never_merge": n in never_merge,
-            "behind": behind_by, "head": d["head"]["sha"][:10],
-            "ref": d["head"]["ref"],
-            "threads_unresolved": len(threads) if threads is not None else "?",
-            "automerge": bool(info.get("autoMergeRequest")), "required": required,
-            "human_approved": review_summary["approved"],
-            "human_approval_count": review_summary["approved_count"],
-            "human_approval_required": review_summary["required_approvals"],
-            "human_changes_requested": review_summary["changes_requested_reviewers"],
-        })
+            run_list, cpage = [], 1
+            while True:  # every check-run page before ANY in-flight decision
+                batch = call(
+                    f"{API}/repos/{REPO_PATH}/commits/{d['head']['sha']}/check-runs?per_page=100&page={cpage}"
+                ).get("check_runs", [])
+                run_list.extend(batch)
+                if len(batch) < 100:
+                    break
+                cpage += 1
+            checks = {c["name"]: c for c in run_list}
+            cr = checks.get("CodeRabbit")
+            if cr and cr.get("status") in ("queued", "in_progress"):
+                coderabbit_inflight = True
+            required = {c: checks.get(c) for c in REQUIRED_CHECKS}
+            review_summary = human_approval_summary(
+                n, d["head"]["sha"], d["user"]["login"], cfg
+            )
+            if threads is None:
+                reviews_state_unknown = True
+            rows.append({
+                "n": n, "title": p["title"][:72],
+                "state": "draft-skip" if p.get("draft") else d.get("mergeable_state"),
+                "draft": bool(p.get("draft")),
+                "held": n in hold, "never_merge": n in never_merge,
+                "behind": behind_by, "head": d["head"]["sha"][:10],
+                "ref": d["head"]["ref"],
+                "threads_unresolved": len(threads) if threads is not None else "?",
+                "automerge": bool(info.get("autoMergeRequest")), "required": required,
+                "human_approved": review_summary["approved"],
+                "human_approval_count": review_summary["approved_count"],
+                "human_approval_required": review_summary["required_approvals"],
+                "human_changes_requested": review_summary["changes_requested_reviewers"],
+            })
+        except Exception as exc:
+            # A read failure on ONE PR must not stop the others (review finding):
+            # record the error row and keep the cycle's safe actions running.
+            reviews_state_unknown = True
+            rows.append({"n": n, "title": p["title"][:72], "state": "read-error",
+                         "error": str(exc)[:120]})
+            continue
 
     def green(r):
         return required_checks_green(r)
@@ -323,9 +362,20 @@ def main():
             r["automerge"] = ok
         if should_direct_merge(r):
             try:
-                call(f"{API}/repos/{REPO_PATH}/pulls/{n}/merge", "PUT",
-                     {"merge_method": "squash", "sha": details[n]["head"]["sha"]})
-                actions.append((n, "merged-clean"))
+                # The merge path itself re-verifies the approval at EXECUTION
+                # time (CodeRabbit architecture finding): the row's summary was
+                # read at cycle start; an approval withdrawn since must stop
+                # the merge, not ride the stale snapshot.
+                fresh = human_approval_summary(
+                    n, details[n]["head"]["sha"], details[n]["user"]["login"], cfg
+                )
+                if fresh["approved"] is not True:
+                    actions.append((n, "merge-skipped:human-approval-withdrawn"))
+                    r["human_approved"] = False
+                else:
+                    call(f"{API}/repos/{REPO_PATH}/pulls/{n}/merge", "PUT",
+                         {"merge_method": "squash", "sha": details[n]["head"]["sha"]})
+                    actions.append((n, "merged-clean"))
             except urllib.error.HTTPError as e:
                 actions.append((n, f"merge-rejected:{e.code}"))
         for name in REQUIRED_CHECKS:
@@ -342,13 +392,20 @@ def main():
                 except urllib.error.HTTPError:
                     pass
 
-    # ------------- dispatch the CI workflows for tokenless updates -------------
-    # (only relevant in GITHUB_TOKEN mode; PAT pushes fire everything naturally)
+    # ------------- tokenless note: NO CI dispatch -------------
+    # (CodeRabbit review finding): a workflow_dispatch run of the CI workflows
+    # can create the required check-run NAMES on a moved head without the PR
+    # context — e.g. Dependency Review only reviews PR dependency diffs — so a
+    # dispatched run is NOT equivalent evidence for the merge gate. The butler
+    # therefore never fakes those names in GITHUB_TOKEN mode: only the
+    # PAT-driven natural event chain (or the owner's own push) produces the
+    # real pull_request runs. The cycle report carries the gap instead.
     # ---------------- one review-consuming action per cycle ----------------
     acted = None
-    if not coderabbit_inflight:
+    if not coderabbit_inflight and not reviews_state_unknown:
         candidates = [r for r in rows
-                      if r.get("state") != "draft-skip" and not r.get("held") and not r.get("never_merge")
+                      if r.get("state") not in ("draft-skip", "dirty", "read-error")
+                      and not r.get("held") and not r.get("never_merge")
                       and r.get("threads_unresolved") == 0 and not inflight(r)
                       and not green(r)]
         candidates.sort(key=lambda r: -r["n"] if order == "lifo" else r["n"])
@@ -357,17 +414,28 @@ def main():
             cr_ok = bool(cr) and cr.get("conclusion") == "success"
             gate = r["required"].get("CodeRabbit Gate")
             if r.get("behind") and r.get("state") != "dirty" and not cr_ok:
+                old_head = details[r["n"]]["head"]["sha"]
                 try:
                     call(f"{API}/repos/{REPO_PATH}/pulls/{r['n']}/update-branch", "PUT", {})
                     actions.append((r["n"], "update-branch"))
-                    if not BUTLER_TOKEN:  # tokenless: dispatch CI on the new head
-                        for wf in CI_WORKFLOWS:
-                            try:
-                                call(f"{API}/repos/{REPO_PATH}/actions/workflows/{wf}/dispatches",
-                                     "POST", {"ref": r["ref"]})
-                            except urllib.error.HTTPError:
-                                pass
-                        actions.append((r["n"], "dispatched-4-ci-workflows (gate needs event)"))
+                    # update-branch is ASYNC (202 Accepted): wait for the new
+                    # head to actually appear before doing anything else with
+                    # the branch name — dispatching or requesting a review on
+                    # the pre-update SHA reviews the WRONG head (review finding).
+                    new_head = None
+                    deadline = time.time() + 180
+                    while time.time() < deadline:
+                        d_now = call(f"{API}/repos/{REPO_PATH}/pulls/{r['n']}")
+                        if d_now["head"]["sha"] != old_head:
+                            new_head = d_now["head"]["sha"]
+                            break
+                        time.sleep(15)
+                    if new_head is None:
+                        actions.append((r["n"], "update-branch: head did not move within 180s — no review requested"))
+                        acted = r["n"]
+                        break
+                    if not BUTLER_TOKEN:
+                        actions.append((r["n"], "tokenless mode: head updated; PR-gate runs need the PAT natural chain or an owner push — no dispatch (non-equivalent names)"))
                     # The review round must be requested explicitly (measured OSS
                     # skip); the serial vendor quota serializes the queued rounds.
                     if cfg.get("comment_reviews", True):
@@ -389,7 +457,9 @@ def main():
                 if rid:
                     try:
                         runinfo = call(f"{API}/repos/{REPO_PATH}/actions/runs/{rid}")
-                        if runinfo.get("head_sha", "").startswith(r["head"]):
+                        # The rerun cap applies to gate re-runs too (review finding).
+                        if (runinfo.get("head_sha", "").startswith(r["head"])
+                                and runinfo.get("run_attempt", 1) <= max_reruns):
                             call(f"{API}/repos/{REPO_PATH}/actions/runs/{rid}/rerun", "POST")
                             actions.append((r["n"], "rerun-gate-run (same head)"))
                             acted = r["n"]
@@ -400,13 +470,17 @@ def main():
     # ---------------- report ----------------
     lines = ["# Merge Queue Butler — cycle report", "",
              f"open PRs: {len(opens)} | identity: "
-             f"{'PAT (full chain)' if BUTLER_TOKEN else 'GITHUB_TOKEN (dispatch mode)'} | "
-             f"CodeRabbit in-flight: {coderabbit_inflight} | action this cycle: {acted}",
+             f"{'PAT (full chain)' if BUTLER_TOKEN else 'GITHUB_TOKEN (report-only for moved heads)'} | "
+             f"CodeRabbit in-flight: {coderabbit_inflight} | "
+             f"reviews state unknown: {reviews_state_unknown} | action this cycle: {acted}",
              "", "| # | state | behind | human approval | threads | auto-merge | 6 required checks | note |",
-             "|---|---|---|---|---|---|---|---|"]
+             "|---|---|---|---|---|---|---|---|" ]
     for r in sorted(rows, key=lambda r: -r.get("n", 0)):
         if r.get("state") == "draft-skip":
             lines.append(f"| {r['n']} | draft | - | - | - | - | - | skipped |")
+            continue
+        if r.get("state") == "read-error":
+            lines.append(f"| {r['n']} | read-error | - | - | - | - | - | {r.get('error', '')} — review actions blocked |")
             continue
         cells = ", ".join(
             ("✔" if (r["required"].get(c) or {}).get("conclusion") == "success" else

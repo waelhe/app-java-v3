@@ -56,9 +56,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Checkout butler script from the run's ref (main when scheduled)
+      - name: Checkout the trusted main definition (never the dispatch ref)
+        # Security (CodeRabbit review finding, CWE-266): workflow_dispatch lets
+        # any writer pick an arbitrary ref — without an explicit ref this
+        # checkout would load THAT branch's job definition and script while the
+        # step env carries BUTLER_TOKEN to them. The definition always comes
+        # from main (the same trusted-definition policy coderabbit-gate.yml
+        # applies to pull_request_target).
         uses: actions/checkout@v4
         with:
+          ref: main
           persist-credentials: false
 
       - name: Set up Python

@@ -169,7 +169,11 @@ jobs:
           # The trusted helper was checked out from that same base SHA above.
           try:
               policy_file = call(f"/contents/.ci/merge_queue_butler.json?ref={base_sha}")
-              policy_bytes = base64.b64decode(policy_file["content"], validate=True)
+              # Review finding (2026-12-28): the Contents API may wrap the base64
+              # value with newlines — validate=True rejects them and the gate
+              # would fail before any approval check. Strip ALL whitespace first.
+              policy_bytes = base64.b64decode(
+                  "".join(policy_file["content"].split()), validate=True)
               policy = json.loads(policy_bytes.decode("utf-8"))
               never_merge = {int(value) for value in policy.get("never_merge", [])}
           except Exception as exc:
@@ -214,6 +218,29 @@ jobs:
               f"{human_summary['approved_count']}/{required_human_approvals} "
               f"by trusted non-author reviewers on {head[:10]}."
           )
+
+          def reverify_human_approval(reason):
+              # Review finding (2026-12-28): the approval was verified ONCE before
+              # the wait loops below; a withdrawal during the wait must not ride
+              # the stale verdict — every success exit re-reads the reviews and
+              # re-verifies on the SAME head before passing.
+              reviews_now = all_reviews(pr)
+              summary_now = summarize_current_head_human_reviews(
+                  reviews_now,
+                  head_sha=head,
+                  pull_author=author,
+                  allowed_associations=trusted_associations,
+              )
+              if not has_required_current_human_approval(
+                  summary_now, required_approvals=required_human_approvals
+              ):
+                  print(
+                      f"FAIL — {reason}: the current-head human approval no longer "
+                      f"holds (now {summary_now['approved_count']}/"
+                      f"{required_human_approvals}; changes requested by "
+                      f"{summary_now['changes_requested_reviewers']})."
+                  )
+                  sys.exit(1)
 
           print(f"CodeRabbit Gate: PR #{pr} head={head[:10]} base={base} author={author} (type={author_type})")
 
@@ -283,6 +310,7 @@ jobs:
                       sys.exit(1)
                   if not pending and not pending_statuses and not missing_expected:
                       names = sorted({c["name"] for c in checks})
+                      reverify_human_approval("bot-exemption path")
                       print(f"PASS — bot-exemption path: author {author} is a Git-provider bot "
                             f"(type={author_type}); CodeRabbit never reviews bot PRs without a seat "
                             f"(docs.coderabbit.ai/management/seat-assignment) and this repository has "
@@ -350,6 +378,7 @@ jobs:
                       print(f"FAIL — the latest CodeRabbit review on head {head[:10]} requests changes. Resolve the findings; with request_changes_workflow the bot re-approves once comments are resolved, the latest commit is reviewed, and checks pass.")
                       sys.exit(1)
                   if state in ("APPROVED", "COMMENTED"):
+                      reverify_human_approval("review path")
                       print(f"PASS — latest CodeRabbit review on head {head[:10]} is {state} (submitted {latest['submitted_at']}); status: {status_desc}")
                       sys.exit(0)
                   if state == "DISMISSED":
