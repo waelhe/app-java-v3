@@ -153,7 +153,7 @@ class MediaUploadFlowIntegrationTest {
         UUID providerId = UUID.randomUUID();
         UUID listingId = UUID.randomUUID();
         mockOwner(userId, providerId, listingId);
-        when(storage.presignUpload(anyString(), anyString()))
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong()))
                 .thenReturn("https://storage.example/signed-put");
         when(storage.verifyUploaded(anyString(), anyString(), any(Long.class))).thenReturn(true);
         when(storage.presignDownload(anyString()))
@@ -213,7 +213,7 @@ class MediaUploadFlowIntegrationTest {
         UUID providerId = UUID.randomUUID();
         UUID listingId = UUID.randomUUID();
         mockOwner(userId, providerId, listingId);
-        when(storage.presignUpload(anyString(), anyString())).thenReturn("https://u");
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://u");
         when(storage.presignDownload(anyString())).thenReturn("https://g");
 
         var first = mediaService.requestUpload(listingId, "image/png", 100L, null);
@@ -235,7 +235,7 @@ class MediaUploadFlowIntegrationTest {
         UUID providerId = UUID.randomUUID();
         UUID listingId = UUID.randomUUID();
         mockOwner(userId, providerId, listingId);
-        when(storage.presignUpload(anyString(), anyString())).thenReturn("https://u");
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://u");
 
         // @WithMockUser binds the SecurityContext to the TEST thread only —
         // the worker threads must carry the same authentication through the
@@ -292,7 +292,7 @@ class MediaUploadFlowIntegrationTest {
         UUID providerId = UUID.randomUUID();
         UUID listingId = UUID.randomUUID();
         mockOwner(userId, providerId, listingId);
-        when(storage.presignUpload(anyString(), anyString())).thenReturn("https://u");
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://u");
         when(storage.verifyUploaded(anyString(), anyString(), any(Long.class))).thenReturn(false);
 
         var view = mediaService.requestUpload(listingId, "image/webp", 512L, null);

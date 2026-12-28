@@ -91,7 +91,7 @@ class ProductMediaTargetTest {
         when(repository.findMaxPositionByProductId(productId)).thenReturn(0);
         when(repository.save(any(MediaAsset.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
-        when(storage.presignUpload(anyString(), anyString())).thenReturn("https://signed-put");
+        when(storage.presignUpload(anyString(), anyString(), org.mockito.ArgumentMatchers.anyLong())).thenReturn("https://signed-put");
 
         MediaService.MediaUploadView view =
                 service.requestProductUpload(productId, "image/jpeg", 1024L, authentication);

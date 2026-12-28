@@ -21,6 +21,7 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.security.core.Authentication;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -132,6 +133,8 @@ class OrdersServiceTest {
                 commercialPricingPort, orderPriceComponentRepository, checkoutDeliveryPort,
                 paymentIntentLookupPort);
         org.mockito.Mockito.lenient()
+                .when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(any(UUID.class)))
+                .thenReturn(true);        org.mockito.Mockito.lenient()
                 .when(commercialPricingPort.computeBreakdown(org.mockito.ArgumentMatchers.any(),
                         org.mockito.ArgumentMatchers.anyLong(),
                         org.mockito.ArgumentMatchers.any(),
@@ -595,6 +598,36 @@ class OrdersServiceTest {
     }
 
     @Test
+    void fulfillLetsAZeroTotalReplacementThroughWithoutAPaymentIntent() {
+        // F-001 follow-up (CodeRabbit review, Major): the EXCHANGE replacement
+        // (OrderReturnsService.complete) and a fully discounted basket freeze
+        // an honest ZERO total and reserve stock with NO payment intent — the
+        // payments module rejects a zero-amount intent, so no capture can
+        // ever exist. The F-001 gate must not pin that reserved stock behind
+        // a permanent 409; the seller ships the replacement and the stock is
+        // committed like any other fulfillment.
+        Order replacement = Order.placedWithBreakdown(consumer, "SAR", seller, 0, 0, 0, true);
+        assertThat(replacement.getTotalAmountMinor()).isZero();
+        replacement.confirm(java.time.Instant.now());
+        replacement.markStockReserved(); // the replacement's own reservation (the complete() edge sets it)
+        UUID product = UUID.randomUUID();
+        OrderItem line = OrderItem.snapshotOf(replacement.getId(),
+                CartItem.of(Cart.activeFor(consumer).getId(), product, null, 1, 0L, "SAR"));
+        when(orderRepository.findByIdForUpdate(replacement.getId())).thenReturn(Optional.of(replacement));
+        when(orderItemRepository.findByOrderId(replacement.getId())).thenReturn(List.of(line));
+        when(orderRepository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        Order fulfilled = service.fulfill(replacement.getId());
+
+        assertThat(fulfilled.getStatus()).isEqualTo(OrderStatus.FULFILLED);
+        assertThat(fulfilled.isStockReserved()).as("the reservation is committed, never leaked").isFalse();
+        verify(productStockPort).commit(Map.of(product, 1));
+        verify(eventPublisher).publishEvent(new OrderFulfilledEvent(replacement.getId(), consumer));
+        // The locked capture read is never taken — there is no money row to lock.
+        verify(paymentIntentLookupPort, never()).isOrderPaymentCapturedForUpdate(any(UUID.class));
+    }
+
+    @Test
     void cancelFromPlacedIsLegalAndPublishesWithTheReason() {
         Order order = placedOrder();
         when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
@@ -863,6 +896,73 @@ class OrdersServiceTest {
         assertThat(fulfilled.order().getStatus()).isEqualTo(OrderStatus.FULFILLED);
         verify(productStockPort).commit(any());
         verify(eventPublisher).publishEvent(new OrderFulfilledEvent(order.getId(), consumer));
+    }
+
+    @Test
+    void fulfillForSellerRefusesBeforeThePaymentIsCaptured() {
+        Order order = soldOrder();
+        order.confirm(java.time.Instant.now());
+        order.markStockReserved();
+        when(orderRepository.findById(order.getId())).thenReturn(Optional.of(order));
+        when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(seller);
+        when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(order.getId())).thenReturn(false);
+
+        assertThatThrownBy(() -> service.fulfillForSeller(order.getId(), authentication))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("cannot be fulfilled before its payment is captured");
+
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.CONFIRMED);
+        verify(productStockPort, never()).commit(any());
+        verify(eventPublisher, never()).publishEvent(any(OrderFulfilledEvent.class));
+    }
+
+    @Test
+    void paymentIntentCanBeCreatedAfterSellerConfirmationWhileUnpaid() {
+        Order order = soldOrder();
+        order.confirm(java.time.Instant.now());
+        when(orderRepository.findById(order.getId())).thenReturn(Optional.of(order));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(consumer);
+        // The unpaid fact — the lenient default (captured=true) is the paid
+        // door; this order's money never landed, so the door stays open.
+        // Round 13: the door reads the settled family now.
+        when(paymentIntentLookupPort.isOrderPayableSettled(order.getId())).thenReturn(false);
+        var details = new com.marketplace.shared.api.PaymentIntentDetails(
+                UUID.randomUUID(), null, consumer, null, "CREATED",
+                com.marketplace.shared.api.PaymentIntentDetails.ORIGIN_ORDER,
+                5000L, "SAR", order.getId(), null);
+        when(orderPaymentPort.createForOrder(order.getId(), consumer, 5000L, "SAR"))
+                .thenReturn(details);
+
+        var result = service.requestPaymentIntent(order.getId(), authentication);
+
+        assertThat(result).isEqualTo(details);
+        assertThat(order.getPaymentIntentId()).isEqualTo(details.paymentIntentId());
+    }
+
+    @Test
+    void paymentIntentIsRefusedOnceThePaymentIsCollected() {
+        // CodeRabbit on F-001: the documented "unpaid" rule is enforced, not
+        // just stated — the captured payment closes this edge too (the
+        // settlement auto-confirmed the order; a re-request gets the honest
+        // 409, never the paid intent handed back). Round 13: the door reads
+        // the settled family — the money landing once closes the door even
+        // if a refund followed, so the stub rides the settled read.
+        Order order = soldOrder();
+        order.confirm(java.time.Instant.now());
+        when(orderRepository.findById(order.getId())).thenReturn(Optional.of(order));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(consumer);
+        when(paymentIntentLookupPort.isOrderPayableSettled(order.getId())).thenReturn(true);
+
+        assertThatThrownBy(() -> service.requestPaymentIntent(order.getId(), authentication))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("payment has been collected");
+
+        // The refusal is total: no engine call, no link write, no state move.
+        verify(orderPaymentPort, never()).createForOrder(any(), any(),
+                org.mockito.ArgumentMatchers.anyLong(), any());
+        verify(orderRepository, never()).save(any(Order.class));
+        assertThat(order.getPaymentIntentId()).isNull();
     }
 
     @Test

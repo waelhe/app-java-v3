@@ -66,10 +66,42 @@ public interface PaymentIntentRepository extends JpaRepository<PaymentIntent, UU
      * UPDATE (the confirm path) serializes on this same row lock, so the
      * sweep can never cancel an order whose money landed between its
      * unlocked pre-read and the cancellation edge.
+     *
+     * <p>     * F-001 follow-up (CodeRabbit full review on the fulfill gate, Major):
+     * the order's intent under the row's PESSIMISTIC_WRITE lock — the
+     * serialized captured-read the fulfillment edge rides. A concurrent
+     * refund ({@code OrderReturnsService.complete} → the refund port → the
+     * intent's UPDATE takes this same row lock) serializes against this
+     * read: the in-flight refund commits first → this read observes the
+     * refunded state and fulfillment refuses; the in-flight fulfillment
+     * commits first → the refund's UPDATE waits and lands on the FULFILLED
+     * order (the legitimate fulfill-then-RMA flow). The pre-fix plain read
+     * could sail past a refund that committed between the check and the
+     * order's save — goods shipped on refunded money.</p>
      */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select i from PaymentIntent i where i.orderId = :orderId")
     Optional<PaymentIntent> findByOrderIdForUpdate(@Param("orderId") UUID orderId);
+
+    /**
+     * F-001 follow-up (CodeRabbit full review on the refund leg, Minor):
+     * the intent row by primary key under the SAME PESSIMISTIC_WRITE lock
+     * the fulfillment gate rides — the refund path's own serialization
+     * half. {@code PaymentsService.refundPayment} loads the intent here,
+     * BEFORE the provider call, and the surrounding transaction holds the
+     * row lock through the remote refund and the local books write: the
+     * provider-call window (remote money already returned, local row still
+     * SUCCEEDED) is exactly where the pre-fix plain read let the
+     * fulfillment gate's locked read pass on stale capture truth and ship
+     * goods on refunded money. With both halves under one lock, either the
+     * refund commits first and the gate answers the refunded truth, or the
+     * gate commits first and the refund lands on the FULFILLED order (the
+     * legitimate fulfill-then-refund order — the money was captured at
+     * fulfillment time).
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select i from PaymentIntent i where i.id = :id")
+    Optional<PaymentIntent> findByIdForUpdate(@Param("id") UUID id);
 
     /**
      * Stage 8 (ADR-0004): the loan's intent — the V200
