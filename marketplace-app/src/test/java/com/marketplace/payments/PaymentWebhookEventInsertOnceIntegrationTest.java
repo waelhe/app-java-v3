@@ -131,29 +131,42 @@ class PaymentWebhookEventInsertOnceIntegrationTest {
     /**
      * The insert-as-serialization-point leg — the R10/WebhookEventRecorder
      * contract on two REAL threads with two REAL REQUIRES_NEW transactions
-     * against PostgreSQL: two concurrent deliveries of the same
-     * (provider, event_id) both attempt the inbox insert; the V42 key lets
-     * exactly ONE commit, the loser surfaces
-     * {@code DataIntegrityViolationException} at its own transactional
-     * boundary and rolls back leaving no row — exactly ONE row survives,
-     * the loser's answer is the exception arm the service answers
-     * "already processed", never a 5xx.
+     * against PostgreSQL, with the overlap PROVEN rather than hoped for
+     * (CodeRabbit on the E1 closure, adopted): the first delivery's
+     * transaction inserts the row and then STAYS OPEN — the insert flushed,
+     * nothing committed, the V42 unique-index entry held — until the second
+     * delivery's transaction has provably STARTED its own insert attempt;
+     * the bounded wait fails the leg outright when the overlap is absent,
+     * so the serialized race is deterministic, never a scheduling accident
+     * (a mere start-together latch lets the first courier commit before
+     * the second attempt begins, silently degrading this leg into a
+     * replay of the sequential case above). The V42 key then lets exactly
+     * ONE commit; the loser surfaces {@code DataIntegrityViolationException}
+     * at its own transactional boundary and rolls back leaving no row —
+     * exactly ONE row survives, the loser's answer is the exception arm
+     * the service answers "already processed", never a 5xx.
      */
     @Test
     void concurrentDeliveriesOfTheSameEventSerializeOnTheInsert_exactlyOneRowSurvives() throws Exception {
         String eventId = "evt_" + UUID.randomUUID();
-        CountDownLatch startTogether = new CountDownLatch(1);
+        CountDownLatch firstRowInserted = new CountDownLatch(1);
+        CountDownLatch secondAttemptStarted = new CountDownLatch(1);
         AtomicReference<DataIntegrityViolationException> loserFailure = new AtomicReference<>();
         ExecutorService couriers = Executors.newFixedThreadPool(2);
         try {
-            Future<Boolean> first = couriers.submit(() -> deliver("stripe", eventId, startTogether, loserFailure));
-            Future<Boolean> second = couriers.submit(() -> deliver("stripe", eventId, startTogether, loserFailure));
-            startTogether.countDown();
+            Future<Boolean> first = couriers.submit(() -> deliverHoldingTheTransactionOpen(
+                    eventId, firstRowInserted, secondAttemptStarted, loserFailure));
+            assertThat(firstRowInserted.await(10, TimeUnit.SECONDS))
+                    .as("the first delivery's insert ran inside its still-open transaction "
+                            + "before the second was launched")
+                    .isTrue();
+            Future<Boolean> second = couriers.submit(() -> deliverWhileTheFirstIsOpen(
+                    eventId, secondAttemptStarted, loserFailure));
             boolean firstWon = first.get(30, TimeUnit.SECONDS);
             boolean secondWon = second.get(30, TimeUnit.SECONDS);
 
             assertThat(firstWon ^ secondWon)
-                    .as("exactly one of the two concurrent deliveries wins the insert")
+                    .as("exactly one of the two overlapping deliveries wins the insert")
                     .isTrue();
             assertThat(loserFailure.get())
                     .as("the losing delivery surfaces DataIntegrityViolationException at its "
@@ -170,20 +183,61 @@ class PaymentWebhookEventInsertOnceIntegrationTest {
         }
     }
 
-    /** One delivery's insert attempt, in its own REQUIRES_NEW transaction. */
-    private boolean deliver(String provider, String eventId, CountDownLatch startTogether,
-                             AtomicReference<DataIntegrityViolationException> loserFailure) {
+    /**
+     * The first delivery: its REQUIRES_NEW transaction inserts the row and
+     * then STAYS OPEN (the insert flushed, nothing committed) until the
+     * second attempt has provably started — the bounded wait fails the leg
+     * when the overlap never materializes, so no silent degradation into
+     * the sequential case is possible.
+     */
+    private boolean deliverHoldingTheTransactionOpen(String eventId,
+            CountDownLatch firstRowInserted, CountDownLatch secondAttemptStarted,
+            AtomicReference<DataIntegrityViolationException> loserFailure) {
         TransactionTemplate template = requiresNewTemplate();
         try {
-            startTogether.await(10, TimeUnit.SECONDS);
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
+            template.executeWithoutResult(tx -> {
+                webhookEventRepository.saveAndFlush(PaymentWebhookEvent.create(
+                        "stripe", eventId, "payment_intent.succeeded",
+                        "{\"id\":\"" + eventId + "\"}", null, "pi_external", 0L));
+                firstRowInserted.countDown();
+                boolean secondStarted;
+                try {
+                    secondStarted = secondAttemptStarted.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    secondStarted = false;
+                }
+                if (!secondStarted) {
+                    throw new IllegalStateException("the second insert attempt never started while "
+                            + "the first transaction was open — the overlap this leg must prove "
+                            + "did not materialize");
+                }
+            });
+            return true;
+        } catch (DataIntegrityViolationException lost) {
+            loserFailure.compareAndSet(null, lost);
             return false;
         }
+    }
+
+    /**
+     * The second delivery: its REQUIRES_NEW transaction announces its
+     * attempt (the signal the still-open first transaction waits for —
+     * announced INSIDE the callback, so the transaction has provably begun
+     * before the first commits) and then inserts; PostgreSQL blocks it on
+     * the first transaction's uncommitted unique-index entry until that
+     * transaction commits, then the V42 key rejects it.
+     */
+    private boolean deliverWhileTheFirstIsOpen(String eventId, CountDownLatch secondAttemptStarted,
+            AtomicReference<DataIntegrityViolationException> loserFailure) {
+        TransactionTemplate template = requiresNewTemplate();
         try {
-            template.executeWithoutResult(tx -> webhookEventRepository.saveAndFlush(
-                    PaymentWebhookEvent.create(provider, eventId, "payment_intent.succeeded",
-                            "{\"id\":\"" + eventId + "\"}", null, "pi_external", 0L)));
+            template.executeWithoutResult(tx -> {
+                secondAttemptStarted.countDown();
+                webhookEventRepository.saveAndFlush(PaymentWebhookEvent.create(
+                        "stripe", eventId, "payment_intent.succeeded",
+                        "{\"id\":\"" + eventId + "\"}", null, "pi_external", 0L));
+            });
             return true;
         } catch (DataIntegrityViolationException lost) {
             loserFailure.compareAndSet(null, lost);
