@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
 import org.springframework.mock.env.MockEnvironment;
+import org.springframework.core.env.StandardEnvironment;
 import org.springframework.core.env.SystemEnvironmentPropertySource;
 
 import java.util.Map;
@@ -18,7 +19,7 @@ class RateLimiterEnvironmentBindingTest {
     void canonicalEnvironmentVariableNamesBindActualResilience4jRateLimiterMaps() {
         MockEnvironment environment = new MockEnvironment();
         environment.getPropertySources().addFirst(new SystemEnvironmentPropertySource(
-                "testSystemEnvironment",
+                StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME,
                 Map.of(
                         "RESILIENCE4J_RATELIMITER_INSTANCES_ORDERPLACE_LIMITFORPERIOD", "37",
                         "RESILIENCE4J_RATELIMITER_CONFIGS_ADCLICKPERSOURCE_LIMITFORPERIOD", "23"
