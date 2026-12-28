@@ -11,6 +11,8 @@ import com.marketplace.shared.api.EffectivePricePort;
 import com.marketplace.shared.api.ListingPriceProvider;
 import com.marketplace.shared.api.ListingPriceProvider.ListingInfo;
 import com.marketplace.shared.api.BadRequestException;
+import com.marketplace.shared.api.ConflictException;
+import com.marketplace.shared.api.PaymentIntentLookupPort;
 import com.marketplace.shared.api.ResourceNotFoundException;
 import com.marketplace.shared.security.CurrentUserProvider;
 import org.springframework.data.domain.Page;
@@ -42,6 +44,7 @@ public class BookingService implements BookingSpi {
     private final ListingPriceProvider listingPriceProvider;
     private final AvailabilityPort availabilityPort;
     private final EffectivePricePort effectivePricePort;
+    private final PaymentIntentLookupPort paymentIntentLookupPort;
     private final org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
 
     /**
@@ -72,6 +75,7 @@ public class BookingService implements BookingSpi {
                           ListingPriceProvider listingPriceProvider,
                           AvailabilityPort availabilityPort,
                           EffectivePricePort effectivePricePort,
+                          PaymentIntentLookupPort paymentIntentLookupPort,
                           org.springframework.jdbc.core.JdbcTemplate jdbcTemplate) {
         this.bookingRepository = bookingRepository;
         this.currentUserProvider = currentUserProvider;
@@ -79,6 +83,7 @@ public class BookingService implements BookingSpi {
         this.listingPriceProvider = listingPriceProvider;
         this.availabilityPort = availabilityPort;
         this.effectivePricePort = effectivePricePort;
+        this.paymentIntentLookupPort = paymentIntentLookupPort;
         this.jdbcTemplate = jdbcTemplate;
     }
 
@@ -235,6 +240,29 @@ public class BookingService implements BookingSpi {
     public Booking complete(UUID id, Authentication authentication) {
         Booking booking = getById(id);
         verifyProviderOwnership(booking, authentication);
+        // F-003 (adversarial review 2026-12-01): the provider's bare word is
+        // not payment — completion is the service-rendered terminal state,
+        // and the money must have landed at least once BEFORE it is written.
+        // The old edge let a confirmed-but-unpaid booking reach COMPLETED
+        // (the consumer then walked away with a rendered stay and no
+        // capture); the settled family is the payments module's own
+        // "money landed" vocabulary, so a partially-refunded stay (a
+        // disputed discount) still completes honestly. The refusal is
+        // total: no state move, no event, before the write.
+        //
+        // F-003 round-1 follow-up (CodeRabbit, the zero-priced Minor): a
+        // ZERO-priced booking owes no money — the payment_intents table
+        // requires amount_cents > 0 (a zero-total intent cannot exist by
+        // design), so gating it on a settled payment would pin the stay
+        // behind a permanent 409 with no completion path at all. The gate
+        // applies exactly where there is money to capture — the same
+        // zero-total exemption the F-001 orders twin already carries.
+        Long priceCents = booking.getPriceCents();
+        boolean moneyToCapture = priceCents != null && priceCents > 0;
+        if (moneyToCapture && !paymentIntentLookupPort.isBookingPayableSettled(id)) {
+            throw new ConflictException("Booking " + id
+                    + " cannot be completed before its payment is captured");
+        }
         booking.complete();
         eventPublisher.publishEvent(new CacheInvalidationRequested(Set.of("bookings"), id));
         return booking;

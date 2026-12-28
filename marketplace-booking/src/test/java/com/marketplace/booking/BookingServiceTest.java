@@ -35,6 +35,7 @@ import static org.mockito.Mockito.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class BookingServiceTest {
@@ -44,6 +45,13 @@ class BookingServiceTest {
     private final ApplicationEventPublisher eventPublisher = mock(ApplicationEventPublisher.class);
     private final ListingPriceProvider listingPriceProvider = mock(ListingPriceProvider.class);
     private final AvailabilityPort availabilityPort = mock(AvailabilityPort.class);
+    /**
+     * F-003: the booking's payment-proof seam. Defaulted to settled — the
+     * pre-F-003 assertions (a confirmed booking completes) stay
+     * byte-identical; the dedicated refusal test stubs the unpaid fact.
+     */
+    private final com.marketplace.shared.api.PaymentIntentLookupPort paymentIntentLookupPort =
+            mock(com.marketplace.shared.api.PaymentIntentLookupPort.class);
     /**
      * L26: the effective-price seam mock. Defaulted to the FLAT base — the
      * port's no-calendar answer — so every pre-L26 assertion stays
@@ -67,7 +75,8 @@ class BookingServiceTest {
         when(effectivePricePort.calculateBookingTotalCents(any(), anyLong(), any(), any()))
                 .thenAnswer(inv -> inv.getArgument(1));
         service = new BookingService(bookingRepository, currentUserProvider, eventPublisher,
-                listingPriceProvider, availabilityPort, effectivePricePort, jdbcTemplate);
+                listingPriceProvider, availabilityPort, effectivePricePort, paymentIntentLookupPort,
+                jdbcTemplate);
     }
 
     @Test
@@ -244,6 +253,74 @@ class BookingServiceTest {
         when(bookingRepository.findById(id)).thenReturn(Optional.of(booking));
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(providerId);
         when(currentUserProvider.isAdmin(authentication)).thenReturn(false);
+        // F-003: the settled payment fact — the completion gate's open door.
+        when(paymentIntentLookupPort.isBookingPayableSettled(id)).thenReturn(true);
+
+        Booking completed = service.complete(id, authentication);
+
+        assertEquals(BookingStatus.COMPLETED, completed.getStatus());
+    }
+
+    @Test
+    void complete_refusesBeforeThePaymentIsSettled() {
+        // F-003: the provider's bare word is not payment — a confirmed
+        // booking whose money never landed must not reach the terminal
+        // COMPLETED state (the consumer would walk away with a rendered
+        // stay and no capture). The refusal is total: no state move, no
+        // cache invalidation, the booking stays CONFIRMED.
+        UUID id = Instancio.create(UUID.class);
+        UUID providerId = Instancio.create(UUID.class);
+        Booking booking = Instancio.of(Booking.class)
+                .set(field(Booking::getProviderId), providerId)
+                .set(field(Booking::getPriceCents), 5000L)
+                .set(field(Booking::getNotes), "notes")
+                .set(field(Booking::getStatus), BookingStatus.PENDING)
+                .set(field(Booking::getStartsAt), null)
+                .set(field(Booking::getEndsAt), null)
+                .create();
+        booking.confirm();
+        when(bookingRepository.findById(id)).thenReturn(Optional.of(booking));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(providerId);
+        when(currentUserProvider.isAdmin(authentication)).thenReturn(false);
+        when(paymentIntentLookupPort.isBookingPayableSettled(id)).thenReturn(false);
+
+        assertThrows(ConflictException.class, () -> service.complete(id, authentication));
+
+        assertEquals(BookingStatus.CONFIRMED, booking.getStatus());
+        // F-003 round-1 follow-up (CodeRabbit, the verify-overload Minor):
+        // verifyNoInteractions covers BOTH publishEvent overloads — the old
+        // "never().publishEvent(any())" compiled against the ApplicationEvent
+        // overload while the registry publishes CacheInvalidationRequested
+        // through the Object one, so it could never catch the regression it
+        // existed to catch.
+        verifyNoInteractions(eventPublisher);
+    }
+
+    @Test
+    void complete_completesAZeroPricedBookingWithoutASettledPayment() {
+        // F-003 round-1 follow-up (CodeRabbit, the zero-priced Minor): a
+        // zero-priced booking owes no money — the payment_intents table
+        // requires amount_cents > 0, so a settled intent CANNOT exist for it;
+        // the honest lookup answer is false and the gate must not pin the
+        // stay behind a permanent 409. The pricing path stores the zero
+        // total on the booking (a fully discounted calendar window), so
+        // the exemption is load-bearing for real rows, not a hypothetical.
+        UUID id = Instancio.create(UUID.class);
+        UUID providerId = Instancio.create(UUID.class);
+        Booking booking = Instancio.of(Booking.class)
+                .set(field(Booking::getProviderId), providerId)
+                .set(field(Booking::getPriceCents), 0L)
+                .set(field(Booking::getNotes), "notes")
+                .set(field(Booking::getStatus), BookingStatus.PENDING)
+                .set(field(Booking::getStartsAt), null)
+                .set(field(Booking::getEndsAt), null)
+                .create();
+        booking.confirm();
+        when(bookingRepository.findById(id)).thenReturn(Optional.of(booking));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(providerId);
+        when(currentUserProvider.isAdmin(authentication)).thenReturn(false);
+        // The honest answer for a zero-priced booking: no intent can exist.
+        when(paymentIntentLookupPort.isBookingPayableSettled(id)).thenReturn(false);
 
         Booking completed = service.complete(id, authentication);
 

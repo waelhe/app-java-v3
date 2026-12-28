@@ -131,6 +131,60 @@ class PaymentIntentLookupAdapterTest {
         assertFalse(adapter.isOrderPayableSettled(orderId));
     }
 
+    // ------------------------------------------------------------------
+    // F-003 (adversarial review 2026-12-01) — the booking's payment proof:
+    // the same settled family (the payments module's COLLECTED vocabulary),
+    // read through the R4-correct deterministic latest-attempt search —
+    // never an arbitrary row across a booking's retry history.
+    // ------------------------------------------------------------------
+
+    @Test
+    void isBookingPayableSettled_answersTrueForTheSettledFamily() {
+        UUID bookingId = UUID.randomUUID();
+        PaymentIntent succeeded = new PaymentIntent(UUID.randomUUID(), bookingId, UUID.randomUUID(), 5000L, null);
+        succeeded.markProcessing();
+        succeeded.markSucceeded();
+        when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
+                bookingId, PaymentIntentStatus.COLLECTED))
+                .thenReturn(Optional.of(succeeded));
+        assertTrue(adapter.isBookingPayableSettled(bookingId));
+
+        // The refunded family implies the money landed at least once — a
+        // disputed partial refund does not unpay the stay.
+        PaymentIntent partiallyRefunded = new PaymentIntent(
+                UUID.randomUUID(), bookingId, UUID.randomUUID(), 5000L, null);
+        partiallyRefunded.markProcessing();
+        partiallyRefunded.markSucceeded();
+        partiallyRefunded.markPartiallyRefunded(1000L);
+        when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
+                bookingId, PaymentIntentStatus.COLLECTED))
+                .thenReturn(Optional.of(partiallyRefunded));
+        assertTrue(adapter.isBookingPayableSettled(bookingId));
+    }
+
+    @Test
+    void isBookingPayableSettled_answersFalseForTheAbsentIntentAndDelegatesTheSettledFamily() {
+        // The unsettled states (CREATED/PROCESSING/CANCELLATION_PENDING/
+        // FAILED/CANCELLED) never reach this adapter as query hits — the
+        // repository query's own StatusIn(COLLECTED) scope IS the settled
+        // family's filter, exactly the R4 model the order twin rides. The
+        // unit gate here is the delegation contract: the adapter calls the
+        // deterministic latest-attempt search with the COLLECTED family and
+        // answers the absent hit with the honest false, never an exception.
+        UUID bookingId = UUID.randomUUID();
+        when(repository.findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
+                bookingId, PaymentIntentStatus.COLLECTED))
+                .thenReturn(Optional.empty());
+
+        assertFalse(adapter.isBookingPayableSettled(bookingId));
+
+        // The delegation carries the payments module's own settled-family
+        // vocabulary — the R4-correct deterministic search, never a
+        // reimplementation inside the adapter.
+        verify(repository).findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
+                bookingId, PaymentIntentStatus.COLLECTED);
+    }
+
     // F-001: the merchant fulfillment edge's proof is stricter than the
     // delivery leg's settled family — a refunded payment proves money
     // landed once, not that the buyer's money is captured NOW.
@@ -328,6 +382,5 @@ class PaymentIntentLookupAdapterTest {
                 new PaymentRefundOperation("key-retry", payment.getId(), 400L, 0L);
         when(refundOperationRepository.findByPaymentIdIn(java.util.List.of(payment.getId())))
                 .thenReturn(java.util.List.of(rejected, retriedAttemptInFlight));
-        assertFalse(adapter.isOrderPaymentCapturedForUpdate(orderId));
-    }
+        assertFalse(adapter.isOrderPaymentCapturedForUpdate(orderId));    }
 }

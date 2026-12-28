@@ -92,7 +92,13 @@ public class BookingController {
 
     @PostMapping("/{id}/complete")
     @Operation(summary = "Complete a booking (provider)", description = "Marks a confirmed stay "
-            + "completed — the state from which the consumer may review. PROVIDER or ADMIN role "
+            + "completed — the state from which the consumer may review. Completion is gated on the "
+            + "booking's payment having landed at least once (the settled family: captured, or "
+            + "partially/fully refunded after capture) for every positive-priced booking — a "
+            + "confirmed-but-unpaid booking answers 409, because the provider's bare word is not "
+            + "payment. A zero-priced booking (a fully discounted stay window) owes no money — the "
+            + "payments module cannot hold an intent for it (amount must be positive) — so it is "
+            + "exempt from the capture check and completes on ownership alone. PROVIDER or ADMIN role "
             + "required; a provider who does not own the booking gets 403 (the same ownership gate "
             + "as confirm).")
     public ResponseEntity<BookingResponse> complete(@PathVariable UUID id, Authentication authentication) {

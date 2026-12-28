@@ -69,6 +69,22 @@ public class PaymentIntentLookupAdapter implements PaymentIntentLookupPort {
                 .orElse(false);
     }
 
+    /**
+     * F-003: the booking's payment proof — the R4-correct deterministic
+     * read (the latest attempt within the settled family, never an
+     * arbitrary row across a booking's retry history). The settled
+     * family is {@link com.marketplace.payments.PaymentIntentStatus#COLLECTED}
+     * — the payments module's own "money landed at least once" vocabulary,
+     * the same family the financial/refund paths scope their searches to.
+     */
+    @Override
+    public boolean isBookingPayableSettled(UUID bookingId) {
+        return paymentIntentRepository
+                .findFirstByBookingIdAndStatusInOrderByCreatedAtDescIdDesc(
+                        bookingId, com.marketplace.payments.PaymentIntentStatus.COLLECTED)
+                .isPresent();
+    }
+
     @Override
     public boolean isOrderPaymentCaptured(UUID orderId) {
         // F-001: the merchant fulfillment edge accepts only the CURRENT
@@ -162,8 +178,7 @@ public class PaymentIntentLookupAdapter implements PaymentIntentLookupPort {
         return operation.getAmountCents() == null
                 ? payment.getStatus() == PaymentStatus.REFUNDED
                 : payment.getRefundedAmountCents()
-                        >= operation.getBooksAtSubmitCents() + operation.getAmountCents();
-    }
+                        >= operation.getBooksAtSubmitCents() + operation.getAmountCents();    }
 
     private static PaymentIntentDetails toDetails(PaymentIntent i) {
         return new PaymentIntentDetails(i.getId(), i.getBookingId(), i.getConsumerId(), i.getAdCampaignId(),
