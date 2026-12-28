@@ -395,11 +395,11 @@ def main():
              f"open PRs: {len(opens)} | identity: "
              f"{'PAT (full chain)' if BUTLER_TOKEN else 'GITHUB_TOKEN (dispatch mode)'} | "
              f"CodeRabbit in-flight: {coderabbit_inflight} | action this cycle: {acted}",
-             "", "| # | state | behind | threads | auto-merge | 6 required checks | note |",
-             "|---|---|---|---|---|---|---|"]
+             "", "| # | state | behind | human approval | threads | auto-merge | 6 required checks | note |",
+             "|---|---|---|---|---|---|---|---|"]
     for r in sorted(rows, key=lambda r: -r.get("n", 0)):
         if r.get("state") == "draft-skip":
-            lines.append(f"| {r['n']} | draft | - | - | - | - | skipped |")
+            lines.append(f"| {r['n']} | draft | - | - | - | - | - | skipped |")
             continue
         cells = ", ".join(
             ("✔" if (r["required"].get(c) or {}).get("conclusion") == "success" else
@@ -411,7 +411,10 @@ def main():
             note += f" needs agent: {r['threads_unresolved']} unresolved threads"
         if r.get("state") == "dirty":
             note += " needs rebase (conflicts)"
-        lines.append(f"| {r['n']} | {r.get('state')} | {r.get('behind')} | "
+        if r.get("human_approved") is not True:
+            note += f" needs human approval {r.get('human_approval_count', 0)}/{r.get('human_approval_required', 1)}"
+        approval = f"{r.get('human_approval_count', 0)}/{r.get('human_approval_required', 1)}"
+        lines.append(f"| {r['n']} | {r.get('state')} | {r.get('behind')} | {approval} | "
                      f"{r.get('threads_unresolved')} | {'✔' if r.get('automerge') else '–'} "
                      f"| {cells} | {note} |")
     for (n, a) in actions:
