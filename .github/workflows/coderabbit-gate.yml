@@ -158,16 +158,17 @@ jobs:
           pull = call(f"/pulls/{pr}")
           head = pull["head"]["sha"]
           base = pull["base"]["ref"]
+          base_sha = pull["base"]["sha"]
           author = pull["user"]["login"]
           author_type = pull["user"].get("type", "")
           if base != "main":
               print(f"Gate scoped to PRs targeting main; this PR targets '{base}' — passing without enforcement.")
               sys.exit(0)
 
-          # The no-merge list is read from trusted main, never from the PR head.
-          # This blocks legacy GitHub auto-merge requests as well as the butler.
+          # Policy is read from the immutable base SHA, never from the PR head.
+          # The trusted helper was checked out from that same base SHA above.
           try:
-              policy_file = call("/contents/.ci/merge_queue_butler.json?ref=main")
+              policy_file = call(f"/contents/.ci/merge_queue_butler.json?ref={base_sha}")
               policy_bytes = base64.b64decode(policy_file["content"], validate=True)
               policy = json.loads(policy_bytes.decode("utf-8"))
               never_merge = {int(value) for value in policy.get("never_merge", [])}
