@@ -138,6 +138,11 @@ def required_checks_inflight(row):
     )
 
 
+
+def should_disable_auto_merge(row):
+    """Tracking-only policy outranks draft/hold display state."""
+    return bool(row.get("never_merge") and row.get("automerge"))
+
 def can_enable_auto_merge(row):
     return (
         not row.get("never_merge")
@@ -231,13 +236,11 @@ def main():
     actions = []
     # ---------------- free actions (no review quota consumed) ----------------
     for r in rows:
-        if r.get("state") == "draft-skip":
-            continue
         n = r["n"]
+        # Permanent no-merge policy takes precedence over draft/hold filtering:
+        # a draft PR can still carry an already-enabled GitHub auto-merge request.
         if r.get("never_merge"):
-            # GitHub auto-merge is an independent service once enabled. Cancel
-            # any existing request as well as blocking every butler merge path.
-            if r.get("automerge"):
+            if should_disable_auto_merge(r):
                 try:
                     disable_auto_merge(node_ids[n])
                     r["automerge"] = False
@@ -245,6 +248,8 @@ def main():
                 except Exception as e:
                     actions.append((n, f"auto-merge-disable-failed:{str(e)[:100]}"))
             actions.append((n, "never-merge:tracking-only"))
+            continue
+        if r.get("state") == "draft-skip":
             continue
         if can_enable_auto_merge(r):
             out = enable_auto_merge(node_ids[n])
