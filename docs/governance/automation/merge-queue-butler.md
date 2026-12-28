@@ -65,3 +65,18 @@ GitHub ينصح باستخدام Fine-grained PAT بدلاً من PAT classic م
 
 
 **Ordering invariant:** the Butler evaluates permanent `never_merge` policy before Draft/hold short-circuits. A tracking-only PR that becomes Draft while an auto-merge request is already enabled must still have auto-merge disabled.
+
+
+## 9. Human approval is a required merge invariant
+
+The current GitHub ruleset 22305466 has `required_approving_review_count=0`. GitHub auto-merge only waits for the requirements actually defined by the ruleset. This is insufficient when CodeRabbit auto-review is skipped on this small public OSS repository and the CodeRabbit Gate accepts COMMENTED as a completed review verdict.
+
+The trusted configuration therefore requires at least one **human approval on the exact current PR head**, from a non-author account whose repository association is OWNER, MEMBER, or COLLABORATOR. The most recent eligible review from each reviewer is used; a later CHANGES_REQUESTED blocks the gate. Bot reviews, PR-author self-approvals, stale-head approvals, COMMENTED and DISMISSED are not approvals.
+
+This condition is enforced in two places after this PR is adopted:
+- The trusted `CodeRabbit Gate` reads the required count and trusted associations from `main`, loads the helper from the exact PR base commit, and fails closed if review pagination or policy loading fails. It runs for bot and human PRs; the CodeRabbit bot's lack of a seat is not a human-approval exemption.
+- The Butler independently checks the same exact-head human-approval policy before enabling GitHub auto-merge or attempting a direct merge. It disables any already-enabled auto-merge request when the approval is stale/missing, and re-evaluates the review after each new head.
+
+GitHub's settings API confirms the existing ruleset has zero approvals. This PR does **not** mutate repository ruleset settings; changing the ruleset itself remains an explicit owner/admin action. The required check is the fail-closed application-level enforcement until the ruleset is strengthened. A green CodeRabbit COMMENTED review is not a human approval.
+
+Official basis: GitHub documents that auto-merge waits for configured required reviews and status checks, and that COMMENTED is distinct from APPROVED. The zero-approval ruleset therefore does not create a human review requirement by itself.
