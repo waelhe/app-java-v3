@@ -85,17 +85,44 @@ jobs:
     # the roof, not its logic.
     timeout-minutes: 75
     steps:
+      # Resolve the PR's ACTUAL base SHA before anything is checked out
+      # (CodeRabbit round on 90bdbe1c): the old
+      # `github.event.pull_request.base.sha || github.sha` fallback silently
+      # loaded the policy helper from the DISPATCH REF on workflow_dispatch —
+      # an arbitrary branch — so the trusted-policy checkout must follow the
+      # same resolution the coverage-pr step below already uses: read
+      # /pulls/{pr} and take its live base.sha.
+      - name: Resolve the target PR and its trusted base SHA
+        id: pr-base
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const number = Number(context.payload.pull_request?.number
+              || context.payload.inputs?.pr || 0);
+            if (!Number.isInteger(number) || number < 1) {
+              core.setFailed('A valid PR number is required (the pull_request event or the workflow_dispatch pr input).');
+              return;
+            }
+            const { data: pull } = await github.rest.pulls.get({
+              owner: context.repo.owner, repo: context.repo.repo, pull_number: number,
+            });
+            if (pull.base.ref !== 'main') {
+              core.setFailed(`The gate is scoped to PRs targeting main; PR #${number} targets '${pull.base.ref}'.`);
+              return;
+            }
+            core.setOutput('number', String(number));
+            core.setOutput('base_sha', pull.base.sha);
       - name: Checkout trusted human-approval policy from PR base
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ steps.pr-base.outputs.base_sha }}
           path: trusted-policy
           persist-credentials: false
       - name: Gate - CodeRabbit review (human PRs) or all-checks-green (bot PRs)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+          PR: ${{ steps.pr-base.outputs.number }}
         run: |
           python3 - <<'PY'
           import base64, json, os, re, sys, time, urllib.request
@@ -397,7 +424,7 @@ jobs:
         id: coverage-pr
         uses: actions/github-script@v9
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+          PR_NUMBER: ${{ steps.pr-base.outputs.number }}
         with:
           script: |
             const number = Number(process.env.PR_NUMBER);
@@ -433,7 +460,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+          PR_NUMBER: ${{ steps.pr-base.outputs.number }}
           TRUSTED_BASE_SHA: ${{ steps.coverage-pr.outputs.base_sha }}
         run: >-
           python3 trusted/.ci/check_coderabbit_review_coverage.py

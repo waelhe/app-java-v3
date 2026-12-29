@@ -166,6 +166,33 @@ def human_approval_summary(number, head_sha, pull_author, cfg):
     return summary
 
 
+def latest_human_review_submitted_at(number, head_sha, pull_author, cfg):
+    """The newest eligible human review's submitted_at on this exact head.
+
+    The gate re-run decision (CodeRabbit round on 90bdbe1c) needs the ONE fact
+    that can change a failed gate run's verdict: a trusted human review
+    submitted AFTER the gate run completed. The shared policy summary does
+    not carry timestamps, so this reads the same eligibility rules the
+    policy itself applies (a human User, not the author, an allowed
+    association, on this exact head) and answers the latest submitted_at —
+    or None when no eligible human review exists on the head.
+    """
+    allowed = cfg.get("trusted_human_review_associations", ["OWNER", "MEMBER", "COLLABORATOR"])
+    latest = None
+    for review in all_pull_reviews(number):
+        user = review.get("user") or {}
+        login = str(user.get("login") or "")
+        if (user.get("type") != "User" or login.lower().endswith("[bot]")
+                or login == pull_author
+                or str(review.get("author_association") or "").upper() not in allowed
+                or review.get("commit_id") != head_sha):
+            continue
+        submitted_at = str(review.get("submitted_at") or "")
+        if submitted_at and (latest is None or submitted_at > latest):
+            latest = submitted_at
+    return latest
+
+
 def required_checks_green(row):
     required = row.get("required", {})
     return bool(REQUIRED_CHECKS) and all(
@@ -333,6 +360,12 @@ def main():
     # ---------------- free actions (no review quota consumed) ----------------
     for r in rows:
         n = r["n"]
+        # A read-error row carries NO "required" map (CodeRabbit round on
+        # 90bdbe1c): touching it here KeyErrors the whole cycle dead before
+        # the other PRs' free actions run. Skip it — the report path below
+        # still prints it with its error.
+        if r.get("state") == "read-error":
+            continue
         # Permanent no-merge policy takes precedence over draft/hold filtering:
         # a draft PR can still carry an already-enabled GitHub auto-merge request.
         if r.get("never_merge"):
@@ -357,21 +390,28 @@ def main():
         if can_enable_auto_merge(r):
             # The enable path re-verifies the approval at EXECUTION time too
             # (CodeRabbit major — the withdrawn-approval window the merge path
-            # already closes): an auto-merge armed on a stale approval snapshot
-            # would let GitHub complete the merge the moment its checks go
-            # green, with no fresh re-read anywhere left in the chain.
-            fresh = human_approval_summary(
-                n, details[n]["head"]["sha"], details[n]["user"]["login"], cfg
-            )
-            if fresh["approved"] is not True:
-                actions.append((n, "auto-merge-skipped:human-approval-withdrawn"))
-                r["human_approved"] = False
-            else:
-                out = enable_auto_merge(node_ids[n])
-                ok = bool(out.get("data", {}).get("enablePullRequestAutoMerge"))
-                actions.append((n, "auto-merge-enable" if ok else
-                                f"auto-merge-fail:{str(out.get('errors'))[:60]}"))
-                r["automerge"] = ok
+            # already closes), and — round on 90bdbe1c — it re-reads the PR
+            # FIRST and verifies the approval on the head GitHub will
+            # actually arm the merge on (auto-merge has no sha pin; a push
+            # between the cycle-start snapshot and this action would arm a
+            # merge whose approval was verified on the OLD head). One PR's
+            # failure never kills the cycle: the whole block is isolated.
+            try:
+                current = call(f"{API}/repos/{REPO_PATH}/pulls/{n}")
+                fresh = human_approval_summary(
+                    n, current["head"]["sha"], current["user"]["login"], cfg
+                )
+                if fresh["approved"] is not True:
+                    actions.append((n, "auto-merge-skipped:human-approval-withdrawn"))
+                    r["human_approved"] = False
+                else:
+                    out = enable_auto_merge(node_ids[n])
+                    ok = bool(out.get("data", {}).get("enablePullRequestAutoMerge"))
+                    actions.append((n, "auto-merge-enable" if ok else
+                                    f"auto-merge-fail:{str(out.get('errors'))[:60]}"))
+                    r["automerge"] = ok
+            except Exception as e:
+                actions.append((n, f"auto-merge-enable-failed:{str(e)[:100]}"))
         if should_direct_merge(r):
             try:
                 # The merge path itself re-verifies the approval at EXECUTION
@@ -398,7 +438,15 @@ def main():
                     continue
                 try:
                     runinfo = call(f"{API}/repos/{REPO_PATH}/actions/runs/{rid}")
-                    if runinfo.get("run_attempt", 1) <= max_reruns and name != "CodeRabbit":
+                    # CodeRabbit Gate is EXCLUDED from the generic loop
+                    # (CodeRabbit round on 90bdbe1c): its failure usually
+                    # means "no human approval on this head yet" — re-running
+                    # it burns max_reruns on an approval WAIT, leaving the
+                    # gate permanently red when the approval finally lands.
+                    # The dedicated gate path below re-runs it only when a
+                    # fresh human review exists.
+                    if (runinfo.get("run_attempt", 1) <= max_reruns
+                            and name not in ("CodeRabbit", "CodeRabbit Gate")):
                         call(f"{API}/repos/{REPO_PATH}/actions/runs/{rid}/rerun-failed", "POST")
                         actions.append((n, f"rerun-failed:{name}"))
                 except urllib.error.HTTPError:
@@ -469,11 +517,26 @@ def main():
                 if rid:
                     try:
                         runinfo = call(f"{API}/repos/{REPO_PATH}/actions/runs/{rid}")
-                        # The rerun cap applies to gate re-runs too (review finding).
+                        # The gate re-runs ONLY when a fresh human review
+                        # exists on this head (CodeRabbit round on 90bdbe1c):
+                        # a review submitted AFTER the gate run completed is
+                        # the one fact that can change the gate's verdict —
+                        # anything earlier failed for a cause a re-run
+                        # cannot fix, and burning max_reruns on the wait
+                        # leaves the gate red when the approval lands.
+                        latest_human = latest_human_review_submitted_at(
+                            r["n"], details[r["n"]]["head"]["sha"],
+                            details[r["n"]]["user"]["login"], cfg)
+                        gate_completed = gate.get("completed_at") or ""
+                        fresh_human_verdict = (
+                                latest_human is not None
+                                and bool(gate_completed)
+                                and latest_human > gate_completed)
                         if (runinfo.get("head_sha", "").startswith(r["head"])
-                                and runinfo.get("run_attempt", 1) <= max_reruns):
+                                and runinfo.get("run_attempt", 1) <= max_reruns
+                                and fresh_human_verdict):
                             call(f"{API}/repos/{REPO_PATH}/actions/runs/{rid}/rerun", "POST")
-                            actions.append((r["n"], "rerun-gate-run (same head)"))
+                            actions.append((r["n"], "rerun-gate-run (same head, fresh human verdict)"))
                             acted = r["n"]
                             break
                     except urllib.error.HTTPError:

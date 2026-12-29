@@ -23,11 +23,13 @@ name: Merge Queue Butler
 # PR's own checks are still running. Draft/dirty/held PRs are reported only;
 # auto-merge stays disabled until a trusted current-head human approval exists.
 #
-# BUTLER_TOKEN (optional repo secret, user-scoped PAT): makes update-branch
-# pushes fire the full natural event chain (pull_request CI + pull_request_target
-# gate + CodeRabbit review). Without it, GITHUB_TOKEN mode dispatches the four
-# CI workflows directly (documented exception: workflow_dispatch CAN be
-# triggered by GITHUB_TOKEN) and reports the gate gap for moved heads.
+# BUTLER_TOKEN (optional, user-scoped PAT, environment-scoped to the
+# merge-queue-butler environment with a main-only deployment branch policy —
+# the same token in a repo-level secret is LEGACY and must be removed once the
+# environment copy exists): makes update-branch pushes fire the full natural
+# event chain (pull_request CI + pull_request_target gate + CodeRabbit review).
+# Without it, GITHUB_TOKEN mode runs report-only for moved heads (no CI
+# dispatch: dispatched runs are not equivalent evidence for the merge gate).
 
 on:
   schedule:
@@ -54,15 +56,30 @@ jobs:
   butler:
     name: Merge queue butler cycle
     runs-on: ubuntu-latest
+    # Security (CodeRabbit round on 90bdbe1c, CWE-266 — the correction of the
+    # earlier ref-only claim): `ref: main` below controls only WHICH FILES the
+    # checkout fetches — the JOB DEFINITION itself still comes from the event's
+    # ref, and on workflow_dispatch a writer can pick an arbitrary branch. The
+    # durable fix is the GitHub environments mechanism (the documented
+    # deployment-protection model): this job runs in the `merge-queue-butler`
+    # environment whose secret BUTLER_TOKEN is scoped, with a deployment
+    # branch policy restricted to main — a dispatch from any other branch never
+    # reaches the token because the environment refuses to serve it. The ref
+    # guard below is an ADDITIONAL layer, never a substitute.
+    environment: merge-queue-butler
     timeout-minutes: 20
     steps:
+      - name: Refuse a non-main workflow_dispatch before anything runs
+        # The definition-source guard: schedule events always run on the
+        # default branch; a workflow_dispatch from any other ref carries THAT
+        # branch's definition with the environment attached — fail closed
+        # before the checkout or any token use.
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::workflow_dispatch must run from refs/heads/main (got ${GITHUB_REF}) — the job definition would come from the dispatch ref."
+          exit 1
       - name: Checkout the trusted main definition (never the dispatch ref)
-        # Security (CodeRabbit review finding, CWE-266): workflow_dispatch lets
-        # any writer pick an arbitrary ref — without an explicit ref this
-        # checkout would load THAT branch's job definition and script while the
-        # step env carries BUTLER_TOKEN to them. The definition always comes
-        # from main (the same trusted-definition policy coderabbit-gate.yml
-        # applies to pull_request_target).
+        # Fetches the job's SCRIPT from main regardless of the event ref.
         uses: actions/checkout@v4
         with:
           ref: main
