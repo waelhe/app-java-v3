@@ -67,6 +67,15 @@ class MediaPostTargetFlywayIntegrationTest {
     @MockitoBean
     CurrentUserProvider currentUserProvider;
 
+    /**
+     * G3 review round (the erasure-race findings): the identity seam the
+     * upload gate reads — the account status behind the owner. The default
+     * below answers a LIVE account for every id; tests asserting the
+     * erasure refusal override it.
+     */
+    @MockitoBean
+    com.marketplace.shared.api.UserLookupPort userLookupPort;
+
     /** The community seam — the post's author fact, resolved through the port. */
     @MockitoBean
     PostLookupPort postLookupPort;
@@ -86,6 +95,18 @@ class MediaPostTargetFlywayIntegrationTest {
      * releases. Position allocation, the object key's posts/ prefix, and
      * the one-target CHECK all assert the REAL persisted facts.
      */
+
+    @org.junit.jupiter.api.BeforeEach
+    void everyAccountIsLiveByDefault() {
+        // G3 review round: the erasure gate's default — a live account
+        // (pseudonymizedAt = null); erasure-refusal tests override this stub.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> java.util.Optional.of(new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null)));
+    }
+
     @Test
     @WithMockUser
     void postTargetedUpload_landsOnTheFlywaySchema_withListingIdNull() {
@@ -99,10 +120,10 @@ class MediaPostTargetFlywayIntegrationTest {
                 postId, "image/jpeg", 8486L, auth);
 
         assertThat(view.mediaId()).isNotNull();
-        assertThat(view.objectKey()).startsWith("posts/" + postId + "/");
+        assertThat(view.objectKey()).startsWith("media-upload-staging/");
 
         var row = jdbcTemplate.queryForMap(
-                "SELECT listing_id, post_id, owner_kind, provider_id, status, position "
+                "SELECT listing_id, post_id, owner_kind, provider_id, status, position, object_key, upload_object_key "
                         + "FROM media_assets WHERE id = ?", view.mediaId());
         assertThat(row.get("listing_id"))
                 .as("V77: the POST target carries no listing — the one-target CHECK's own demand")
@@ -112,5 +133,7 @@ class MediaPostTargetFlywayIntegrationTest {
         assertThat(row.get("provider_id")).isEqualTo(POST_AUTHOR);
         assertThat(row.get("status")).isEqualTo("PENDING_UPLOAD");
         assertThat(((Number) row.get("position")).intValue()).isEqualTo(1);
+        assertThat(row.get("object_key").toString()).startsWith("posts/" + postId + "/");
+        assertThat(row.get("upload_object_key")).isEqualTo(view.objectKey());
     }
 }

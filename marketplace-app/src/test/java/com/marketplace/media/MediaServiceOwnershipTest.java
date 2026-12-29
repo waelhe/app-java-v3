@@ -74,6 +74,14 @@ class MediaServiceOwnershipTest {
     @MockitoBean
     private ProviderLookupPort providerLookupPort;
 
+    /**
+     * G3 review round (the erasure-race findings): the identity seam the
+     * upload gate reads — the account status behind the owner. The default
+     * below answers a LIVE account; erasure-refusal tests override it.
+     */
+    @MockitoBean
+    private com.marketplace.shared.api.UserLookupPort userLookupPort;
+
     @MockitoBean
     private PostLookupPort postLookupPort;
 
@@ -104,6 +112,14 @@ class MediaServiceOwnershipTest {
         MediaThumbnailMetrics mediaThumbnailMetrics() {
             return new MediaThumbnailMetrics(new SimpleMeterRegistry());
         }
+
+        // Round 11 (batch 14, CI repair): MediaService's constructor takes the
+        // mediaStorageCleanupExecutor — the minimal slice context carries the
+        // synchronous direct executor (the tests' cleanup stays inline).
+        @Bean(name = "mediaStorageCleanupExecutor")
+        java.util.concurrent.Executor mediaStorageCleanupExecutor() {
+            return Runnable::run;
+        }
     }
 
     /**
@@ -112,13 +128,25 @@ class MediaServiceOwnershipTest {
      * blanket PROVIDER role on confirm. An unknown asset answers the honest
      * 404 instead (pinned in the module unit net).
      */
+
+    @org.junit.jupiter.api.BeforeEach
+    void everyAccountIsLiveByDefault() {
+        // G3 review round: the erasure gate's default — a live account
+        // (pseudonymizedAt = null); erasure-refusal tests override this stub.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> java.util.Optional.of(new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null)));
+    }
+
     @Test
     @WithMockUser(roles = "USER")
     void confirmUpload_listingAsset_whenNotOwner_thenAccessDenied() {
         UUID owner = UUID.randomUUID();
         MediaAsset asset = MediaAsset.create(
                 UUID.randomUUID(), owner, "listings/x/y.jpg", "image/jpeg", 1L, 1);
-        when(mediaAssetRepository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(mediaAssetRepository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         when(currentUserProvider.getCurrentUserId(null)).thenReturn(UUID.randomUUID());
         when(currentUserProvider.isAdmin(null)).thenReturn(false);
         // no provider profile resolves the caller's claim on the owner's id
@@ -138,7 +166,7 @@ class MediaServiceOwnershipTest {
     void confirmUpload_postAsset_whenNotAuthor_thenAccessDenied() {
         MediaAsset asset = MediaAsset.createForPost(
                 UUID.randomUUID(), UUID.randomUUID(), "posts/x/y.jpg", "image/jpeg", 1L, 1);
-        when(mediaAssetRepository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(mediaAssetRepository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         when(currentUserProvider.getCurrentUserId(null)).thenReturn(UUID.randomUUID());
         when(currentUserProvider.isAdmin(null)).thenReturn(false);
 
@@ -160,7 +188,7 @@ class MediaServiceOwnershipTest {
         UUID postId = UUID.randomUUID();
         MediaAsset asset = MediaAsset.createForPost(
                 postId, author, "posts/x/y.jpg", "image/jpeg", 1L, 1);
-        when(mediaAssetRepository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(mediaAssetRepository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         when(currentUserProvider.getCurrentUserId(null)).thenReturn(author);
         when(currentUserProvider.isAdmin(null)).thenReturn(false);
         // The #484 review round: the confirm path re-resolves the post fresh
@@ -185,7 +213,9 @@ class MediaServiceOwnershipTest {
         UUID owner = UUID.randomUUID();
         MediaAsset asset = MediaAsset.create(
                 UUID.randomUUID(), owner, "listings/x/y.jpg", "image/jpeg", 1L, 1);
-        when(mediaAssetRepository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        // Round 9 (2026-12-01): delete reads the row under the row lock the
+        // thumbnail worker writes under — the mock follows the locked read.
+        when(mediaAssetRepository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         when(currentUserProvider.getCurrentUserId(null)).thenReturn(UUID.randomUUID());
         when(currentUserProvider.isAdmin(null)).thenReturn(false);
 

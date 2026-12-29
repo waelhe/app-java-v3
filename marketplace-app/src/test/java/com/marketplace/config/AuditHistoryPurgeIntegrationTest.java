@@ -233,26 +233,28 @@ class AuditHistoryPurgeIntegrationTest {
                 "{\"reason\":\"data-subject erasure request\"}");
         assertThat(pseudonymize.statusCode())
                 .as("pseudonymize call: %s", body(pseudonymize)).isEqualTo(200);
+        // The erasure purge (b-3 + b-4) is a durable, asynchronous
+        // publication now (@ApplicationModuleListener): the registry's
+        // archive row witnesses its completion before this journey asserts
+        // the replay is a no-op (the LedgerRefundReplayIntegrationTest
+        // awaitArchived shape, 30s / 200ms).
+        awaitAutomaticErasurePurgeCompletion();
 
-        // The action — real HTTP through the administrative surface.
+        // AccountIdentityContentPurger has already run b-3 and b-4 from
+        // the durable AFTER_COMMIT publication. The administrative surface
+        // remains the explicit repair path; replaying it must now be a no-op.
         HttpResponse<String> purge = postJsonWithBearer(
                 "/api/v1/admin/users/" + subjectId + "/purge-audit-history", admin.accessToken(),
-                "{\"reason\":\"data-subject erasure request\"}");
+                "{\"reason\":\"retry after automatic account erasure\"}");
         assertThat(purge.statusCode())
-                .as("purge call: %s", body(purge)).isEqualTo(200);
+                .as("audit purge replay: %s", body(purge)).isEqualTo(200);
         JsonNode purgeBody = objectMapper.readTree(purge.body());
-        int scrubbed = purgeBody.path("scrubbedRows").asInt();
-        int deleted = purgeBody.path("usersAudRowsDeleted").asInt();
-        // The measured floor: the target's booking (created_by + updated_by)
-        // + the mirror row (created_by + updated_by) + his own users row's
-        // created_by (the real sync wrote it) — every cell the closure
-        // touches, counted per statement.
-        assertThat(scrubbed).as("the scrub's exact floor (target booking 2 + mirror 2 + users 1)")
-                .isGreaterThanOrEqualTo(5);
-        // The real Envers path wrote the ADD revision + the
-        // pseudonymization MOD revision.
-        assertThat(deleted).as("the mirror deletion's floor (ADD + MOD revisions)")
-                .isGreaterThanOrEqualTo(2);
+        assertThat(purgeBody.path("scrubbedRows").asInt())
+                .as("AFTER_COMMIT audit scrub already completed")
+                .isZero();
+        assertThat(purgeBody.path("usersAudRowsDeleted").asInt())
+                .as("AFTER_COMMIT users_aud deletion already completed")
+                .isZero();
 
         // The target's audit identity died in the seeded cells...
         assertThat(jdbcTemplate.queryForMap(
@@ -313,6 +315,46 @@ class AuditHistoryPurgeIntegrationTest {
         assertThat(jdbcTemplate.queryForMap(
                 "SELECT created_by, updated_by FROM bookings WHERE id = ?", counterpartyBookingId)
                 .get("created_by")).as("the re-run never touches the counterparty").isEqualTo(COUNTERPARTY_AUDITOR);
+
+        // Nitpick-2 (CodeRabbit round 8, 2026-12-01T06:14:18Z): the zero-expectation
+        // above proves the replay is a no-op, but never that /purge-audit-history
+        // EXECUTES a purge when matching work remains — an implementation
+        // answering zeros without invoking the service would pass every
+        // assertion so far. The positive case, deterministically: re-open the
+        // subject's closure (a fresh mirror row carrying the raw subject
+        // again) + re-arm the scrubbed booking cell with that subject, then
+        // the admin call must scrub/delete both and preserve the counterparty.
+        int positiveRev = 9_400_000 + (int) (System.currentTimeMillis() % 100_000);
+        jdbcTemplate.update("INSERT INTO revinfo (rev, revtstmp) VALUES (?, ?)",
+                positiveRev, System.currentTimeMillis());
+        jdbcTemplate.update(
+                "INSERT INTO users_aud (id, rev, revtype, subject, email, display_name, role, created_by, updated_by) "
+                        + "VALUES (?, ?, 0, ?, ?, ?, 'CONSUMER', ?, ?)",
+                subjectId, positiveRev, target, target, "It Audit Purge Subject", target, target);
+        jdbcTemplate.update("UPDATE bookings SET created_by = ?, updated_by = ? WHERE id = ?",
+                target, target, targetBookingId);
+
+        HttpResponse<String> positive = postJsonWithBearer(
+                "/api/v1/admin/users/" + subjectId + "/purge-audit-history", admin.accessToken(),
+                "{\"reason\":\"positive path: remaining work must actually be purged\"}");
+        assertThat(positive.statusCode()).as("positive purge: %s", body(positive)).isEqualTo(200);
+        JsonNode positiveBody = objectMapper.readTree(positive.body());
+        assertThat(positiveBody.path("scrubbedRows").asInt())
+                .as("the re-armed cells ARE scrubbed — the endpoint executes real work")
+                .isGreaterThanOrEqualTo(1);
+        assertThat(positiveBody.path("usersAudRowsDeleted").asInt())
+                .as("the re-opened mirror row IS deleted wholesale")
+                .isEqualTo(1);
+        assertThat(jdbcTemplate.queryForMap(
+                "SELECT created_by, updated_by FROM bookings WHERE id = ?", targetBookingId))
+                .as("the re-armed cell died in the positive purge")
+                .containsEntry("created_by", null)
+                .containsEntry("updated_by", null);
+        assertThat(jdbcTemplate.queryForMap(
+                "SELECT created_by, updated_by FROM bookings WHERE id = ?", counterpartyBookingId))
+                .as("the positive purge preserves the counterparty untouched")
+                .containsEntry("created_by", COUNTERPARTY_AUDITOR)
+                .containsEntry("updated_by", COUNTERPARTY_AUDITOR);
     }
 
     /**
@@ -585,4 +627,29 @@ class AuditHistoryPurgeIntegrationTest {
 
     private record GateResult(String accessToken, String refreshToken, String tokenType, String idToken) {
     }
+    /**
+     * The durable erasure purge is a publication completed asynchronously:
+     * the registry archives the publication the moment its listener
+     * finishes (completion-mode: archive — the house-measured "a COMPLETED
+     * publication moves into the archive IMMEDIATELY" semantics). The
+     * bounded poll (30s / 200ms) makes the post-erasure assertions below
+     * deterministic.
+     */
+    private void awaitAutomaticErasurePurgeCompletion() throws InterruptedException {
+        long deadline = System.nanoTime() + 30_000_000_000L;
+        while (System.nanoTime() < deadline) {
+            Integer open = jdbcTemplate.queryForObject(
+                    "SELECT count(*) FROM event_publication WHERE listener_id LIKE ?",
+                    Integer.class, "%AccountIdentityContentPurger%");
+            Integer archived = jdbcTemplate.queryForObject(
+                    "SELECT count(*) FROM event_publication_archive WHERE listener_id LIKE ?",
+                    Integer.class, "%AccountIdentityContentPurger%");
+            if ((open == null || open == 0) && archived != null && archived > 0) {
+                return;
+            }
+            Thread.sleep(200);
+        }
+        throw new AssertionError("the automatic erasure purge never completed");
+    }
+
 }

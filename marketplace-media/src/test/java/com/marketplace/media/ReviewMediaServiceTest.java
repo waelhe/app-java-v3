@@ -44,6 +44,7 @@ class ReviewMediaServiceTest {
     private final ObjectProvider<S3MediaStorage> storage = mock(ObjectProvider.class);
     private final ReviewLookupPort reviewLookupPort = mock(ReviewLookupPort.class);
     private final CurrentUserProvider currentUserProvider = mock(CurrentUserProvider.class);
+    private final com.marketplace.shared.api.UserLookupPort userLookupPort = mock(com.marketplace.shared.api.UserLookupPort.class);
     private final Authentication authentication = mock(Authentication.class);
 
     private static final MediaProperties PROPERTIES = new MediaProperties(
@@ -60,7 +61,16 @@ class ReviewMediaServiceTest {
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(UUID.randomUUID());
         when(currentUserProvider.isAdmin(authentication)).thenReturn(false);
         service = new ReviewMediaService(reviewMediaRepository, storage, PROPERTIES,
-                reviewLookupPort, currentUserProvider);
+                reviewLookupPort, currentUserProvider,
+                // Round 11 (IikH): the unit tests' cleanup stays synchronous.
+                Runnable::run, userLookupPort);
+        // G3 review round: the erasure gate's default — a live account
+        // (pseudonymizedAt = null). Tests asserting the refusal override it.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> java.util.Optional.of(new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null)));
     }
 
     private ReviewMedia asset(UUID reviewId, UUID uploaderId, MediaAssetStatus status) {
@@ -86,12 +96,84 @@ class ReviewMediaServiceTest {
         ReviewMediaService.ReviewMediaUploadView view =
                 service.requestUpload(reviewId, "IMAGE/JPEG", 1024L, authentication);
 
-        assertTrue(view.objectKey().startsWith("review-media/" + reviewId + "/"));
-        assertTrue(view.objectKey().endsWith(".jpg"));
+        assertTrue(view.objectKey().startsWith("media-upload-staging/"));
+        var saved = org.mockito.ArgumentCaptor.forClass(ReviewMedia.class);
+        verify(reviewMediaRepository).save(saved.capture());
+        assertTrue(saved.getValue().getObjectKey().startsWith("review-media/" + reviewId + "/"));
+        assertEquals(view.objectKey(), saved.getValue().getUploadObjectKey());
         assertEquals("https://upload.test", view.uploadUrl());
         assertEquals(Duration.ofMinutes(15), view.urlLifetime());
+        // The account lock must precede re-resolving caller identity so an
+        // upload queued behind account erasure cannot use a stale JWT check.
+        var authorizationOrder = org.mockito.Mockito.inOrder(reviewMediaRepository, currentUserProvider);
+        authorizationOrder.verify(reviewMediaRepository).lockAccountMediaMutation(authorId.toString());
+        authorizationOrder.verify(currentUserProvider).getCurrentUserId(authentication);
         // the position serializes per review (the #241 advisory-lock shape)
         verify(reviewMediaRepository).lockPositionAllocation(reviewId.toString());
+    }
+
+    @Test
+    void requestUpload_refusesAnErasedAuthor_afterTheAccountLock() {
+        // G3 review round (the erasure-race finding on the review flow): the
+        // author's account status is checked AFTER the account-media lock
+        // and BEFORE any row is saved or URL is signed — a review whose
+        // author account was erased must not accept NEW media (its keys
+        // would escape the erasure snapshot as orphans).
+        UUID reviewId = UUID.randomUUID();
+        UUID erasedAuthor = UUID.randomUUID();
+        when(reviewLookupPort.findAuthorId(reviewId)).thenReturn(Optional.of(erasedAuthor));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(erasedAuthor);
+        org.mockito.Mockito.clearInvocations(userLookupPort);
+        when(userLookupPort.findById(erasedAuthor)).thenReturn(java.util.Optional.of(
+                new com.marketplace.shared.api.UserSummary(erasedAuthor, "e@e.test", "Erased",
+                        "USER", java.time.Instant.EPOCH, java.time.Instant.EPOCH,
+                        java.time.Instant.EPOCH)));
+
+        com.marketplace.shared.api.ConflictException thrown =
+                assertThrows(com.marketplace.shared.api.ConflictException.class,
+                        () -> service.requestUpload(reviewId, "image/jpeg", 1024L, authentication));
+
+        assertTrue(thrown.getMessage().contains("erased"));
+        // The lock was taken (the erasure snapshot's own serialization), the
+        // gate fired, and NOTHING was saved or signed.
+        verify(reviewMediaRepository).lockAccountMediaMutation(erasedAuthor.toString());
+        verify(reviewMediaRepository, never()).save(any(ReviewMedia.class));
+        verify(s3, never()).presignUpload(anyString(), anyString(), anyLong());
+    }
+
+    @Test
+    void requestUpload_refusesAnErasedAuthor_evenForAnAdmin() {
+        // The same finding's admin half: the moderator pass in the ownership
+        // verification must never bypass the OWNER's account gate — an
+        // admin's upload onto an erased author's review is refused the same.
+        UUID reviewId = UUID.randomUUID();
+        UUID erasedAuthor = UUID.randomUUID();
+        when(reviewLookupPort.findAuthorId(reviewId)).thenReturn(Optional.of(erasedAuthor));
+        when(currentUserProvider.isAdmin(authentication)).thenReturn(true);
+        when(userLookupPort.findById(erasedAuthor)).thenReturn(java.util.Optional.of(
+                new com.marketplace.shared.api.UserSummary(erasedAuthor, "e@e.test", "Erased",
+                        "USER", java.time.Instant.EPOCH, java.time.Instant.EPOCH,
+                        java.time.Instant.EPOCH)));
+
+        assertThrows(com.marketplace.shared.api.ConflictException.class,
+                () -> service.requestUpload(reviewId, "image/jpeg", 1024L, authentication));
+        verify(reviewMediaRepository, never()).save(any(ReviewMedia.class));
+        verify(s3, never()).presignUpload(anyString(), anyString(), anyLong());
+    }
+
+    @Test
+    void requestUpload_refusesAnAbsentAuthorAccount_failsClosed() {
+        // The fail-closed half of the same gate: an account row that no longer
+        // exists answers the same refusal as an erased one — never a pass.
+        UUID reviewId = UUID.randomUUID();
+        UUID ghostAuthor = UUID.randomUUID();
+        when(reviewLookupPort.findAuthorId(reviewId)).thenReturn(Optional.of(ghostAuthor));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(ghostAuthor);
+        when(userLookupPort.findById(ghostAuthor)).thenReturn(java.util.Optional.empty());
+
+        assertThrows(com.marketplace.shared.api.ConflictException.class,
+                () -> service.requestUpload(reviewId, "image/jpeg", 1024L, authentication));
+        verify(reviewMediaRepository, never()).save(any(ReviewMedia.class));
     }
 
     @Test
@@ -162,7 +244,7 @@ class ReviewMediaServiceTest {
         UUID uploaderId = UUID.randomUUID();
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(uploaderId);
         ReviewMedia asset = asset(reviewId, uploaderId, MediaAssetStatus.PENDING_UPLOAD);
-        when(reviewMediaRepository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(reviewMediaRepository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         when(s3.verifyUploaded(anyString(), eq("image/jpeg"), anyLong())).thenReturn(true);
         when(s3.presignDownload(anyString())).thenReturn("https://download.test");
 
@@ -174,11 +256,65 @@ class ReviewMediaServiceTest {
     }
 
     @Test
+    void confirmUpload_promotesTheStagingKeyAndDeletesTheTemporaryObject() {
+        UUID reviewId = UUID.randomUUID();
+        UUID uploaderId = UUID.randomUUID();
+        String finalKey = "review-media/" + reviewId + "/photo.jpg";
+        String stagingKey = "media-upload-staging/" + UUID.randomUUID();
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(uploaderId);
+        ReviewMedia asset = ReviewMedia.create(reviewId, uploaderId, finalKey, stagingKey,
+                "image/jpeg", 1024L, 1);
+        when(reviewMediaRepository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
+        // F3 (the full review 2026-11-28): the staging confirm's verification IS
+        // the atomic conditional copy — no outer verifyUploaded HEAD (and no stub
+        // for it: this class runs strict Mockito, the stub would be
+        // an UnnecessaryStubbing).
+        when(s3.presignDownload(finalKey)).thenReturn("https://download.test");
+
+        service.confirmUpload(asset.getId(), authentication);
+
+        assertEquals(MediaAssetStatus.UPLOADED, asset.getStatus());
+        assertEquals(stagingKey, asset.getUploadObjectKey());
+        verify(s3).copyVerifiedObject(stagingKey, finalKey, "image/jpeg", 1024L);
+        verify(s3).deleteObjects(List.of(stagingKey));
+    }
+
+    @Test
+    void confirmUpload_defersReviewStagingDeletionUntilAfterCommit() {
+        UUID reviewId = UUID.randomUUID();
+        UUID uploaderId = UUID.randomUUID();
+        String finalKey = "review-media/" + reviewId + "/commit.jpg";
+        String stagingKey = "media-upload-staging/" + UUID.randomUUID();
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(uploaderId);
+        ReviewMedia asset = ReviewMedia.create(reviewId, uploaderId, finalKey, stagingKey,
+                "image/jpeg", 2048L, 1);
+        when(reviewMediaRepository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
+        // F3: the staging path's verification is the conditional copy itself —
+        // no verifyUploaded stub here (strict Mockito would flag it unused).
+        when(s3.presignDownload(finalKey)).thenReturn("https://download.test/committed");
+
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        try {
+            service.confirmUpload(asset.getId(), authentication);
+
+            verify(s3, never()).deleteObjects(List.of(stagingKey));
+            var synchronizations = org.springframework.transaction.support.TransactionSynchronizationManager
+                    .getSynchronizations();
+            assertEquals(1, synchronizations.size());
+            synchronizations.forEach(
+                    org.springframework.transaction.support.TransactionSynchronization::afterCommit);
+            verify(s3).deleteObjects(List.of(stagingKey));
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    @Test
     void confirmUpload_rejectsAnObjectStorageDoesNotHave() {
         UUID uploaderId = UUID.randomUUID();
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(uploaderId);
         ReviewMedia asset = asset(UUID.randomUUID(), uploaderId, MediaAssetStatus.PENDING_UPLOAD);
-        when(reviewMediaRepository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(reviewMediaRepository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         when(s3.verifyUploaded(anyString(), anyString(), anyLong())).thenReturn(false);
 
         assertThrows(BadRequestException.class,
@@ -189,7 +325,7 @@ class ReviewMediaServiceTest {
     @Test
     void confirmUpload_rejectsAnUnknownAsset() {
         UUID mediaId = UUID.randomUUID();
-        when(reviewMediaRepository.findById(mediaId)).thenReturn(Optional.empty());
+        when(reviewMediaRepository.findByIdForUpdate(mediaId)).thenReturn(Optional.empty());
 
         assertThrows(ResourceNotFoundException.class,
                 () -> service.confirmUpload(mediaId, authentication));
@@ -198,7 +334,7 @@ class ReviewMediaServiceTest {
     @Test
     void confirmUpload_deniesACallerWhoIsNotTheUploader() {
         ReviewMedia asset = asset(UUID.randomUUID(), UUID.randomUUID(), MediaAssetStatus.PENDING_UPLOAD);
-        when(reviewMediaRepository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(reviewMediaRepository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
 
         assertThrows(AccessDeniedException.class,
                 () -> service.confirmUpload(asset.getId(), authentication));
@@ -269,6 +405,24 @@ class ReviewMediaServiceTest {
 
         verify(reviewMediaRepository).delete(asset);
         verify(s3).deleteObject(asset.getObjectKey());
+    }
+
+    @Test
+    void delete_pendingReviewUploadAlsoRemovesItsStagingObject() {
+        UUID reviewId = UUID.randomUUID();
+        UUID uploaderId = UUID.randomUUID();
+        String finalKey = "review-media/" + reviewId + "/pending.jpg";
+        String stagingKey = "media-upload-staging/" + UUID.randomUUID();
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(uploaderId);
+        ReviewMedia asset = ReviewMedia.create(reviewId, uploaderId, finalKey, stagingKey,
+                "image/jpeg", 1024L, 1);
+        when(reviewMediaRepository.findById(asset.getId())).thenReturn(Optional.of(asset));
+
+        service.delete(asset.getId(), authentication);
+
+        verify(reviewMediaRepository).delete(asset);
+        verify(s3).deleteObject(finalKey);
+        verify(s3).deleteObject(stagingKey);
     }
 
     @Test

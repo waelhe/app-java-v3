@@ -1,6 +1,7 @@
 package com.marketplace.media;
 
 import com.marketplace.shared.api.BadRequestException;
+import com.marketplace.shared.api.ConflictException;
 import com.marketplace.shared.api.ListingPriceProvider;
 import com.marketplace.shared.api.ListingPublicStatePort;
 import com.marketplace.shared.api.MediaLookupPort;
@@ -10,6 +11,7 @@ import com.marketplace.shared.api.ProductLookupPort;
 import com.marketplace.shared.api.ProviderLookupPort;
 import com.marketplace.shared.api.ResourceNotFoundException;
 import com.marketplace.shared.api.ServiceUnavailableException;
+import com.marketplace.shared.api.UserLookupPort;
 import com.marketplace.shared.security.CurrentUserProvider;
 import io.micrometer.observation.annotation.Observed;
 import org.slf4j.Logger;
@@ -64,11 +66,13 @@ public class MediaService {
     private final ListingPriceProvider listingPriceProvider;
     private final ListingPublicStatePort listingPublicStatePort;
     private final ProviderLookupPort providerLookupPort;
+    private final UserLookupPort userLookupPort;
     private final PostLookupPort postLookupPort;
     private final ProductLookupPort productLookupPort;
     private final CurrentUserProvider currentUserProvider;
     private final ApplicationEventPublisher eventPublisher;
     private final MediaThumbnailMetrics thumbnailMetrics;
+    private final java.util.concurrent.Executor mediaStorageCleanupExecutor;
 
     public MediaService(MediaAssetRepository mediaAssetRepository,
                         ObjectProvider<S3MediaStorage> storage,
@@ -80,18 +84,24 @@ public class MediaService {
                         ProductLookupPort productLookupPort,
                         CurrentUserProvider currentUserProvider,
                         ApplicationEventPublisher eventPublisher,
-                        MediaThumbnailMetrics thumbnailMetrics) {
+                        MediaThumbnailMetrics thumbnailMetrics,
+                        @org.springframework.beans.factory.annotation.Qualifier(
+                                "mediaStorageCleanupExecutor")
+                        java.util.concurrent.Executor mediaStorageCleanupExecutor,
+                        UserLookupPort userLookupPort) {
         this.mediaAssetRepository = mediaAssetRepository;
         this.storage = storage;
         this.properties = properties;
         this.listingPriceProvider = listingPriceProvider;
         this.listingPublicStatePort = listingPublicStatePort;
         this.providerLookupPort = providerLookupPort;
+        this.userLookupPort = userLookupPort;
         this.postLookupPort = postLookupPort;
         this.productLookupPort = productLookupPort;
         this.currentUserProvider = currentUserProvider;
         this.eventPublisher = eventPublisher;
         this.thumbnailMetrics = thumbnailMetrics;
+        this.mediaStorageCleanupExecutor = mediaStorageCleanupExecutor;
     }
 
     /**
@@ -109,7 +119,19 @@ public class MediaService {
         validateSize(sizeBytes);
 
         ListingPriceProvider.ListingInfo listing = listingPriceProvider.getListingInfo(listingId);
+        // Lock before resolving the caller's current identity. If erasure wins
+        // this lock, the identity re-check below observes the pseudonymized
+        // subject and rejects this request; if upload wins, erasure waits and
+        // includes the committed row in its key snapshot.
+        mediaAssetRepository.lockAccountMediaMutation(listing.providerId().toString());
         verifyListingOwnership(listing.providerId(), authentication);
+        // G3 review round (the erasure-race finding on requestUpload): the
+        // OWNER's account status is checked after the lock and before any
+        // row or URL — a listing whose provider account was erased must not
+        // accept NEW media (its keys would escape the erasure snapshot as
+        // orphans), including for a moderator: the admin pass in the
+        // ownership verification above never bypasses the account gate.
+        MediaUploadRules.requireActiveAccount(userLookupPort, listing.providerId());
 
         // Display-position allocation must be atomic per listing (CodeRabbit
         // #241): countByListingId()+1 inside a transaction does NOT serialize
@@ -121,18 +143,21 @@ public class MediaService {
         mediaAssetRepository.lockListingPositionAllocation(listingId.toString());
 
         String objectKey = buildObjectKey(listingId, normalizedType);
+        String uploadObjectKey = buildUploadStagingKey();
         MediaAsset asset = mediaAssetRepository.save(MediaAsset.create(
-                listingId, listing.providerId(), objectKey, normalizedType,
+                listingId, listing.providerId(), objectKey, uploadObjectKey, normalizedType,
                 // The highest allocated live position plus one — a soft deletion
                 // never re-opens a slot a remaining row still holds (greptile W1
                 // r10, adopted from the root; same root fix as the review channel).
                 sizeBytes, mediaAssetRepository.findMaxPositionByListingId(listingId) + 1));
 
-        // F-004: the declared size rides the signature — the storage itself
-        // refuses a PUT of any other length (the maxUploadBytes gate, enforced
-        // at the bucket, not merely at the request edge).
-        String uploadUrl = s3.presignUpload(objectKey, normalizedType, sizeBytes);
-        return new MediaUploadView(asset.getId(), objectKey, uploadUrl, properties.limits().presignTtl());
+        // F-004 unioned with G3's staging design (2026-12-29): the declared
+        // size rides the signature on the STAGING key the client PUTs to —
+        // the storage itself refuses a PUT of any other length (the
+        // maxUploadBytes gate, enforced at the bucket, not merely at the
+        // request edge).
+        String uploadUrl = s3.presignUpload(uploadObjectKey, normalizedType, sizeBytes);
+        return new MediaUploadView(asset.getId(), uploadObjectKey, uploadUrl, properties.limits().presignTtl());
     }
 
     /**
@@ -166,8 +191,18 @@ public class MediaService {
         validateSize(sizeBytes);
 
         PostLookupPort.PostInfo post = postLookupPort.getPostInfo(postId);
+        // Acquire the owner fence before the identity check so a request
+        // queued behind account erasure cannot reuse a pre-erasure JWT check.
+        mediaAssetRepository.lockAccountMediaMutation(post.authorId().toString());
         verifyPostAuthorship(post.authorId(), authentication);
-        verifyPostWriteRight(post);
+        // R-9 (CodeRabbit round 8, 2026-12-01T06:14:18Z on c332f3e60 — the
+        // fifth finding): the write right is membership-derived state, so a
+        // snapshot read BEFORE the fence can go stale while this request
+        // waits for the lock — a membership revoked in that window must not
+        // receive a usable upload link on the pre-lock snapshot (the confirm
+        // path already re-reads it under the lock; the request path now does
+        // too: same gate, one door earlier).
+        verifyPostWriteRight(postLookupPort.getPostInfo(postId));
 
         // Display-position allocation must be atomic per post (CodeRabbit
         // #241, the listing flow's exact discipline): the advisory
@@ -176,15 +211,17 @@ public class MediaService {
         mediaAssetRepository.lockPostPositionAllocation(postId.toString());
 
         String objectKey = buildPostObjectKey(postId, normalizedType);
+        String uploadObjectKey = buildUploadStagingKey();
         MediaAsset asset = mediaAssetRepository.save(MediaAsset.createForPost(
-                postId, post.authorId(), objectKey, normalizedType,
+                postId, post.authorId(), objectKey, uploadObjectKey, normalizedType,
                 // Greptile W1 r10 (adopted): max-based allocation — the post twin
                 // of the listing fix above.
                 sizeBytes, mediaAssetRepository.findMaxPositionByPostId(postId) + 1));
 
-        // F-004: the post flow's twin — the declared size rides the signature.
-        String uploadUrl = s3.presignUpload(objectKey, normalizedType, sizeBytes);
-        return new MediaUploadView(asset.getId(), objectKey, uploadUrl, properties.limits().presignTtl());
+        // F-004 unioned with G3's staging design — the post flow's twin: the
+        // declared size rides the signature on the staging key.
+        String uploadUrl = s3.presignUpload(uploadObjectKey, normalizedType, sizeBytes);
+        return new MediaUploadView(asset.getId(), uploadObjectKey, uploadUrl, properties.limits().presignTtl());
     }
 
     /**
@@ -210,18 +247,26 @@ public class MediaService {
         validateSize(sizeBytes);
 
         ProductLookupPort.ProductInfo product = productLookupPort.getProductInfo(productId);
+        mediaAssetRepository.lockAccountMediaMutation(product.providerId().toString());
         verifyListingOwnership(product.providerId(), authentication);
+        // G3 review round (the erasure-race finding on requestProductUpload):
+        // the product's owning provider account gets the same post-lock
+        // status gate as the listing flow — an erased owner's product must
+        // not accept NEW media, admin requests included.
+        MediaUploadRules.requireActiveAccount(userLookupPort, product.providerId());
 
         mediaAssetRepository.lockProductPositionAllocation(productId.toString());
 
         String objectKey = buildProductObjectKey(productId, normalizedType);
+        String uploadObjectKey = buildUploadStagingKey();
         MediaAsset asset = mediaAssetRepository.save(MediaAsset.createForProduct(
-                productId, product.providerId(), objectKey, normalizedType,
+                productId, product.providerId(), objectKey, uploadObjectKey, normalizedType,
                 sizeBytes, mediaAssetRepository.findMaxPositionByProductId(productId) + 1));
 
-        // F-004: the product flow's twin — the declared size rides the signature.
-        String uploadUrl = s3.presignUpload(objectKey, normalizedType, sizeBytes);
-        return new MediaUploadView(asset.getId(), objectKey, uploadUrl, properties.limits().presignTtl());
+        // F-004 unioned with G3's staging design — the product flow's twin:
+        // the declared size rides the signature on the staging key.
+        String uploadUrl = s3.presignUpload(uploadObjectKey, normalizedType, sizeBytes);
+        return new MediaUploadView(asset.getId(), uploadObjectKey, uploadUrl, properties.limits().presignTtl());
     }
 
     /**
@@ -281,22 +326,141 @@ public class MediaService {
     @PreAuthorize("isAuthenticated()")
     public MediaAssetView confirmUpload(UUID mediaId, Authentication authentication) {
         S3MediaStorage s3 = requireStorage();
-        MediaAsset asset = getById(mediaId);
+        MediaAsset asset = mediaAssetRepository.findByIdForUpdate(mediaId)
+                .orElseThrow(() -> new ResourceNotFoundException("Media not found: " + mediaId));
         verifyAssetOwnership(asset, authentication);
+        if (asset.getStatus() != MediaAssetStatus.PENDING_UPLOAD) {
+            if (asset.getStatus() == MediaAssetStatus.UPLOADED) {
+                // F5 (CodeRabbit full review 2026-11-28): an already-confirmed
+                // upload re-answers the SAME successful confirmation result —
+                // the client's retry gets its view (origin + read link), never
+                // a 409 for a state it already achieved. The decision rides
+                // the state read under the row lock this method already holds;
+                // PURGE_PENDING, PURGED and every other state keep the honest
+                // 409 (an erased subject's asset must never re-answer a link).
+                //
+                // F-A3 (CodeRabbit full review 2026-11-30): the re-answer
+                // re-runs the SAME post gates the first confirmation ran
+                // (the #484 round's snapshot rule applies to the retry too):
+                // the author's community-write right and the post's
+                // visibility can change between the original confirm and its
+                // retry, and a freshly presigned read URL must not answer a
+                // requester who no longer holds them. Non-post assets and
+                // admins bypass — the same exemption the first confirmation
+                // applies; PURGE_PENDING/PURGED keep answering 409 BEFORE any
+                // post check (the erased-subject rule above).
+                if (asset.getPostId() != null && !currentUserProvider.isAdmin(authentication)) {
+                    PostLookupPort.PostInfo post = postLookupPort.getPostInfo(asset.getPostId());
+                    verifyPostAuthorship(post.authorId(), authentication);
+                    verifyPostWriteRight(post);
+                }
+                return toView(asset, s3.presignDownload(asset.getObjectKey()));
+            }
+            throw new ConflictException("Media upload is not pending confirmation: " + mediaId);
+        }
         if (asset.getPostId() != null && !currentUserProvider.isAdmin(authentication)) {
             PostLookupPort.PostInfo post = postLookupPort.getPostInfo(asset.getPostId());
             verifyPostAuthorship(post.authorId(), authentication);
             verifyPostWriteRight(post);
         }
 
-        boolean verified = s3.verifyUploaded(asset.getObjectKey(), asset.getContentType(), asset.getSizeBytes());
-        if (!verified) {
-            throw new BadRequestException(
-                    "Object not found in storage (or type/size mismatch) for media: " + mediaId);
+        // The presigned PUT targets only the temporary staging prefix. Holding
+        // the row write lock serializes promotion with the erasure tombstone:
+        // either this copy commits first and the purge deletes the final key,
+        // or the purge commits first and this confirmation is rejected.
+        // RESIDUAL (owner gate #859, round-8 5dqK — NARROWED by the G3
+        // review round's settle sweep in MediaPurgeAdapter): if a LOCAL
+        // failure rolls this transaction back AFTER the CopyObject request
+        // was sent, the row lock releases while the storage copy may still
+        // complete late. The purge adapter now re-issues the batch's
+        // deletion AFTER the first storage round trip (the settle sweep),
+        // so a copy landing during the purge's own I/O window is removed
+        // BEFORE PURGED is recorded; the theoretical tail — a copy
+        // outlasting two full storage round trips — remains registered
+        // under gate #859 with the post-purge janitor option as the owner's
+        // standing decision (no read link is ever issued for PURGED rows —
+        // bounded orphan bytes at worst).
+        String uploadObjectKey = asset.getUploadObjectKey() == null
+                ? asset.getObjectKey() : asset.getUploadObjectKey();
+        boolean promotedFromStaging = !uploadObjectKey.equals(asset.getObjectKey());
+        if (promotedFromStaging) {
+            // F3 (CodeRabbit full review 2026-11-28): the staging path's atomic
+            // conditional copy IS the verification — copyVerifiedObject heads
+            // the staged object, checks size/type/etag, and copies under
+            // copySourceIfMatch with a precise taxonomy (404 → "no longer
+            // available", drift → "changed before it could be published",
+            // concurrent replace → 412 → 409 "changed during confirmation").
+            // The pre-fix outer verifyUploaded HEAD was a redundant round trip
+            // whose generic 400 could also mask the copy's own more precise
+            // answers. This copy is idempotent: if the DB transaction rolls
+            // back, the staging object remains and a retry safely overwrites
+            // the final key.
+            s3.copyVerifiedObject(uploadObjectKey, asset.getObjectKey(),
+                    asset.getContentType(), asset.getSizeBytes());
+        } else {
+            // F3's kept half: the direct path (the legacy rows whose upload
+            // key IS the final key) has nothing to promote — the standalone
+            // verifyUploaded HEAD remains its anti-forgery gate.
+            boolean verified = s3.verifyUploaded(uploadObjectKey, asset.getContentType(), asset.getSizeBytes());
+            if (!verified) {
+                throw new BadRequestException(
+                        "Object not found in storage (or type/size mismatch) for media: " + mediaId);
+            }
         }
         asset.markUploaded();
+        if (promotedFromStaging) {
+            // Never delete the only retry source before the DB commit. A failed
+            // commit must leave the row PENDING_UPLOAD and the staging bytes
+            // available. After commit, cleanup is best-effort; the bucket's
+            // staging-prefix lifecycle is the durable orphan backstop.
+            deleteStagingObjectAfterCommit(s3, uploadObjectKey);
+        }
         eventPublisher.publishEvent(new MediaUploadedEvent(asset.getId()));
         return toView(asset, s3.presignDownload(asset.getObjectKey()));
+    }
+
+    private void deleteStagingObjectAfterCommit(S3MediaStorage s3, String stagingKey) {
+        Runnable cleanup = () -> {
+            try {
+                // deleteObjects removes all known versions where supported.
+                s3.deleteObjects(List.of(stagingKey));
+            } catch (RuntimeException ex) {
+                // The lifecycle rule on media-upload-staging/ is authoritative
+                // for late/failed cleanup; do not undo an already committed upload.
+                log.warn("Staging media cleanup failed for key {} (bucket lifecycle will own it): {}",
+                        stagingKey, ex.getMessage());
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    // Round 11 (the IikH finding): the cleanup rides the
+                    // BACKGROUND executor — the confirmation's response no
+                    // longer waits for the versioning read + enumeration +
+                    // deletes of a versioned bucket. The lifecycle rule stays
+                    // the backstop; the task itself is the same best-effort
+                    // runnable.
+                    // Round 12 (the Ly-G finding): a REJECTED submit (the
+                    // executor shut down — e.g. context closing during a
+                    // slow afterCommit) must never propagate to the caller:
+                    // the row is already UPLOADED and Spring forwards
+                    // afterCommit exceptions to the request. Log it and let
+                    // the lifecycle rule own the orphan — the delete never
+                    // re-runs on the request thread.
+                    try {
+                        mediaStorageCleanupExecutor.execute(cleanup);
+                    } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                        log.warn("Staging media cleanup was not accepted by the background executor"
+                                + " (key {} — the bucket lifecycle rule owns it): {}",
+                                stagingKey, rejected.toString());
+                    }
+                }
+            });
+        } else {
+            // Plain unit tests/direct calls do not have a transaction boundary.
+            cleanup.run();
+        }
     }
 
     /**
@@ -431,27 +595,41 @@ public class MediaService {
      * pointing at a vanished object whenever the transaction rolls back.
      * A storage-side removal failure is logged, never fatal — bucket
      * lifecycle rules own orphans.
+     *
+     * <p><b>Row lock (round 9, 2026-12-01):</b> the row is read with the
+     * SAME pessimistic lock the thumbnail worker writes under
+     * ({@code findByIdForUpdate}) — MediaAsset carries no {@code @Version}
+     * optimistic guard, so an unlocked read cannot be rejected as stale.
+     * If the thumbnail worker commits {@code thumbObjectKey} after an
+     * unlocked read, this delete still removes the row and its cleanup
+     * would carry the OLD (null) thumbnail key — the worker's new object
+     * would stay in storage with no row pointing at it. Reading under the
+     * row lock makes this delete wait for the worker's commit and see the
+     * committed {@code thumbObjectKey} (the not-found handling keeps the
+     * {@code getById} shape verbatim).
      */
     @Observed(name = "media.asset.delete")
     @PreAuthorize("isAuthenticated()")
     public void delete(UUID mediaId, Authentication authentication) {
         S3MediaStorage s3 = requireStorage();
-        MediaAsset asset = getById(mediaId);
+        MediaAsset asset = mediaAssetRepository.findByIdForUpdate(mediaId)
+                .orElseThrow(() -> new ResourceNotFoundException("Media asset not found: " + mediaId));
         verifyAssetOwnership(asset, authentication);
 
         mediaAssetRepository.delete(asset);
         String objectKey = asset.getObjectKey();
         String thumbKey = asset.getThumbObjectKey();
+        String uploadKey = asset.getUploadObjectKey();
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    removeStorageObjects(s3, objectKey, thumbKey);
+                    removeStorageObjects(s3, objectKey, thumbKey, uploadKey);
                 }
             });
         } else {
             // No active transaction (unit tests) — remove immediately.
-            removeStorageObjects(s3, objectKey, thumbKey);
+            removeStorageObjects(s3, objectKey, thumbKey, uploadKey);
         }
     }
 
@@ -459,10 +637,14 @@ public class MediaService {
      * L28: removes the original and — when a distinct thumbnail object
      * exists — the thumbnail. Same best-effort contract as the original.
      */
-    private void removeStorageObjects(S3MediaStorage s3, String objectKey, String thumbKey) {
+    private void removeStorageObjects(S3MediaStorage s3, String objectKey, String thumbKey, String uploadKey) {
         removeStorageObject(s3, objectKey);
         if (thumbKey != null && !thumbKey.equals(objectKey)) {
             removeStorageObject(s3, thumbKey);
+        }
+        if (uploadKey != null && !uploadKey.equals(objectKey)
+                && !uploadKey.equals(thumbKey)) {
+            removeStorageObject(s3, uploadKey);
         }
     }
 
@@ -473,6 +655,30 @@ public class MediaService {
             log.warn("Storage object removal failed for key {} (bucket lifecycle will own it): {}",
                     objectKey, ex.getMessage());
         }
+    }
+
+    /**
+     * G3: synchronously destroys every known media object for account erasure.
+     * The caller has already committed PURGE_PENDING, so a storage failure
+     * leaves the media hidden and retryable rather than announcing completion.
+     *
+     * <p>No best-effort swallowing is permitted on this path. If storage is
+     * unconfigured, the provider rejects a key, a version cannot be listed, or
+     * Object Lock prevents deletion, the exception reaches the purge
+     * orchestrator and PURGED is not written.</p>
+     */
+    @Observed(name = "media.erasure.destroyObjects")
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
+    public void destroyObjectsForErasure(Collection<String> objectKeys) {
+        if (objectKeys == null || objectKeys.isEmpty()) {
+            return;
+        }
+        S3MediaStorage s3 = storage.getIfAvailable();
+        if (s3 == null) {
+            throw new ServiceUnavailableException(
+                    "Media erasure cannot complete because the configured object-storage channel is unavailable");
+        }
+        s3.deleteObjects(objectKeys);
     }
 
     @Transactional(readOnly = true)
@@ -521,8 +727,15 @@ public class MediaService {
     @Observed(name = "media.thumbnail.process")
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
     public void processThumbnail(UUID mediaId) {
+        MediaAsset asset = mediaAssetRepository.findByIdForUpdate(mediaId)
+                .orElseThrow(() -> new ResourceNotFoundException("Media asset not found: " + mediaId));
+        // The erasure tombstone and this worker serialize on the same row.
+        // Do not require storage, read the original, or create derivatives
+        // once purge has hidden the asset.
+        if (asset.getStatus() != MediaAssetStatus.UPLOADED) {
+            return;
+        }
         S3MediaStorage s3 = requireStorage();
-        MediaAsset asset = getById(mediaId);
         if (asset.getThumbObjectKey() != null) {
             // Idempotent: a resubmission re-running the listener must not
             // re-store the object or flip the pointer.
@@ -683,6 +896,10 @@ public class MediaService {
         verifyOwnership(asset.getProviderId(), authentication, "You do not own this media asset");
     }
 
+    private String buildUploadStagingKey() {
+        return "media-upload-staging/" + UUID.randomUUID();
+    }
+
     private String buildObjectKey(UUID listingId, String contentType) {
         return MediaUploadRules.buildObjectKey("listings", listingId, contentType);
     }
@@ -743,11 +960,11 @@ public class MediaService {
             @io.swagger.v3.oas.annotations.media.Schema(description = "The persisted media asset id",
                     example = "f47ac10b-58cc-4372-a567-0e02b2c3d479")
             UUID mediaId,
-            @io.swagger.v3.oas.annotations.media.Schema(description = "Server-generated object key",
-                    example = "listings/7c9e6679-7425-40de-944b-e07fc1f90ae7/1b2c3d4e-....jpg")
+            @io.swagger.v3.oas.annotations.media.Schema(description = "Temporary server-generated staging key accepted only by the presigned PUT",
+                    example = "media-upload-staging/1b2c3d4e-....")
             String objectKey,
             @io.swagger.v3.oas.annotations.media.Schema(description = "Presigned PUT URL (the TTL is urlLifetime)",
-                    example = "https://bucket.r2.cloudflarestorage.com/listings/...?X-Amz-Signature=...")
+                    example = "https://bucket.r2.cloudflarestorage.com/media-upload-staging/...?X-Amz-Signature=...")
             String uploadUrl,
             @io.swagger.v3.oas.annotations.media.Schema(description = "How long the presigned URL stays valid",
                     example = "PT15M")

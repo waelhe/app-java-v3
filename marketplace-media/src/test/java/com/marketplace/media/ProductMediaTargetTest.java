@@ -26,6 +26,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -52,6 +53,7 @@ class ProductMediaTargetTest {
     private ProviderLookupPort providerLookupPort;
     @Mock
     private CurrentUserProvider currentUserProvider;
+    private final com.marketplace.shared.api.UserLookupPort userLookupPort = mock(com.marketplace.shared.api.UserLookupPort.class);
     @Mock
     private org.springframework.context.ApplicationEventPublisher eventPublisher;
     @Mock
@@ -71,7 +73,15 @@ class ProductMediaTargetTest {
                         Duration.ofMinutes(15), 640, 25_000_000L));
         service = new MediaService(repository, storageProvider, properties,
                 null, null, providerLookupPort, null, productLookupPort, currentUserProvider,
-                eventPublisher, new MediaThumbnailMetrics(new SimpleMeterRegistry()));
+                eventPublisher, new MediaThumbnailMetrics(new SimpleMeterRegistry()),
+                Runnable::run, userLookupPort);
+        // G3 review round: the erasure gate's default — a live account
+        // (pseudonymizedAt = null). Tests asserting the refusal override it.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> java.util.Optional.of(new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null)));
         lenient().when(storageProvider.getIfAvailable()).thenReturn(storage);
         lenient().when(productLookupPort.getProductInfo(productId))
                 .thenReturn(new ProductLookupPort.ProductInfo(productId, providerId));
@@ -96,10 +106,46 @@ class ProductMediaTargetTest {
         MediaService.MediaUploadView view =
                 service.requestProductUpload(productId, "image/jpeg", 1024L, authentication);
 
-        assertThat(view.objectKey()).startsWith("products/" + productId + "/");
+        // the staging-upload contract (the promotion series): the client
+        // uploads to the STAGING key — the returned objectKey IS it — and
+        // the products namespace is the asset's FINAL destination, assigned
+        // at confirmation's CopyObject (MediaServiceTest pins the promote
+        // flow itself: verifyUploaded → copyVerifiedObject(staging, final, contentType, sizeBytes) →
+        // deleteObjects(staging))
+        assertThat(view.objectKey()).startsWith("media-upload-staging/");
         assertThat(view.uploadUrl()).isEqualTo("https://signed-put");
+        // the final key keeps the products namespace — the promotion target
+        org.mockito.ArgumentCaptor<MediaAsset> saved =
+                org.mockito.ArgumentCaptor.forClass(MediaAsset.class);
+        verify(repository).save(saved.capture());
+        assertThat(saved.getValue().getObjectKey()).startsWith("products/" + productId + "/");
+        assertThat(saved.getValue().getUploadObjectKey()).isEqualTo(view.objectKey());
         verify(repository).lockProductPositionAllocation(productId.toString());
-        verify(repository).save(any(MediaAsset.class));
+    }
+
+    @Test
+    void requestProductUploadRefusesAnErasedProviderAccount() {
+        // G3 review round (the erasure-race finding on the product flow):
+        // the product's owning provider account gets the same post-lock
+        // status gate as the listing flow — an erased owner's product must
+        // not accept NEW media, admin requests included.
+        // The admin half: getCurrentUserId is consumed by the ownership
+        // prelude, but the admin pass returns before findByUserId — the
+        // full mockOwner() would leave that stub unconsumed under strict
+        // stubs, so stub exactly what this path reads.
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(ownerId);
+        when(currentUserProvider.isAdmin(authentication)).thenReturn(true);
+        when(userLookupPort.findById(providerId)).thenReturn(java.util.Optional.of(
+                new com.marketplace.shared.api.UserSummary(providerId, "e@e.test", "Erased",
+                        "USER", java.time.Instant.EPOCH, java.time.Instant.EPOCH,
+                        java.time.Instant.EPOCH)));
+
+        assertThatThrownBy(() -> service.requestProductUpload(productId, "image/jpeg", 1024L, authentication))
+                .isInstanceOf(com.marketplace.shared.api.ConflictException.class)
+                .hasMessageContaining("erased");
+        verify(repository, never()).save(any(MediaAsset.class));
+        verify(storage, never()).presignUpload(anyString(), anyString(),
+                org.mockito.ArgumentMatchers.anyLong());
     }
 
     @Test

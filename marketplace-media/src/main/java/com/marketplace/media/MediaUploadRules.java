@@ -1,7 +1,10 @@
 package com.marketplace.media;
 
 import com.marketplace.shared.api.BadRequestException;
+import com.marketplace.shared.api.ConflictException;
 import com.marketplace.shared.api.ServiceUnavailableException;
+import com.marketplace.shared.api.UserLookupPort;
+import com.marketplace.shared.api.UserSummary;
 import org.springframework.beans.factory.ObjectProvider;
 
 import java.util.Locale;
@@ -26,6 +29,38 @@ final class MediaUploadRules {
             "image/webp", "webp",
             "image/gif", "gif"
     );
+
+    /**
+     * G3 review round (the erasure-race findings, 2026-11-12 review): the
+     * account-status gate BOTH upload services run AFTER acquiring the
+     * account-media advisory lock and BEFORE any media row is saved or any
+     * PUT URL is signed. The check closes the erasure race the findings
+     * measured: a PENDING media row created for an account the erasure
+     * snapshot already committed carries keys the purge batch never saw,
+     * so its objects survive the erasure as orphans — the upload must be
+     * refused instead, for the owner AND for a moderator (the admin pass in
+     * the ownership verification must never bypass the owner's account
+     * status).
+     *
+     * <p>The status source is the identity module's own seam
+     * ({@code UserLookupPort} — the cross-module summary the reviews
+     * module's reviewer identity already reads): {@code pseudonymizedAt}
+     * null means a live account; an absent row is an account that no longer
+     * exists and fails closed the same way. The rejection is the house 409
+     * state-conflict — the target itself remains visible (its author's
+     * erasure is what forbids NEW media), so the honest 404 negative would
+     * deny a listing that is still readable (the owner-gate choice the
+     * review's own wording left open: 404 or 409 — 409 is the truthful
+     * state answer here).</p>
+     */
+    static void requireActiveAccount(UserLookupPort userLookupPort, UUID accountId) {
+        UserSummary account = userLookupPort.findById(accountId).orElse(null);
+        if (account == null || account.pseudonymizedAt() != null) {
+            throw new ConflictException(
+                    "Media uploads require an active author account — the account behind this "
+                    + "target was erased (its erasure purge cannot see media created now)");
+        }
+    }
 
     private MediaUploadRules() {
     }

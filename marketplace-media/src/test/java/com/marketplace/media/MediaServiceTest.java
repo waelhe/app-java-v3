@@ -13,6 +13,8 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -37,6 +39,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -63,6 +66,7 @@ class MediaServiceTest {
     private com.marketplace.shared.api.ProductLookupPort productLookupPort;
     @Mock
     private CurrentUserProvider currentUserProvider;
+    private final com.marketplace.shared.api.UserLookupPort userLookupPort = mock(com.marketplace.shared.api.UserLookupPort.class);
     @Mock
     private org.springframework.context.ApplicationEventPublisher eventPublisher;
     @Mock
@@ -84,7 +88,17 @@ class MediaServiceTest {
     void setUp() {
         service = new MediaService(repository, storageProvider, mediaProperties(),
                 listingPriceProvider, listingPublicStatePort, providerLookupPort, postLookupPort,
-                productLookupPort, currentUserProvider, eventPublisher, new MediaThumbnailMetrics(meterRegistry));
+                productLookupPort, currentUserProvider, eventPublisher, new MediaThumbnailMetrics(meterRegistry),
+                // Round 11 (IikH): the unit tests' cleanup stays synchronous
+                // (the no-transaction path runs the task inline anyway).
+                Runnable::run, userLookupPort);
+        // G3 review round: the erasure gate's default — a live account
+        // (pseudonymizedAt = null). Tests asserting the refusal override it.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> java.util.Optional.of(new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null)));
         // R5 default: the listing is on the public surface — every test that
         // does not stub the publication state explicitly reads the public
         // path (the pre-fix behavior's surface).
@@ -155,11 +169,18 @@ class MediaServiceTest {
 
         assertEquals("https://storage.example/signed-put", view.uploadUrl());
         assertEquals(Duration.ofMinutes(15), view.urlLifetime());
-        assertTrue(view.objectKey().startsWith("posts/" + postId + "/"));
-        assertEquals("jpg", view.objectKey().split("/")[2].split("\\.")[1]);
+        assertTrue(view.objectKey().startsWith("media-upload-staging/"));
+        var saved = org.mockito.ArgumentCaptor.forClass(MediaAsset.class);
+        verify(repository).save(saved.capture());
+        assertTrue(saved.getValue().getObjectKey().startsWith("posts/" + postId + "/"));
+        assertEquals(view.objectKey(), saved.getValue().getUploadObjectKey());
         verify(repository).lockPostPositionAllocation(postId.toString());
-        // F-004: the declared size rides the signature — the verify carries it.
+        // F-004 unioned with G3's staging design: the declared size rides the
+        // signature — the verify carries it on the staging key.
         verify(storage).presignUpload(view.objectKey(), "image/jpeg", 2048L);
+        var authorizationOrder = org.mockito.Mockito.inOrder(repository, currentUserProvider);
+        authorizationOrder.verify(repository).lockAccountMediaMutation(userId.toString());
+        authorizationOrder.verify(currentUserProvider).getCurrentUserId(authentication);
     }
 
     /** L48: an unknown/hidden/deleted post answers the port's honest 404. */
@@ -211,6 +232,33 @@ class MediaServiceTest {
     }
 
     /**
+     * R-9 (CodeRabbit round 8, 2026-12-01T06:14:18Z — the fifth finding):
+     * the write right is membership-derived state — the request re-reads it
+     * AFTER the owner fence, so a membership revoked while this request
+     * waited for the lock answers the 403 on the FRESH read (the pre-fix
+     * code verified only the pre-lock snapshot and issued a usable upload
+     * link to an already-rejected member).
+     */
+    @Test
+    void requestPostUpload_staleWriteRightSnapshot_reReadUnderFence_rejects() {
+        when(storageProvider.getIfAvailable()).thenReturn(storage);
+        // First read (pre-lock): still writable. Second read (post-lock,
+        // this request's own re-read): the membership was revoked while the
+        // request waited for the fence.
+        when(postLookupPort.getPostInfo(postId))
+                .thenReturn(new PostLookupPort.PostInfo(postId, userId, true))
+                .thenReturn(new PostLookupPort.PostInfo(postId, userId, false));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(userId);
+
+        assertThrows(AccessDeniedException.class,
+                () -> service.requestPostUpload(postId, "image/jpeg", 1024L, authentication));
+        verify(repository, never()).save(any());
+        verify(storage, never()).presignUpload(any(), any(), anyLong());
+        // The re-read is real: the port was consulted twice (snapshot + fence).
+        verify(postLookupPort, org.mockito.Mockito.times(2)).getPostInfo(postId);
+    }
+
+    /**
      * L48: the confirm gate became target-aware — a POST asset's author
      * (a plain member, no provider profile) confirms via the DIRECT
      * user-id compare; the provider-profile resolution would 403 a
@@ -220,7 +268,7 @@ class MediaServiceTest {
     void confirmUpload_postAsset_byAuthor_directUserCompare() {
         when(storageProvider.getIfAvailable()).thenReturn(storage);
         MediaAsset asset = pendingPostAsset();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(userId);
         when(currentUserProvider.isAdmin(authentication)).thenReturn(false);
         // The #484 review round: the confirm path re-resolves the post fresh
@@ -248,7 +296,7 @@ class MediaServiceTest {
     void confirmUpload_postAsset_whenAuthorRejected_refusesAndStaysPending() {
         when(storageProvider.getIfAvailable()).thenReturn(storage);
         MediaAsset asset = pendingPostAsset();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(userId);
         when(currentUserProvider.isAdmin(authentication)).thenReturn(false);
         when(postLookupPort.getPostInfo(postId))
@@ -272,7 +320,7 @@ class MediaServiceTest {
     void confirmUpload_postAsset_whenPostHidden_answersTheHonest404() {
         when(storageProvider.getIfAvailable()).thenReturn(storage);
         MediaAsset asset = pendingPostAsset();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(userId);
         when(currentUserProvider.isAdmin(authentication)).thenReturn(false);
         when(postLookupPort.getPostInfo(postId))
@@ -294,7 +342,7 @@ class MediaServiceTest {
     void confirmUpload_postAsset_byAdmin_passesForModeration() {
         when(storageProvider.getIfAvailable()).thenReturn(storage);
         MediaAsset asset = pendingPostAsset();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         when(currentUserProvider.isAdmin(authentication)).thenReturn(true);
         when(storage.verifyUploaded(asset.getObjectKey(), "image/jpeg", 2048L)).thenReturn(true);
 
@@ -435,11 +483,71 @@ class MediaServiceTest {
 
         assertEquals("https://storage.example/signed-put", view.uploadUrl());
         assertEquals(Duration.ofMinutes(15), view.urlLifetime());
+        // The signed destination is temporary; the published key stays on the
+        // persisted asset and cannot be recreated through the old PUT URL.
+        assertTrue(view.objectKey().startsWith("media-upload-staging/"));
+        var saved = org.mockito.ArgumentCaptor.forClass(MediaAsset.class);
+        verify(repository).save(saved.capture());
         // server-generated key: listings/{listingId}/{uuid}.jpg — extension from the normalized type
-        assertEquals("jpg", view.objectKey().split("/")[2].split("\\.")[1]);
-        assertTrue(view.objectKey().startsWith("listings/" + listingId + "/"));
-        // F-004: the declared size rides the signature — the verify carries it.
+        assertTrue(saved.getValue().getObjectKey().startsWith("listings/" + listingId + "/"));
+        assertEquals("jpg", saved.getValue().getObjectKey().split("/")[2].split("\\.")[1]);
+        assertEquals(view.objectKey(), saved.getValue().getUploadObjectKey());
+        // F-004 unioned with G3's staging design: the declared size rides the
+        // signature — the verify carries it on the staging key.
         verify(storage).presignUpload(view.objectKey(), "image/jpeg", 2048L);
+        var authorizationOrder = org.mockito.Mockito.inOrder(repository, currentUserProvider);
+        authorizationOrder.verify(repository).lockAccountMediaMutation(providerId.toString());
+        authorizationOrder.verify(currentUserProvider).getCurrentUserId(authentication);
+    }
+
+    @Test
+    void requestUpload_refusesAnErasedProviderAccount_afterTheLock() {
+        // G3 review round (the erasure-race finding on the listing flow): the
+        // OWNER's account status is checked after the lock and before any row
+        // or URL — a listing whose provider account was erased must not
+        // accept NEW media (its keys would escape the erasure snapshot as
+        // orphans), including for a moderator: the admin pass in the ownership
+        // verification never bypasses the account gate.
+        when(storageProvider.getIfAvailable()).thenReturn(storage);
+        when(listingPriceProvider.getListingInfo(listingId))
+                .thenReturn(new ListingPriceProvider.ListingInfo(providerId, 1000L));
+        // The admin half: getCurrentUserId is consumed by the ownership
+        // prelude, but the admin pass returns before findByUserId — the
+        // full mockOwner() would leave that stub unconsumed under strict
+        // stubs, so stub exactly what this path reads.
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(userId);
+        when(currentUserProvider.isAdmin(authentication)).thenReturn(true); // the admin half
+        when(userLookupPort.findById(providerId)).thenReturn(java.util.Optional.of(
+                new com.marketplace.shared.api.UserSummary(providerId, "e@e.test", "Erased",
+                        "USER", java.time.Instant.EPOCH, java.time.Instant.EPOCH,
+                        java.time.Instant.EPOCH)));
+
+        com.marketplace.shared.api.ConflictException thrown =
+                assertThrows(com.marketplace.shared.api.ConflictException.class,
+                        () -> service.requestUpload(listingId, "image/jpeg", 2048L, authentication));
+
+        assertTrue(thrown.getMessage().contains("erased"));
+        verify(repository).lockAccountMediaMutation(providerId.toString());
+        verify(repository, never()).save(any(MediaAsset.class));
+        verify(storage, never()).presignUpload(any(), any(), anyLong());
+    }
+
+    @Test
+    void requestUpload_byOwner_returnsPresignedView_whenTheAccountIsLive() {
+        // The gate's active half: a LIVE account (pseudonymizedAt = null —
+        // the default stub) keeps the upload path exactly as before.
+        when(storageProvider.getIfAvailable()).thenReturn(storage);
+        when(listingPriceProvider.getListingInfo(listingId))
+                .thenReturn(new ListingPriceProvider.ListingInfo(providerId, 1000L));
+        mockOwner();
+        when(repository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(storage.presignUpload(any(), eq("image/jpeg"), anyLong()))
+                .thenReturn("https://storage.example/signed-put");
+
+        var view = service.requestUpload(listingId, "image/jpeg", 2048L, authentication);
+
+        assertEquals("https://storage.example/signed-put", view.uploadUrl());
+        verify(userLookupPort).findById(providerId);
     }
 
     @Test
@@ -456,7 +564,7 @@ class MediaServiceTest {
     void confirmUpload_whenStorageVerifyFails_staysPending() {
         when(storageProvider.getIfAvailable()).thenReturn(storage);
         MediaAsset asset = pendingAsset();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         mockOwner();
         when(storage.verifyUploaded(asset.getObjectKey(), "image/jpeg", 2048L)).thenReturn(false);
 
@@ -473,7 +581,7 @@ class MediaServiceTest {
     void confirmUpload_whenVerified_marksUploaded() {
         when(storageProvider.getIfAvailable()).thenReturn(storage);
         MediaAsset asset = pendingAsset();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         mockOwner();
         when(storage.verifyUploaded(asset.getObjectKey(), "image/jpeg", 2048L)).thenReturn(true);
         when(storage.presignDownload(asset.getObjectKey())).thenReturn("https://storage.example/signed-get");
@@ -489,10 +597,67 @@ class MediaServiceTest {
      * confirmation (A1 lookup).
      */
     @Test
+    void confirmUpload_promotesStagingObjectToPermanentKeyBeforePublishing() {
+        when(storageProvider.getIfAvailable()).thenReturn(storage);
+        String finalKey = "listings/" + listingId + "/photo.jpg";
+        String stagingKey = "media-upload-staging/" + UUID.randomUUID();
+        MediaAsset asset = MediaAsset.create(listingId, providerId, finalKey, stagingKey,
+                "image/jpeg", 2048L, 1);
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
+        mockOwner();
+        // F3 (the full review 2026-11-28): the staging confirm's verification IS
+        // the atomic conditional copy — no outer verifyUploaded HEAD on this
+        // path (the mocked copy plays the verification role here; the module
+        // test pins the call shape and the promotion-before-publishing order).
+        when(storage.presignDownload(finalKey)).thenReturn("https://storage.example/signed-get");
+
+        var view = service.confirmUpload(asset.getId(), authentication);
+
+        assertEquals(MediaAssetStatus.UPLOADED, asset.getStatus());
+        assertEquals(stagingKey, asset.getUploadObjectKey());
+        assertEquals("https://storage.example/signed-get", view.downloadUrl());
+        verify(storage, never()).verifyUploaded(anyString(), anyString(), any(Long.class));
+        verify(storage).copyVerifiedObject(stagingKey, finalKey, "image/jpeg", 2048L);
+        verify(storage).deleteObjects(List.of(stagingKey));
+    }
+
+    @Test
+    void confirmUpload_defersStagingDeletionUntilAfterCommit() {
+        when(storageProvider.getIfAvailable()).thenReturn(storage);
+        String finalKey = "listings/" + listingId + "/commit.jpg";
+        String stagingKey = "media-upload-staging/" + UUID.randomUUID();
+        MediaAsset asset = MediaAsset.create(listingId, providerId, finalKey, stagingKey,
+                "image/jpeg", 2048L, 1);
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
+        mockOwner();
+        // F3: no verifyUploaded stub on the staging path (the conditional copy
+        // is the verification — a mocked no-op here); the old stub would be
+        // an UnnecessaryStubbing under this class's strict Mockito.
+        when(storage.presignDownload(finalKey)).thenReturn("https://storage.example/committed");
+
+        org.springframework.transaction.support.TransactionSynchronizationManager.initSynchronization();
+        try {
+            service.confirmUpload(asset.getId(), authentication);
+
+            // The final object exists, but the only retry source is retained
+            // until the database has committed UPLOADED.
+            verify(storage, never()).deleteObjects(List.of(stagingKey));
+            var synchronizations = org.springframework.transaction.support.TransactionSynchronizationManager
+                    .getSynchronizations();
+            assertEquals(1, synchronizations.size());
+            synchronizations.forEach(
+                    org.springframework.transaction.support.TransactionSynchronization::afterCommit);
+            verify(storage).deleteObjects(List.of(stagingKey));
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    @Test
     void confirmUpload_byNonOwner_isDenied() {
         when(storageProvider.getIfAvailable()).thenReturn(storage);
         MediaAsset asset = pendingAsset();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(userId);
         when(currentUserProvider.isAdmin(authentication)).thenReturn(false);
         when(providerLookupPort.findByUserId(providerId))
@@ -507,7 +672,7 @@ class MediaServiceTest {
     void confirmUpload_byAdmin_bypassesOwnership() {
         when(storageProvider.getIfAvailable()).thenReturn(storage);
         MediaAsset asset = pendingAsset();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         lenient().when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(userId);
         when(currentUserProvider.isAdmin(authentication)).thenReturn(true);
         when(storage.verifyUploaded(asset.getObjectKey(), "image/jpeg", 2048L)).thenReturn(true);
@@ -619,7 +784,9 @@ class MediaServiceTest {
     void delete_removesRecordAndBestEffortObject() {
         when(storageProvider.getIfAvailable()).thenReturn(storage);
         MediaAsset asset = pendingAsset();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        // Round 9 (2026-12-01): delete reads the row under the SAME pessimistic
+        // lock the thumbnail worker writes under — the mock follows the read.
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         mockOwner();
 
         service.delete(asset.getId(), authentication);
@@ -629,16 +796,74 @@ class MediaServiceTest {
     }
 
     @Test
+    void delete_pendingUploadAlsoRemovesItsStagingObject() {
+        when(storageProvider.getIfAvailable()).thenReturn(storage);
+        String finalKey = "listings/" + listingId + "/pending.jpg";
+        String stagingKey = "media-upload-staging/" + UUID.randomUUID();
+        MediaAsset asset = MediaAsset.create(listingId, providerId, finalKey, stagingKey,
+                "image/jpeg", 1024L, 1);
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
+        mockOwner();
+
+        service.delete(asset.getId(), authentication);
+
+        verify(repository).delete(asset);
+        verify(storage).deleteObject(finalKey);
+        verify(storage).deleteObject(stagingKey);
+    }
+
+    @Test
     void delete_whenStorageRemovalFails_isStillAcknowledged() {
         when(storageProvider.getIfAvailable()).thenReturn(storage);
         MediaAsset asset = pendingAsset();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         mockOwner();
         doThrow(new RuntimeException("storage down")).when(storage).deleteObject(asset.getObjectKey());
 
         service.delete(asset.getId(), authentication);
 
         verify(repository).delete(asset);
+    }
+
+    // ---- G3: verified object destruction is required before PURGED ----
+
+    @Test
+    void g3_destroyObjectsForErasure_deletesTheExactKnownKeys() {
+        when(storageProvider.getIfAvailable()).thenReturn(storage);
+        java.util.List<String> keys = java.util.List.of("listings/1/a.jpg", "listings/1/a.jpg/thumb");
+
+        service.destroyObjectsForErasure(keys);
+
+        verify(storage).deleteObjects(keys);
+    }
+
+    @Test
+    void g3_destroyObjectsForErasure_unconfiguredChannelFailsClosed() {
+        when(storageProvider.getIfAvailable()).thenReturn(null);
+
+        assertThrows(ServiceUnavailableException.class,
+                () -> service.destroyObjectsForErasure(java.util.List.of("listings/1/a.jpg")));
+
+        verifyNoInteractions(storage);
+    }
+
+    @Test
+    void g3_destroyObjectsForErasure_emptyKeysDoNothing() {
+        service.destroyObjectsForErasure(java.util.List.of());
+        service.destroyObjectsForErasure(null);
+        verifyNoInteractions(storage, storageProvider);
+    }
+
+    @Test
+    void g3_destroyObjectsForErasure_storageFailurePropagatesForRetry() {
+        when(storageProvider.getIfAvailable()).thenReturn(storage);
+        doThrow(new RuntimeException("storage down")).when(storage)
+                .deleteObjects(java.util.List.of("listings/1/a.jpg"));
+
+        assertThrows(RuntimeException.class,
+                () -> service.destroyObjectsForErasure(java.util.List.of("listings/1/a.jpg")));
+
+        verify(storage).deleteObjects(java.util.List.of("listings/1/a.jpg"));
     }
 
     // ------------------------------------------------------------------
@@ -674,8 +899,24 @@ class MediaServiceTest {
     private MediaAsset uploadedAsset() {
         MediaAsset asset = pendingAsset();
         asset.markUploaded();
-        when(repository.findById(asset.getId())).thenReturn(Optional.of(asset));
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
         return asset;
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = MediaAssetStatus.class, names = {"PENDING_UPLOAD", "PURGE_PENDING", "PURGED"})
+    void processThumbnail_whenAssetIsNotUploadedOrAlreadyPurging_doesNotReadCreateDerivativeOrSave(
+            MediaAssetStatus status) {
+        MediaAsset asset = pendingAsset();
+        org.springframework.test.util.ReflectionTestUtils.setField(asset, "status", status);
+        when(repository.findByIdForUpdate(asset.getId())).thenReturn(Optional.of(asset));
+
+        service.processThumbnail(asset.getId());
+
+        verifyNoInteractions(storageProvider);
+        verify(storage, never()).getObject(anyString());
+        verify(storage, never()).putObject(anyString(), anyString(), any(byte[].class));
+        verify(repository, never()).save(any(MediaAsset.class));
     }
 
     @Test

@@ -37,6 +37,9 @@ class MediaConfigProdInsecureEndpointGuardTest {
     private static final io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry REGISTRY =
             io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry.ofDefaults();
 
+    private static final ObjectPurgeLock NO_OP_PURGE_LOCK =
+            (bucket, keys, action) -> action.run();
+
     private static MediaProperties properties(boolean allowInsecure) {
         return new MediaProperties(
                 new MediaProperties.Storage("https://media.example.local", "auto", "b", "ak", "sk", allowInsecure),
@@ -49,7 +52,7 @@ class MediaConfigProdInsecureEndpointGuardTest {
         when(environment.acceptsProfiles(any(Profiles.class))).thenReturn(true);
 
         IllegalStateException thrown = assertThrows(IllegalStateException.class,
-                () -> config.s3MediaStorage(properties(true), environment, REGISTRY));
+                () -> config.s3MediaStorage(properties(true), environment, REGISTRY, NO_OP_PURGE_LOCK));
 
         assertTrue(thrown.getMessage().contains("allow-insecure-endpoint"));
         assertTrue(thrown.getMessage().contains("prod"));
@@ -60,7 +63,7 @@ class MediaConfigProdInsecureEndpointGuardTest {
         when(environment.acceptsProfiles(any(Profiles.class))).thenReturn(false);
 
         assertDoesNotThrow(() -> {
-            try (S3MediaStorage storage = config.s3MediaStorage(properties(true), environment, REGISTRY)) {
+            try (S3MediaStorage storage = config.s3MediaStorage(properties(true), environment, REGISTRY, NO_OP_PURGE_LOCK)) {
                 assertTrue(storage != null);
             }
         });
@@ -72,7 +75,7 @@ class MediaConfigProdInsecureEndpointGuardTest {
         // is never even consulted (hence no stubbing here).
 
         assertDoesNotThrow(() -> {
-            try (S3MediaStorage storage = config.s3MediaStorage(properties(false), environment, REGISTRY)) {
+            try (S3MediaStorage storage = config.s3MediaStorage(properties(false), environment, REGISTRY, NO_OP_PURGE_LOCK)) {
                 assertTrue(storage != null);
             }
         });
