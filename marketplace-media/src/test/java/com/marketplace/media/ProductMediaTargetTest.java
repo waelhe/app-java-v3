@@ -129,7 +129,11 @@ class ProductMediaTargetTest {
         // the product's owning provider account gets the same post-lock
         // status gate as the listing flow — an erased owner's product must
         // not accept NEW media, admin requests included.
-        mockOwner();
+        // The admin half: getCurrentUserId is consumed by the ownership
+        // prelude, but the admin pass returns before findByUserId — the
+        // full mockOwner() would leave that stub unconsumed under strict
+        // stubs, so stub exactly what this path reads.
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(ownerId);
         when(currentUserProvider.isAdmin(authentication)).thenReturn(true);
         when(userLookupPort.findById(providerId)).thenReturn(java.util.Optional.of(
                 new com.marketplace.shared.api.UserSummary(providerId, "e@e.test", "Erased",
