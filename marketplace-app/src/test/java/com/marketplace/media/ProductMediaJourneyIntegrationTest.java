@@ -96,9 +96,9 @@ class ProductMediaJourneyIntegrationTest {
         // G3 review round: the upload gate's live-account default.
         org.mockito.Mockito.lenient()
                 .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
-                .thenAnswer(inv -> new com.marketplace.shared.api.UserSummary(
+                .thenAnswer(inv -> java.util.Optional.of(new com.marketplace.shared.api.UserSummary(
                         inv.getArgument(0), "owner@example.com", "Owner", "USER",
-                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null));
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null)));
         // The dictionary row arrives as DATA (the plan's own wording — never
         // a migration); the class-owned container isolates the insert.
         jdbc.update("INSERT INTO store_categories (id, code, name_en, name_ar, position) "

@@ -48,8 +48,11 @@ class MediaPurgeAdapterTest {
         // terminal state commits.
         InOrder order = inOrder(purgeState, mediaService);
         order.verify(purgeState).markPendingAndCollectKeys(subject);
-        order.verify(mediaService).destroyObjectsForErasure(keys);
-        order.verify(mediaService).destroyObjectsForErasure(keys);
+        // Two consecutive identical deletion rounds: one in-order
+        // verification with times(2) consumes both invocations — two
+        // separate default verifications each want exactly one call at
+        // that point and fail against the pair.
+        order.verify(mediaService, org.mockito.Mockito.times(2)).destroyObjectsForErasure(keys);
         order.verify(purgeState).markPurged(subject, batch);
         verify(mediaService, org.mockito.Mockito.times(2)).destroyObjectsForErasure(keys);
     }
@@ -120,7 +123,9 @@ class MediaPurgeAdapterTest {
 
         new MediaPurgeAdapter(purgeState, mediaService).purgeAuthoredTexts(subject);
 
-        verify(mediaService).destroyObjectsForErasure(pendingKeys);
+        // The retry runs the same two storage rounds — the deletion round
+        // and the settle sweep — over the batch's pending keys.
+        verify(mediaService, org.mockito.Mockito.times(2)).destroyObjectsForErasure(pendingKeys);
         verify(purgeState).markPurged(subject, batch);
     }
 }

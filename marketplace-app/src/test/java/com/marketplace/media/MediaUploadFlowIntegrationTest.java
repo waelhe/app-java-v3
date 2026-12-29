@@ -263,9 +263,9 @@ class MediaUploadFlowIntegrationTest {
         // (pseudonymizedAt = null); erasure-refusal tests override this stub.
         org.mockito.Mockito.lenient()
                 .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
-                .thenAnswer(inv -> new com.marketplace.shared.api.UserSummary(
+                .thenAnswer(inv -> java.util.Optional.of(new com.marketplace.shared.api.UserSummary(
                         inv.getArgument(0), "owner@example.com", "Owner", "USER",
-                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null));
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null)));
     }
 
     @Test
