@@ -100,8 +100,13 @@ class PaymentsServiceReturnRefundJournalTest {
         }
         // The #828 x main union seam (2026-12-29): refundPayment's intent
         // load is the LOCKED findByIdForUpdate (main's one-locked-load
-        // serialization — the pre-union #828 code read it unlocked).
+        // serialization — the pre-union #828 code read it unlocked), while
+        // the live-read refresh through syncRemoteRefund re-reads the
+        // intent UNLOCKED via getIntent — the lenient stub below serves only
+        // that path (the tests that never live-ground never touch it).
         when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
+        org.mockito.Mockito.lenient()
+                .when(intentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
         return payment;

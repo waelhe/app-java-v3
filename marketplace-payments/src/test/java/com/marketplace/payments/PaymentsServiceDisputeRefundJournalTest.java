@@ -91,8 +91,12 @@ class PaymentsServiceDisputeRefundJournalTest {
     }
 
     /** A collected payment of 5000 with the given cumulative refunded total. */
+    private final java.util.concurrent.atomic.AtomicReference<PaymentIntent> collectedPaymentIntent =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
     private Payment collectedPayment(long refundedSoFar) {
         PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
+        collectedPaymentIntent.set(intent);
         intent.markProcessing();
         intent.markSucceeded();
         intent.assignPspIntentId("pi_remote_dispute");
@@ -108,10 +112,21 @@ class PaymentsServiceDisputeRefundJournalTest {
         return payment;
     }
 
-    /** Stub only the live-read path, which asks for the payment by intent id. */
+    /**
+     * Stub only the live-read path, which asks for the payment by intent id
+     * and re-reads the intent through {@code getIntent}'s UNLOCKED
+     * findById (the #828 x main union seam, 2026-12-29: refundPayment's own
+     * intent load is the LOCKED findByIdForUpdate in the collectedPayment
+     * helper, while the live-read refresh through syncRemoteRefund reads
+     * the intent unlocked). Lenient because only the live-read tests reach
+     * this path — the pre-read and mismatch-rejection tests never do.
+     */
     private void stubPaymentLookupForLiveRead(Payment payment) {
         when(paymentRepository.findByPaymentIntentId(payment.getPaymentIntentId()))
                 .thenReturn(Optional.of(payment));
+        org.mockito.Mockito.lenient()
+                .when(intentRepository.findById(payment.getPaymentIntentId()))
+                .thenReturn(Optional.of(collectedPaymentIntent.get()));
     }
 
     private static String disputeKey(UUID paymentId, UUID disputeId) {
@@ -433,6 +448,13 @@ class PaymentsServiceDisputeRefundJournalTest {
         when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
+        // The #828 x main union seam (2026-12-29): the ride live-grounds the
+        // reconciled answer (an ANSWERED read is the only authority that this
+        // operation's money is in the books) — the provider's cumulative
+        // answers the full refund the books already reached, and the
+        // books-sync re-read rides the live-read path's own stubs.
+        when(pspChannel.readRemoteRefundTotalCents("pi_remote_full")).thenReturn(5000L);
+        stubPaymentLookupForLiveRead(payment);
         PaymentRefundOperation executed =
                 new PaymentRefundOperation(disputeKey(payment.getId(), disputeId), payment.getId(), 3000L, 0L);
         executed.markExecuted("re_dispute_full");
