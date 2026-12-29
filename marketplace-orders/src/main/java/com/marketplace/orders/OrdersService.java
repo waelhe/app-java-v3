@@ -93,6 +93,7 @@ public class OrdersService implements OrderDeliveryPort {
     private final OrderPriceComponentRepository orderPriceComponentRepository;
     private final com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort;
     private final PaymentIntentLookupPort paymentIntentLookupPort;
+    private final OrderReturnRepository orderReturnRepository;
 
     public OrdersService(CartRepository cartRepository,
                          CartItemRepository cartItemRepository,
@@ -106,7 +107,8 @@ public class OrdersService implements OrderDeliveryPort {
                          CommercialPricingPort commercialPricingPort,
                          OrderPriceComponentRepository orderPriceComponentRepository,
                          com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort,
-                         PaymentIntentLookupPort paymentIntentLookupPort) {
+                         PaymentIntentLookupPort paymentIntentLookupPort,
+                         OrderReturnRepository orderReturnRepository) {
         this.cartRepository = cartRepository;
         this.cartItemRepository = cartItemRepository;
         this.orderRepository = orderRepository;
@@ -120,6 +122,7 @@ public class OrdersService implements OrderDeliveryPort {
         this.orderPriceComponentRepository = orderPriceComponentRepository;
         this.checkoutDeliveryPort = checkoutDeliveryPort;
         this.paymentIntentLookupPort = paymentIntentLookupPort;
+        this.orderReturnRepository = orderReturnRepository;
     }
 
     // ------------------------------------------------------------------
@@ -868,6 +871,23 @@ public class OrdersService implements OrderDeliveryPort {
         if (paymentIntentLookupPort.isOrderPayableSettledForUpdate(orderId)) {
             throw new ConflictException("Order " + orderId
                     + " cannot be swept by the unpaid-order expiry — its payment settled");
+        }
+        // F-002 review (the CodeRabbit zero-replacement Major), the locked
+        // edge's own defense-in-depth twin of the money re-read above: an
+        // EXCHANGE's replacement order is born zero-total with NO payment
+        // intent (its money never flows — the original order already paid),
+        // so the payment gate can only ever answer "not settled" for it and
+        // the sweep's unlocked pre-filter already excludes it — but the
+        // decision of record stays HERE, inside the locked transaction,
+        // never in the pre-read. The link is immutable truth (set in the
+        // same transaction that created the replacement, never un-set), so
+        // this check cannot race. The MANUAL cancellation edge keeps its
+        // own policy unchanged — only the sweep answers this.
+        if (orderReturnRepository.existsByReplacementOrderId(orderId)) {
+            throw new ConflictException("Order " + orderId
+                    + " cannot be swept by the unpaid-order expiry — it is an exchange's"
+                    + " replacement order (zero-total by design, its lifecycle is the"
+                    + " return's own)");
         }
         return doCancel(order, reason);
     }

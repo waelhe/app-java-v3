@@ -77,6 +77,8 @@ class OrdersServiceTest {
     @Mock
     private PaymentIntentLookupPort paymentIntentLookupPort;
     @Mock
+    private OrderReturnRepository orderReturnRepository;
+    @Mock
     private Authentication authentication;
 
     private OrdersService service;
@@ -131,7 +133,7 @@ class OrdersServiceTest {
                 orderRepository, orderItemRepository, currentUserProvider, eventPublisher,
                 productPricingPort, productStockPort, orderPaymentPort,
                 commercialPricingPort, orderPriceComponentRepository, checkoutDeliveryPort,
-                paymentIntentLookupPort);
+                paymentIntentLookupPort, orderReturnRepository);
         org.mockito.Mockito.lenient()
                 .when(paymentIntentLookupPort.isOrderPaymentCapturedForUpdate(any(UUID.class)))
                 .thenReturn(true);        org.mockito.Mockito.lenient()
@@ -694,6 +696,37 @@ class OrdersServiceTest {
         verify(productStockPort).release(any());
         verify(eventPublisher).publishEvent(
                 new OrderCancelledEvent(order.getId(), consumer, UnpaidOrderExpirationService.EXPIRY_REASON));
+    }
+
+    @Test
+    void cancelUnpaidForSweepRefusesWhenTheOrderIsAnExchangeReplacement() {
+        // The F-005 review's CodeRabbit Major, the locked edge's own half: a
+        // replacement order is zero-total with NO payment intent by design
+        // (the original order already paid), so the locked money read answers
+        // "unpaid" — but the return's own lifecycle owns the replacement,
+        // never the unpaid-order sweep. The refusal is total: no state move,
+        // no stock release (the replacement's reserved stock ships it), no
+        // event — and the MANUAL cancellation edge keeps its own policy.
+        Order order = placedOrder();
+        order.markStockReserved();
+        when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
+        when(paymentIntentLookupPort.isOrderPayableSettledForUpdate(order.getId())).thenReturn(false);
+        when(orderReturnRepository.existsByReplacementOrderId(order.getId())).thenReturn(true);
+
+        assertThatThrownBy(() -> service.cancelUnpaidForSweep(order.getId(),
+                UnpaidOrderExpirationService.EXPIRY_REASON))
+                .isInstanceOf(ConflictException.class)
+                .hasMessageContaining("it is an exchange's replacement order");
+
+        assertThat(order.getStatus()).isEqualTo(OrderStatus.PLACED);
+        assertThat(order.isStockReserved()).as("the replacement's reservation stays").isTrue();
+        verify(productStockPort, never()).release(any());
+        verify(eventPublisher, never()).publishEvent(any(OrderCancelledEvent.class));
+        // The manual edge keeps its own policy: the same order still cancels
+        // through the buyer/operator path (the swept-refusal order is a plain
+        // PLACED one for the manual edge — no return, no guards tripped).
+        assertThat(service.cancel(order.getId(), "manual cancel").getStatus())
+                .isEqualTo(OrderStatus.CANCELLED);
     }
 
     // ------------------------------------------------------------------

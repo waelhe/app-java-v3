@@ -25,6 +25,38 @@ public interface OrderRepository extends JpaRepository<Order, UUID> {
     List<Order> findByStatusInAndPlacedAtBefore(Collection<OrderStatus> statuses, Instant cutoff);
 
     /**
+     * F-002 review (CodeRabbit, the unbounded-sweep-read Minor): the sweep's
+     * BOUNDED window read — the open-state candidates older than the cutoff,
+     * in the complete stable order ({@code placedAt ASC, id ASC}), at most
+     * {@code pageable.getPageSize()} rows. The sweep walks EVERY window (it
+     * never stops at the first page), so a window full of paid-unfulfilled
+     * orders cannot starve the unpaid ones behind it — the reviewer's own
+     * starvation warning — while the per-window memory stays bounded no
+     * matter how many open orders the table carries.
+     *
+     * <p>The keyset seek (the Spring Data JPA keyset/seek pattern): strictly
+     * AFTER the cursor row ({@code placedAt, id}). The cursor is stable by
+     * construction — {@code placedAt} never changes and {@code id} is unique
+     * — so the rows this sweep already cancelled (which drop out of the
+     * open statuses) never shift the seek's continuation, unlike an OFFSET
+     * page. The FIRST window passes the epoch cursor (every real candidate
+     * is placed after the epoch, so the disjunction's first arm carries it),
+     * keeping one predicate shape for both windows and avoiding a
+     * nullable-cursor JPQL branch. The (placedAt, id) ORDER rides the
+     * Pageable's Sort alone — the one source of the keyset order the seek's
+     * correctness depends on (the documented dynamic-sort-on-@Query
+     * pattern: no static ORDER BY in the query text).</p>
+     */
+    @Query("select o from Order o where o.status in :statuses and o.placedAt < :cutoff"
+            + " and (o.placedAt > :cursorPlacedAt"
+            + " or (o.placedAt = :cursorPlacedAt and o.id > :cursorId))")
+    List<Order> findSweepWindowAfter(@Param("statuses") Collection<OrderStatus> statuses,
+                                     @Param("cutoff") Instant cutoff,
+                                     @Param("cursorPlacedAt") Instant cursorPlacedAt,
+                                     @Param("cursorId") UUID cursorId,
+                                     Pageable pageable);
+
+    /**
      * A-11: the buyer's own order history, newest-first (the D-N5 complete
      * ordering key — {@code placedAt DESC, id DESC} — so pages neither
      * shuffle nor shift).

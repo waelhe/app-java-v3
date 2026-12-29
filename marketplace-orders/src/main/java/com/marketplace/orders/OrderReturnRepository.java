@@ -63,4 +63,25 @@ public interface OrderReturnRepository extends JpaRepository<OrderReturn, UUID> 
      * total).
      */
     long countByOrderIdAndStatusIn(UUID orderId, List<OrderReturn.ReturnStatus> statuses);
+
+    /**
+     * F-002 review (CodeRabbit Major on the expiration sweep): is this order
+     * an EXCHANGE's replacement? The link is set once, in the SAME
+     * transaction that creates the replacement order (OrderReturnsService
+     * .complete saves the order and completes the return atomically), and a
+     * COMPLETED return can never be un-completed — so a committed answer is
+     * durable truth, never a race window. The sweep's locked cancellation
+     * edge consults this so a replacement can never be swept as "unpaid":
+     * a replacement is born zero-total with NO payment intent by design
+     * (its money never flows — the original order already paid), so the
+     * payment gate can only ever answer "not settled" for it.
+     */
+    boolean existsByReplacementOrderId(UUID replacementOrderId);
+
+    /**
+     * The sweep's unlocked pre-filter twin of {@link #existsByReplacementOrderId}:
+     * the window's replacement orders in ONE read (no per-candidate N+1) —
+     * the batch discipline the row 6 precedent set on this repository.
+     */
+    List<OrderReturn> findByReplacementOrderIdIn(List<UUID> replacementOrderIds);
 }

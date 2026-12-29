@@ -54,6 +54,34 @@ class RailwayClientIpFilterTest {
         assertThat(downstream.getRemoteAddr()).isEqualTo("2001:db8:0:0:0:0:0:5");
     }
 
+    @Test
+    void acceptsIpv4MappedIpv6Address() throws Exception {
+        // The F-005 review's CodeRabbit round: "::ffff:203.0.113.45" carries a
+        // dot (which used to enter the IPv4 octet parser, whose hex-segment
+        // parse failed and silently DISCARDED the client's true address) but
+        // is a valid IPv6 literal — the colon now routes it to InetAddress,
+        // which normalizes it.
+        MockHttpServletRequest request = requestFromRailwayProxy();
+        request.addHeader("X-Real-IP", "::ffff:203.0.113.45");
+
+        HttpServletRequest downstream = filterAndCapture(request);
+
+        assertThat(downstream.getRemoteAddr()).isEqualTo("203.0.113.45");
+    }
+
+    @Test
+    void acceptsIpv6AddressWithEmbeddedIpv4() throws Exception {
+        // The second case from the same finding: "2001:db8::203.0.113.45"
+        // is a valid IPv6 literal carrying an embedded IPv4 tail — the
+        // colon routes it to InetAddress, never the octet parser.
+        MockHttpServletRequest request = requestFromRailwayProxy();
+        request.addHeader("X-Real-IP", "2001:db8::203.0.113.45");
+
+        HttpServletRequest downstream = filterAndCapture(request);
+
+        assertThat(downstream.getRemoteAddr()).isEqualTo("2001:db8:0:0:0:0:cb00:712d");
+    }
+
     private static MockHttpServletRequest requestFromRailwayProxy() {
         MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/v1/ads/listings/1/clicks");
         request.setRemoteAddr("10.10.10.10");

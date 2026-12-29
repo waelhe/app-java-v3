@@ -28,6 +28,21 @@ import java.net.UnknownHostException;
  * so controller-level source rate limiters use the same client identity across
  * all listing IDs. The production edge remains the trust boundary for this
  * header; untrusted forwarded headers must be stripped at that edge.</p>
+ *
+ * <p><b>The trust constraint, made explicit (CodeRabbit round on the F-005 wave):
+ * the network topology is part of this filter's security contract.</b> Railway's
+ * documented deployment model routes ALL public traffic to the app through
+ * the platform's edge — the application's port is not directly addressable
+ * from the public internet (docs: Railway's networking reference — public
+ * networking terminates at the edge, which emits {@code X-Real-IP}); the
+ * private network is Railway-internal. The header is therefore accepted
+ * ONLY in the {@code prod} profile: any deployment that ever exposes the
+ * app port without Railway's edge in front of it MUST be rejected as a
+ * deployment violation, not accommodated by code — spoofing the header
+ * requires already being inside Railway's private network. Verifying that
+ * the service is only reachable through the edge is a standing deployment
+ * gate on this filter's trust assumption, re-checked whenever the
+ * deployment topology changes.</p>
  */
 @Component
 @Profile("prod")
@@ -68,7 +83,13 @@ public class RailwayClientIpFilter extends OncePerRequestFilter {
             return null;
         }
 
-        if (candidate.contains(".")) {
+        if (candidate.contains(".") && !candidate.contains(":")) {
+            // The dotted-octet shape ONLY — a candidate carrying a colon is
+            // an IPv6 form however many dots it also has (the F-005 review's
+            // CodeRabbit round: "::ffff:203.0.113.45" and "2001:db8::203.0.113.45"
+            // are valid IPv6 literals whose hex segments the octet parser
+            // would reject, silently discarding the client's true address);
+            // those fall through to InetAddress below, which normalizes both.
             String[] octets = candidate.split("\\.", -1);
             if (octets.length != 4) {
                 return null;
