@@ -712,6 +712,7 @@ class OrdersServiceTest {
         when(orderRepository.findByIdForUpdate(order.getId())).thenReturn(Optional.of(order));
         when(paymentIntentLookupPort.isOrderPayableSettledForUpdate(order.getId())).thenReturn(false);
         when(orderReturnRepository.existsByReplacementOrderId(order.getId())).thenReturn(true);
+        when(orderRepository.save(any(Order.class))).thenAnswer(inv -> inv.getArgument(0));
 
         assertThatThrownBy(() -> service.cancelUnpaidForSweep(order.getId(),
                 UnpaidOrderExpirationService.EXPIRY_REASON))
