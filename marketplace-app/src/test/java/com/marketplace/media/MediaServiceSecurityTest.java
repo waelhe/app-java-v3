@@ -63,6 +63,14 @@ class MediaServiceSecurityTest {
     @MockitoBean
     private ProviderLookupPort providerLookupPort;
 
+    /**
+     * G3 review round (the erasure-race findings): the identity seam the
+     * upload gate reads — the account status behind the owner. The default
+     * below answers a LIVE account; erasure-refusal tests override it.
+     */
+    @MockitoBean
+    private com.marketplace.shared.api.UserLookupPort userLookupPort;
+
     /** L48: the post-target seam — mocked at the media module slice (community implements it in the full app). */
     @MockitoBean
     PostLookupPort postLookupPort;
@@ -108,6 +116,18 @@ class MediaServiceSecurityTest {
         java.util.concurrent.Executor mediaStorageCleanupExecutor() {
             return Runnable::run;
         }
+    }
+
+
+    @org.junit.jupiter.api.BeforeEach
+    void everyAccountIsLiveByDefault() {
+        // G3 review round: the erasure gate's default — a live account
+        // (pseudonymizedAt = null); erasure-refusal tests override this stub.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null));
     }
 
     @Test

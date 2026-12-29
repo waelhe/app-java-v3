@@ -11,6 +11,7 @@ import com.marketplace.shared.api.ProductLookupPort;
 import com.marketplace.shared.api.ProviderLookupPort;
 import com.marketplace.shared.api.ResourceNotFoundException;
 import com.marketplace.shared.api.ServiceUnavailableException;
+import com.marketplace.shared.api.UserLookupPort;
 import com.marketplace.shared.security.CurrentUserProvider;
 import io.micrometer.observation.annotation.Observed;
 import org.slf4j.Logger;
@@ -65,6 +66,7 @@ public class MediaService {
     private final ListingPriceProvider listingPriceProvider;
     private final ListingPublicStatePort listingPublicStatePort;
     private final ProviderLookupPort providerLookupPort;
+    private final UserLookupPort userLookupPort;
     private final PostLookupPort postLookupPort;
     private final ProductLookupPort productLookupPort;
     private final CurrentUserProvider currentUserProvider;
@@ -85,13 +87,15 @@ public class MediaService {
                         MediaThumbnailMetrics thumbnailMetrics,
                         @org.springframework.beans.factory.annotation.Qualifier(
                                 "mediaStorageCleanupExecutor")
-                        java.util.concurrent.Executor mediaStorageCleanupExecutor) {
+                        java.util.concurrent.Executor mediaStorageCleanupExecutor,
+                        UserLookupPort userLookupPort) {
         this.mediaAssetRepository = mediaAssetRepository;
         this.storage = storage;
         this.properties = properties;
         this.listingPriceProvider = listingPriceProvider;
         this.listingPublicStatePort = listingPublicStatePort;
         this.providerLookupPort = providerLookupPort;
+        this.userLookupPort = userLookupPort;
         this.postLookupPort = postLookupPort;
         this.productLookupPort = productLookupPort;
         this.currentUserProvider = currentUserProvider;
@@ -121,6 +125,13 @@ public class MediaService {
         // includes the committed row in its key snapshot.
         mediaAssetRepository.lockAccountMediaMutation(listing.providerId().toString());
         verifyListingOwnership(listing.providerId(), authentication);
+        // G3 review round (the erasure-race finding on requestUpload): the
+        // OWNER's account status is checked after the lock and before any
+        // row or URL — a listing whose provider account was erased must not
+        // accept NEW media (its keys would escape the erasure snapshot as
+        // orphans), including for a moderator: the admin pass in the
+        // ownership verification above never bypasses the account gate.
+        MediaUploadRules.requireActiveAccount(userLookupPort, listing.providerId());
 
         // Display-position allocation must be atomic per listing (CodeRabbit
         // #241): countByListingId()+1 inside a transaction does NOT serialize
@@ -238,6 +249,11 @@ public class MediaService {
         ProductLookupPort.ProductInfo product = productLookupPort.getProductInfo(productId);
         mediaAssetRepository.lockAccountMediaMutation(product.providerId().toString());
         verifyListingOwnership(product.providerId(), authentication);
+        // G3 review round (the erasure-race finding on requestProductUpload):
+        // the product's owning provider account gets the same post-lock
+        // status gate as the listing flow — an erased owner's product must
+        // not accept NEW media, admin requests included.
+        MediaUploadRules.requireActiveAccount(userLookupPort, product.providerId());
 
         mediaAssetRepository.lockProductPositionAllocation(productId.toString());
 
@@ -352,14 +368,18 @@ public class MediaService {
         // the row write lock serializes promotion with the erasure tombstone:
         // either this copy commits first and the purge deletes the final key,
         // or the purge commits first and this confirmation is rejected.
-        // RESIDUAL (owner gate #859, round-8 5dqK): if a LOCAL failure rolls
-        // this transaction back AFTER the CopyObject request was sent, the
-        // row lock releases while the storage copy may still complete late:
-        // an erasure that deletes the final key inside that gap leaves the
-        // late-completed object under the final key of a PURGED row (no read
-        // link is ever issued for PURGED rows — bounded orphan bytes; a
-        // post-purge janitor or an accepted-risk record is the owner's
-        // decision, registered as gate #859).
+        // RESIDUAL (owner gate #859, round-8 5dqK — NARROWED by the G3
+        // review round's settle sweep in MediaPurgeAdapter): if a LOCAL
+        // failure rolls this transaction back AFTER the CopyObject request
+        // was sent, the row lock releases while the storage copy may still
+        // complete late. The purge adapter now re-issues the batch's
+        // deletion AFTER the first storage round trip (the settle sweep),
+        // so a copy landing during the purge's own I/O window is removed
+        // BEFORE PURGED is recorded; the theoretical tail — a copy
+        // outlasting two full storage round trips — remains registered
+        // under gate #859 with the post-purge janitor option as the owner's
+        // standing decision (no read link is ever issued for PURGED rows —
+        // bounded orphan bytes at worst).
         String uploadObjectKey = asset.getUploadObjectKey() == null
                 ? asset.getObjectKey() : asset.getUploadObjectKey();
         boolean promotedFromStaging = !uploadObjectKey.equals(asset.getObjectKey());

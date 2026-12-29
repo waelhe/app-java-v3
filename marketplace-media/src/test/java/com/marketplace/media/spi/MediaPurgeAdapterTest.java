@@ -41,10 +41,40 @@ class MediaPurgeAdapterTest {
         int purged = new MediaPurgeAdapter(purgeState, mediaService).purgeAuthoredTexts(subject);
 
         assertThat(purged).isEqualTo(3);
+        // G3 review round (the late-completed-copy finding): the batch's
+        // keys are destroyed TWICE — the deletion round and the SETTLE
+        // SWEEP — both before PURGED is recorded, so an in-flight copy that
+        // lands during the first round's window is removed before the
+        // terminal state commits.
         InOrder order = inOrder(purgeState, mediaService);
         order.verify(purgeState).markPendingAndCollectKeys(subject);
         order.verify(mediaService).destroyObjectsForErasure(keys);
+        order.verify(mediaService).destroyObjectsForErasure(keys);
         order.verify(purgeState).markPurged(subject, batch);
+        verify(mediaService, org.mockito.Mockito.times(2)).destroyObjectsForErasure(keys);
+    }
+
+    @Test
+    void theSettleSweepFailureAlsoLeavesRowsRetryable() {
+        // The settle sweep is a full storage round: its failure must reach
+        // the orchestrator exactly like the first round's — PURGED is never
+        // written while an object may remain for the batch's keys.
+        UUID subject = UUID.randomUUID();
+        List<String> keys = List.of("review-media/3/c.jpg");
+        var batch = new MediaPurgeStateService.PurgeBatch(
+                keys, List.of(), List.of(UUID.randomUUID()));
+        when(purgeState.markPendingAndCollectKeys(subject)).thenReturn(batch);
+        // One chain, in call order: the FIRST deletion round succeeds, the
+        // settle sweep (the second call) throws — the failure must propagate.
+        org.mockito.Mockito.doNothing()
+                .doThrow(new IllegalStateException("S3 timeout on the settle sweep"))
+                .when(mediaService).destroyObjectsForErasure(keys);
+
+        assertThrows(IllegalStateException.class,
+                () -> new MediaPurgeAdapter(purgeState, mediaService).purgeAuthoredTexts(subject));
+
+        verify(mediaService, org.mockito.Mockito.times(2)).destroyObjectsForErasure(keys);
+        verify(purgeState, never()).markPurged(subject, batch);
     }
 
     @Test

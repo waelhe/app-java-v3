@@ -94,6 +94,15 @@ class MediaUploadFlowIntegrationTest {
     @MockitoBean
     com.marketplace.shared.api.ProductLookupPort productLookupPort;
 
+    /**
+     * G3 review round (the erasure-race findings): the identity seam the
+     * upload gate reads — the account status behind the owner. The default
+     * below answers a LIVE account for every id; tests asserting the
+     * erasure refusal override it.
+     */
+    @MockitoBean
+    com.marketplace.shared.api.UserLookupPort userLookupPort;
+
     /** L48: the post-target seam — mocked at the media module slice (community implements it in the full app). */
     @MockitoBean
     PostLookupPort postLookupPort;
@@ -244,6 +253,18 @@ class MediaUploadFlowIntegrationTest {
         }
         throw new AssertionError(
                 "account purge never became a PostgreSQL lock waiter blocked by the parked thumbnail worker");
+    }
+
+
+    @BeforeEach
+    void everyAccountIsLiveByDefault() {
+        // G3 review round: the erasure gate's default — a live account
+        // (pseudonymizedAt = null); erasure-refusal tests override this stub.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null));
     }
 
     @Test

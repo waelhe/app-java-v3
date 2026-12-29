@@ -67,6 +67,15 @@ class MediaPostTargetFlywayIntegrationTest {
     @MockitoBean
     CurrentUserProvider currentUserProvider;
 
+    /**
+     * G3 review round (the erasure-race findings): the identity seam the
+     * upload gate reads — the account status behind the owner. The default
+     * below answers a LIVE account for every id; tests asserting the
+     * erasure refusal override it.
+     */
+    @MockitoBean
+    com.marketplace.shared.api.UserLookupPort userLookupPort;
+
     /** The community seam — the post's author fact, resolved through the port. */
     @MockitoBean
     PostLookupPort postLookupPort;
@@ -86,6 +95,18 @@ class MediaPostTargetFlywayIntegrationTest {
      * releases. Position allocation, the object key's posts/ prefix, and
      * the one-target CHECK all assert the REAL persisted facts.
      */
+
+    @org.junit.jupiter.api.BeforeEach
+    void everyAccountIsLiveByDefault() {
+        // G3 review round: the erasure gate's default — a live account
+        // (pseudonymizedAt = null); erasure-refusal tests override this stub.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null));
+    }
+
     @Test
     @WithMockUser
     void postTargetedUpload_landsOnTheFlywaySchema_withListingIdNull() {

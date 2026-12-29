@@ -65,6 +65,7 @@ class MediaServiceTest {
     private com.marketplace.shared.api.ProductLookupPort productLookupPort;
     @Mock
     private CurrentUserProvider currentUserProvider;
+    private final com.marketplace.shared.api.UserLookupPort userLookupPort = mock(com.marketplace.shared.api.UserLookupPort.class);
     @Mock
     private org.springframework.context.ApplicationEventPublisher eventPublisher;
     @Mock
@@ -89,7 +90,14 @@ class MediaServiceTest {
                 productLookupPort, currentUserProvider, eventPublisher, new MediaThumbnailMetrics(meterRegistry),
                 // Round 11 (IikH): the unit tests' cleanup stays synchronous
                 // (the no-transaction path runs the task inline anyway).
-                Runnable::run);
+                Runnable::run, userLookupPort);
+        // G3 review round: the erasure gate's default — a live account
+        // (pseudonymizedAt = null). Tests asserting the refusal override it.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null));
         // R5 default: the listing is on the public surface — every test that
         // does not stub the publication state explicitly reads the public
         // path (the pre-fix behavior's surface).
@@ -489,6 +497,52 @@ class MediaServiceTest {
         var authorizationOrder = org.mockito.Mockito.inOrder(repository, currentUserProvider);
         authorizationOrder.verify(repository).lockAccountMediaMutation(providerId.toString());
         authorizationOrder.verify(currentUserProvider).getCurrentUserId(authentication);
+    }
+
+    @Test
+    void requestUpload_refusesAnErasedProviderAccount_afterTheLock() {
+        // G3 review round (the erasure-race finding on the listing flow): the
+        // OWNER's account status is checked after the lock and before any row
+        // or URL — a listing whose provider account was erased must not
+        // accept NEW media (its keys would escape the erasure snapshot as
+        // orphans), including for a moderator: the admin pass in the ownership
+        // verification never bypasses the account gate.
+        when(storageProvider.getIfAvailable()).thenReturn(storage);
+        when(listingPriceProvider.getListingInfo(listingId))
+                .thenReturn(new ListingPriceProvider.ListingInfo(providerId, 1000L));
+        mockOwner();
+        when(currentUserProvider.isAdmin(authentication)).thenReturn(true); // the admin half
+        when(userLookupPort.findById(providerId)).thenReturn(java.util.Optional.of(
+                new com.marketplace.shared.api.UserSummary(providerId, "e@e.test", "Erased",
+                        "USER", java.time.Instant.EPOCH, java.time.Instant.EPOCH,
+                        java.time.Instant.EPOCH)));
+
+        com.marketplace.shared.api.ConflictException thrown =
+                assertThrows(com.marketplace.shared.api.ConflictException.class,
+                        () -> service.requestUpload(listingId, "image/jpeg", 2048L, authentication));
+
+        assertTrue(thrown.getMessage().contains("erased"));
+        verify(repository).lockAccountMediaMutation(providerId.toString());
+        verify(repository, never()).save(any(MediaAsset.class));
+        verify(storage, never()).presignUpload(any(), any(), anyLong());
+    }
+
+    @Test
+    void requestUpload_byOwner_returnsPresignedView_whenTheAccountIsLive() {
+        // The gate's active half: a LIVE account (pseudonymizedAt = null —
+        // the default stub) keeps the upload path exactly as before.
+        when(storageProvider.getIfAvailable()).thenReturn(storage);
+        when(listingPriceProvider.getListingInfo(listingId))
+                .thenReturn(new ListingPriceProvider.ListingInfo(providerId, 1000L));
+        mockOwner();
+        when(repository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(storage.presignUpload(any(), eq("image/jpeg"), anyLong()))
+                .thenReturn("https://storage.example/signed-put");
+
+        var view = service.requestUpload(listingId, "image/jpeg", 2048L, authentication);
+
+        assertEquals("https://storage.example/signed-put", view.uploadUrl());
+        verify(userLookupPort).findById(providerId);
     }
 
     @Test

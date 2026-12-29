@@ -44,6 +44,7 @@ class ReviewMediaServiceTest {
     private final ObjectProvider<S3MediaStorage> storage = mock(ObjectProvider.class);
     private final ReviewLookupPort reviewLookupPort = mock(ReviewLookupPort.class);
     private final CurrentUserProvider currentUserProvider = mock(CurrentUserProvider.class);
+    private final com.marketplace.shared.api.UserLookupPort userLookupPort = mock(com.marketplace.shared.api.UserLookupPort.class);
     private final Authentication authentication = mock(Authentication.class);
 
     private static final MediaProperties PROPERTIES = new MediaProperties(
@@ -62,7 +63,14 @@ class ReviewMediaServiceTest {
         service = new ReviewMediaService(reviewMediaRepository, storage, PROPERTIES,
                 reviewLookupPort, currentUserProvider,
                 // Round 11 (IikH): the unit tests' cleanup stays synchronous.
-                Runnable::run);
+                Runnable::run, userLookupPort);
+        // G3 review round: the erasure gate's default — a live account
+        // (pseudonymizedAt = null). Tests asserting the refusal override it.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null));
     }
 
     private ReviewMedia asset(UUID reviewId, UUID uploaderId, MediaAssetStatus status) {
@@ -102,6 +110,70 @@ class ReviewMediaServiceTest {
         authorizationOrder.verify(currentUserProvider).getCurrentUserId(authentication);
         // the position serializes per review (the #241 advisory-lock shape)
         verify(reviewMediaRepository).lockPositionAllocation(reviewId.toString());
+    }
+
+    @Test
+    void requestUpload_refusesAnErasedAuthor_afterTheAccountLock() {
+        // G3 review round (the erasure-race finding on the review flow): the
+        // author's account status is checked AFTER the account-media lock
+        // and BEFORE any row is saved or URL is signed — a review whose
+        // author account was erased must not accept NEW media (its keys
+        // would escape the erasure snapshot as orphans).
+        UUID reviewId = UUID.randomUUID();
+        UUID erasedAuthor = UUID.randomUUID();
+        when(reviewLookupPort.findAuthorId(reviewId)).thenReturn(Optional.of(erasedAuthor));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(erasedAuthor);
+        org.mockito.Mockito.clearInvocations(userLookupPort);
+        when(userLookupPort.findById(erasedAuthor)).thenReturn(java.util.Optional.of(
+                new com.marketplace.shared.api.UserSummary(erasedAuthor, "e@e.test", "Erased",
+                        "USER", java.time.Instant.EPOCH, java.time.Instant.EPOCH,
+                        java.time.Instant.EPOCH)));
+
+        com.marketplace.shared.api.ConflictException thrown =
+                assertThrows(com.marketplace.shared.api.ConflictException.class,
+                        () -> service.requestUpload(reviewId, "image/jpeg", 1024L, authentication));
+
+        assertTrue(thrown.getMessage().contains("erased"));
+        // The lock was taken (the erasure snapshot's own serialization), the
+        // gate fired, and NOTHING was saved or signed.
+        verify(reviewMediaRepository).lockAccountMediaMutation(erasedAuthor.toString());
+        verify(reviewMediaRepository, never()).save(any(ReviewMedia.class));
+        verify(s3, never()).presignUpload(anyString(), anyString(), anyLong());
+    }
+
+    @Test
+    void requestUpload_refusesAnErasedAuthor_evenForAnAdmin() {
+        // The same finding's admin half: the moderator pass in the ownership
+        // verification must never bypass the OWNER's account gate — an
+        // admin's upload onto an erased author's review is refused the same.
+        UUID reviewId = UUID.randomUUID();
+        UUID erasedAuthor = UUID.randomUUID();
+        when(reviewLookupPort.findAuthorId(reviewId)).thenReturn(Optional.of(erasedAuthor));
+        when(currentUserProvider.isAdmin(authentication)).thenReturn(true);
+        when(userLookupPort.findById(erasedAuthor)).thenReturn(java.util.Optional.of(
+                new com.marketplace.shared.api.UserSummary(erasedAuthor, "e@e.test", "Erased",
+                        "USER", java.time.Instant.EPOCH, java.time.Instant.EPOCH,
+                        java.time.Instant.EPOCH)));
+
+        assertThrows(com.marketplace.shared.api.ConflictException.class,
+                () -> service.requestUpload(reviewId, "image/jpeg", 1024L, authentication));
+        verify(reviewMediaRepository, never()).save(any(ReviewMedia.class));
+        verify(s3, never()).presignUpload(anyString(), anyString(), anyLong());
+    }
+
+    @Test
+    void requestUpload_refusesAnAbsentAuthorAccount_failsClosed() {
+        // The fail-closed half of the same gate: an account row that no longer
+        // exists answers the same refusal as an erased one — never a pass.
+        UUID reviewId = UUID.randomUUID();
+        UUID ghostAuthor = UUID.randomUUID();
+        when(reviewLookupPort.findAuthorId(reviewId)).thenReturn(Optional.of(ghostAuthor));
+        when(currentUserProvider.getCurrentUserId(authentication)).thenReturn(ghostAuthor);
+        when(userLookupPort.findById(ghostAuthor)).thenReturn(java.util.Optional.empty());
+
+        assertThrows(com.marketplace.shared.api.ConflictException.class,
+                () -> service.requestUpload(reviewId, "image/jpeg", 1024L, authentication));
+        verify(reviewMediaRepository, never()).save(any(ReviewMedia.class));
     }
 
     @Test

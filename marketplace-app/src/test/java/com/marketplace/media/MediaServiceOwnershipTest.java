@@ -74,6 +74,14 @@ class MediaServiceOwnershipTest {
     @MockitoBean
     private ProviderLookupPort providerLookupPort;
 
+    /**
+     * G3 review round (the erasure-race findings): the identity seam the
+     * upload gate reads — the account status behind the owner. The default
+     * below answers a LIVE account; erasure-refusal tests override it.
+     */
+    @MockitoBean
+    private com.marketplace.shared.api.UserLookupPort userLookupPort;
+
     @MockitoBean
     private PostLookupPort postLookupPort;
 
@@ -120,6 +128,18 @@ class MediaServiceOwnershipTest {
      * blanket PROVIDER role on confirm. An unknown asset answers the honest
      * 404 instead (pinned in the module unit net).
      */
+
+    @org.junit.jupiter.api.BeforeEach
+    void everyAccountIsLiveByDefault() {
+        // G3 review round: the erasure gate's default — a live account
+        // (pseudonymizedAt = null); erasure-refusal tests override this stub.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null));
+    }
+
     @Test
     @WithMockUser(roles = "USER")
     void confirmUpload_listingAsset_whenNotOwner_thenAccessDenied() {

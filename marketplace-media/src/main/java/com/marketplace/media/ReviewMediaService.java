@@ -5,6 +5,7 @@ import com.marketplace.shared.api.ConflictException;
 import com.marketplace.shared.api.ResourceNotFoundException;
 import com.marketplace.shared.api.ReviewLookupPort;
 import com.marketplace.shared.security.CurrentUserProvider;
+import com.marketplace.shared.api.UserLookupPort;
 import io.micrometer.observation.annotation.Observed;
 import io.swagger.v3.oas.annotations.media.Schema;
 import org.slf4j.Logger;
@@ -52,6 +53,7 @@ public class ReviewMediaService {
     private final MediaProperties properties;
     private final ReviewLookupPort reviewLookupPort;
     private final CurrentUserProvider currentUserProvider;
+    private final UserLookupPort userLookupPort;
     private final java.util.concurrent.Executor mediaStorageCleanupExecutor;
 
     public ReviewMediaService(ReviewMediaRepository reviewMediaRepository,
@@ -61,12 +63,14 @@ public class ReviewMediaService {
                               CurrentUserProvider currentUserProvider,
                               @org.springframework.beans.factory.annotation.Qualifier(
                                       "mediaStorageCleanupExecutor")
-                              java.util.concurrent.Executor mediaStorageCleanupExecutor) {
+                              java.util.concurrent.Executor mediaStorageCleanupExecutor,
+                              UserLookupPort userLookupPort) {
         this.reviewMediaRepository = reviewMediaRepository;
         this.storage = storage;
         this.properties = properties;
         this.reviewLookupPort = reviewLookupPort;
         this.currentUserProvider = currentUserProvider;
+        this.userLookupPort = userLookupPort;
         this.mediaStorageCleanupExecutor = mediaStorageCleanupExecutor;
     }
 
@@ -92,6 +96,14 @@ public class ReviewMediaService {
         // a write queued behind the committed erasure event.
         reviewMediaRepository.lockAccountMediaMutation(authorId.toString());
         verifyReviewOwnership(authorId, authentication);
+        // G3 review round (the erasure-race finding on the review flow):
+        // the AUTHOR's account status is checked after the lock and before
+        // any row or URL — a review whose author account was erased must not
+        // accept NEW media (its keys would escape the erasure snapshot as
+        // orphans), including for a moderator: the admin pass in the
+        // ownership verification above never bypasses the account gate, and
+        // a stolen-but-unexpired author token meets the same refusal here.
+        MediaUploadRules.requireActiveAccount(userLookupPort, authorId);
 
         // Position allocation must serialize per review (the MediaAsset
         // #241 shape — the same advisory transaction lock).

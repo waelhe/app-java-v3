@@ -52,6 +52,7 @@ class ProductMediaTargetTest {
     private ProviderLookupPort providerLookupPort;
     @Mock
     private CurrentUserProvider currentUserProvider;
+    private final com.marketplace.shared.api.UserLookupPort userLookupPort = mock(com.marketplace.shared.api.UserLookupPort.class);
     @Mock
     private org.springframework.context.ApplicationEventPublisher eventPublisher;
     @Mock
@@ -72,7 +73,14 @@ class ProductMediaTargetTest {
         service = new MediaService(repository, storageProvider, properties,
                 null, null, providerLookupPort, null, productLookupPort, currentUserProvider,
                 eventPublisher, new MediaThumbnailMetrics(new SimpleMeterRegistry()),
-                Runnable::run);
+                Runnable::run, userLookupPort);
+        // G3 review round: the erasure gate's default — a live account
+        // (pseudonymizedAt = null). Tests asserting the refusal override it.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null));
         lenient().when(storageProvider.getIfAvailable()).thenReturn(storage);
         lenient().when(productLookupPort.getProductInfo(productId))
                 .thenReturn(new ProductLookupPort.ProductInfo(productId, providerId));
@@ -112,6 +120,27 @@ class ProductMediaTargetTest {
         assertThat(saved.getValue().getObjectKey()).startsWith("products/" + productId + "/");
         assertThat(saved.getValue().getUploadObjectKey()).isEqualTo(view.objectKey());
         verify(repository).lockProductPositionAllocation(productId.toString());
+    }
+
+    @Test
+    void requestProductUploadRefusesAnErasedProviderAccount() {
+        // G3 review round (the erasure-race finding on the product flow):
+        // the product's owning provider account gets the same post-lock
+        // status gate as the listing flow — an erased owner's product must
+        // not accept NEW media, admin requests included.
+        mockOwner();
+        when(currentUserProvider.isAdmin(authentication)).thenReturn(true);
+        when(userLookupPort.findById(providerId)).thenReturn(java.util.Optional.of(
+                new com.marketplace.shared.api.UserSummary(providerId, "e@e.test", "Erased",
+                        "USER", java.time.Instant.EPOCH, java.time.Instant.EPOCH,
+                        java.time.Instant.EPOCH)));
+
+        assertThatThrownBy(() -> service.requestProductUpload(productId, "image/jpeg", 1024L, authentication))
+                .isInstanceOf(com.marketplace.shared.api.ConflictException.class)
+                .hasMessageContaining("erased");
+        verify(repository, never()).save(any(MediaAsset.class));
+        verify(storage, never()).presignUpload(anyString(), anyString(),
+                org.mockito.ArgumentMatchers.anyLong());
     }
 
     @Test

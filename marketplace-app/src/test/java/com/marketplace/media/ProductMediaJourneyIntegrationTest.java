@@ -77,11 +77,28 @@ class ProductMediaJourneyIntegrationTest {
     @MockitoBean
     private com.marketplace.media.S3MediaStorage storage;
 
+    /**
+     * G3 review round (the erasure-race findings): the identity seam the
+     * product-upload gate reads — the owning provider's account status.
+     * The full-app context carries the real identity implementation, which
+     * cannot resolve this journey's fabricated provider id; the default
+     * below answers a LIVE account so the journey's active-account premise
+     * holds.
+     */
+    @MockitoBean
+    private com.marketplace.shared.api.UserLookupPort userLookupPort;
+
     private final UUID ownerId = UUID.randomUUID();
     private final UUID providerId = UUID.randomUUID();
 
     @BeforeEach
     void seedTheDictionaryAndTheIdentitySeams() {
+        // G3 review round: the upload gate's live-account default.
+        org.mockito.Mockito.lenient()
+                .when(userLookupPort.findById(org.mockito.ArgumentMatchers.any(UUID.class)))
+                .thenAnswer(inv -> new com.marketplace.shared.api.UserSummary(
+                        inv.getArgument(0), "owner@example.com", "Owner", "USER",
+                        java.time.Instant.EPOCH, java.time.Instant.EPOCH, null));
         // The dictionary row arrives as DATA (the plan's own wording — never
         // a migration); the class-owned container isolates the insert.
         jdbc.update("INSERT INTO store_categories (id, code, name_en, name_ar, position) "
