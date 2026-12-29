@@ -372,6 +372,15 @@ jobs:
                   break
               fpage += 1
           if file_count > 100:
+              # CodeRabbit round on 90bdbe1c (the withdrawn-approval window,
+              # the oversized twin): the file-count polling above spent real
+              # wall-clock time — an approval withdrawn during it must not
+              # ride the stale pre-poll verdict. The bot-exemption and review
+              # paths re-verify before their success exits; this path defers
+              # to the coverage verifier, whose own verdict rides on reviews
+              # that carry NO human-approval guarantee of their own — the
+              # re-verify HERE is the human gate's last word on this head.
+              reverify_human_approval("oversized-candidate path")
               print(f"CodeRabbit Gate: PR #{pr} carries {file_count} changed paths (> 100); a direct review of this head cannot exist by the bot's file limit. Deferring the verdict to the review-coverage verifier (fail-closed).")
               sys.exit(0)
 

@@ -35,6 +35,7 @@ Exit code: 0 always (a queue report, not a gate). Failures are logged per-item.
 import base64
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -92,12 +93,20 @@ def gql(query, variables=None):
 
 
 def load_config():
+    """The cycle's policy file — read strictly, never defaulted.
+
+    CodeRabbit round on 90bdbe1c (the fail-closed finding): the previous
+    except-arm returned {"hold": [], "never_merge": [], ...} on ANY read or
+    parse failure — a corrupted or missing config silently DISABLED the
+    hold list and the never-merge list (the protection that keeps the
+    campaign shards and the commerce candidate out of the queue) and the
+    butler would happily act on every PR. Policy files fail CLOSED: an
+    unreadable or malformed config aborts the cycle loudly (a red run —
+    the operator's visible signal), never a permissive default.
+    """
     path = os.path.join(ROOT, ".ci", "merge_queue_butler.json")
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {"hold": [], "never_merge": [], "order": "lifo", "max_reruns": 3, "comment_reviews": True}
+    with open(path) as f:
+        return json.load(f)
 
 
 def unresolved_threads(number):
@@ -266,7 +275,13 @@ def run_id_from_check(check):
 
 
 def main():
-    cfg = load_config()
+    try:
+        cfg = load_config()
+    except (OSError, ValueError) as exc:
+        print(f"FATAL — the merge-queue-butler policy config could not be read or parsed "
+              f"({exc}); the cycle aborts CLOSED (no hold/never-merge policy is ever "
+              f"defaulted to empty lists).", file=sys.stderr)
+        raise SystemExit(1)
     hold = set(cfg.get("hold", []))
     never_merge = set(cfg.get("never_merge", []))
     order = cfg.get("order", "lifo")
