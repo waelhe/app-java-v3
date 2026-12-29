@@ -28,10 +28,12 @@ name: CodeRabbit Gate
 #   evaluation from main, but its verdict lands on main's head, not the
 #   PR head (measured on #727/#726).
 #
-# Verdict model (human-authored PRs): the LATEST completed coderabbitai[bot]
-# review whose commit_id equals the PR's current head decides; error/rate-
-# limited review statuses fail first; CHANGES_REQUESTED and DISMISSED fail;
-# APPROVED and COMMENTED pass. Review fetches are fully paginated.
+# Verdict model: every PR (human- or bot-authored) first needs one trusted, non-author
+# human APPROVED review on the exact current head. The most recent eligible review
+# per reviewer decides; changes-requested blocks. Human-authored PRs additionally
+# require the latest CodeRabbit review on that exact head; COMMENTED is feedback,
+# not approval. Bot-authored PRs use the documented no-seat exemption for CodeRabbit
+# only, never for the human approval requirement.
 #
 # Bot-exemption path (official CodeRabbit seat model, per
 # docs.coderabbit.ai/management/seat-assignment): accounts the Git provider
@@ -48,10 +50,8 @@ name: CodeRabbit Gate
 # security gate for dependency changes — exactly what a dependabot PR
 # changes), Trivy, Snyk and the OpenAPI/GraphQL contract gates — all of
 # which stay merge-required by the branch ruleset for every PR. Bot identity
-# comes from the Git provider (pull.user.type == "Bot" / login ending
-# "[bot]"), the same identification CodeRabbit itself uses for seat
-# assignment; a human author cannot obtain it. Human-authored PRs remain
-# 100% gated by the CodeRabbit review requirement below — unchanged.
+# comes from the Git provider. Both bot and human PRs still need the separate
+# trusted-human approval check; bot authors cannot satisfy it themselves.
 
 on:
   pull_request_target:
@@ -85,14 +85,53 @@ jobs:
     # the roof, not its logic.
     timeout-minutes: 75
     steps:
+      # Resolve the PR's ACTUAL base SHA before anything is checked out
+      # (CodeRabbit round on 90bdbe1c): the old
+      # `github.event.pull_request.base.sha || github.sha` fallback silently
+      # loaded the policy helper from the DISPATCH REF on workflow_dispatch —
+      # an arbitrary branch — so the trusted-policy checkout must follow the
+      # same resolution the coverage-pr step below already uses: read
+      # /pulls/{pr} and take its live base.sha.
+      - name: Resolve the target PR and its trusted base SHA
+        id: pr-base
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const number = Number(context.payload.pull_request?.number
+              || context.payload.inputs?.pr || 0);
+            if (!Number.isInteger(number) || number < 1) {
+              core.setFailed('A valid PR number is required (the pull_request event or the workflow_dispatch pr input).');
+              return;
+            }
+            const { data: pull } = await github.rest.pulls.get({
+              owner: context.repo.owner, repo: context.repo.repo, pull_number: number,
+            });
+            if (pull.base.ref !== 'main') {
+              core.setFailed(`The gate is scoped to PRs targeting main; PR #${number} targets '${pull.base.ref}'.`);
+              return;
+            }
+            core.setOutput('number', String(number));
+            core.setOutput('base_sha', pull.base.sha);
+      - name: Checkout trusted human-approval policy from PR base
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr-base.outputs.base_sha }}
+          path: trusted-policy
+          persist-credentials: false
       - name: Gate - CodeRabbit review (human PRs) or all-checks-green (bot PRs)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+          PR: ${{ steps.pr-base.outputs.number }}
         run: |
           python3 - <<'PY'
-          import json, os, re, sys, time, urllib.request
+          import base64, json, os, re, sys, time, urllib.request
+
+          sys.path.insert(0, os.path.join(os.environ["GITHUB_WORKSPACE"], "trusted-policy", ".ci"))
+          from human_review_policy import (
+              has_required_current_human_approval,
+              summarize_current_head_human_reviews,
+          )
 
           repo = os.environ["REPO"]
           pr = int(os.environ["PR"])
@@ -146,11 +185,89 @@ jobs:
           pull = call(f"/pulls/{pr}")
           head = pull["head"]["sha"]
           base = pull["base"]["ref"]
+          base_sha = pull["base"]["sha"]
           author = pull["user"]["login"]
           author_type = pull["user"].get("type", "")
           if base != "main":
               print(f"Gate scoped to PRs targeting main; this PR targets '{base}' — passing without enforcement.")
               sys.exit(0)
+
+          # Policy is read from the immutable base SHA, never from the PR head.
+          # The trusted helper was checked out from that same base SHA above.
+          try:
+              policy_file = call(f"/contents/.ci/merge_queue_butler.json?ref={base_sha}")
+              # Review finding (2026-12-28): the Contents API may wrap the base64
+              # value with newlines — validate=True rejects them and the gate
+              # would fail before any approval check. Strip ALL whitespace first.
+              policy_bytes = base64.b64decode(
+                  "".join(policy_file["content"].split()), validate=True)
+              policy = json.loads(policy_bytes.decode("utf-8"))
+              never_merge = {int(value) for value in policy.get("never_merge", [])}
+          except Exception as exc:
+              print(f"FAIL — could not load trusted merge policy from main: {exc}")
+              sys.exit(1)
+          if pr in never_merge:
+              print(f"FAIL — PR #{pr} is registered as tracking-only in trusted main; this PR must never merge.")
+              sys.exit(1)
+
+          required_human_approvals = policy.get("required_human_approvals", 1)
+          trusted_associations = policy.get(
+              "trusted_human_review_associations",
+              ["OWNER", "MEMBER", "COLLABORATOR"],
+          )
+          if not isinstance(required_human_approvals, int) or isinstance(required_human_approvals, bool) or required_human_approvals < 1:
+              print("FAIL — trusted merge policy has an invalid human-approval threshold.")
+              sys.exit(1)
+          try:
+              human_reviews = all_reviews(pr)
+              human_summary = summarize_current_head_human_reviews(
+                  human_reviews,
+                  head_sha=head,
+                  pull_author=author,
+                  allowed_associations=trusted_associations,
+              )
+          except Exception as exc:
+              print(f"FAIL — could not verify current-head human approvals: {exc}")
+              sys.exit(1)
+          if not has_required_current_human_approval(
+              human_summary, required_approvals=required_human_approvals
+          ):
+              print(
+                  "FAIL — auto-merge requires "
+                  f"{required_human_approvals} approval(s) on exact current head {head[:10]} "
+                  "from a non-author OWNER/MEMBER/COLLABORATOR; "
+                  f"found {human_summary['approved_count']} qualifying approval(s), "
+                  f"changes requested by {human_summary['changes_requested_reviewers']}."
+              )
+              sys.exit(1)
+          print(
+              "PASS — current-head human approval: "
+              f"{human_summary['approved_count']}/{required_human_approvals} "
+              f"by trusted non-author reviewers on {head[:10]}."
+          )
+
+          def reverify_human_approval(reason):
+              # Review finding (2026-12-28): the approval was verified ONCE before
+              # the wait loops below; a withdrawal during the wait must not ride
+              # the stale verdict — every success exit re-reads the reviews and
+              # re-verifies on the SAME head before passing.
+              reviews_now = all_reviews(pr)
+              summary_now = summarize_current_head_human_reviews(
+                  reviews_now,
+                  head_sha=head,
+                  pull_author=author,
+                  allowed_associations=trusted_associations,
+              )
+              if not has_required_current_human_approval(
+                  summary_now, required_approvals=required_human_approvals
+              ):
+                  print(
+                      f"FAIL — {reason}: the current-head human approval no longer "
+                      f"holds (now {summary_now['approved_count']}/"
+                      f"{required_human_approvals}; changes requested by "
+                      f"{summary_now['changes_requested_reviewers']})."
+                  )
+                  sys.exit(1)
 
           print(f"CodeRabbit Gate: PR #{pr} head={head[:10]} base={base} author={author} (type={author_type})")
 
@@ -220,6 +337,7 @@ jobs:
                       sys.exit(1)
                   if not pending and not pending_statuses and not missing_expected:
                       names = sorted({c["name"] for c in checks})
+                      reverify_human_approval("bot-exemption path")
                       print(f"PASS — bot-exemption path: author {author} is a Git-provider bot "
                             f"(type={author_type}); CodeRabbit never reviews bot PRs without a seat "
                             f"(docs.coderabbit.ai/management/seat-assignment) and this repository has "
@@ -254,6 +372,15 @@ jobs:
                   break
               fpage += 1
           if file_count > 100:
+              # CodeRabbit round on 90bdbe1c (the withdrawn-approval window,
+              # the oversized twin): the file-count polling above spent real
+              # wall-clock time — an approval withdrawn during it must not
+              # ride the stale pre-poll verdict. The bot-exemption and review
+              # paths re-verify before their success exits; this path defers
+              # to the coverage verifier, whose own verdict rides on reviews
+              # that carry NO human-approval guarantee of their own — the
+              # re-verify HERE is the human gate's last word on this head.
+              reverify_human_approval("oversized-candidate path")
               print(f"CodeRabbit Gate: PR #{pr} carries {file_count} changed paths (> 100); a direct review of this head cannot exist by the bot's file limit. Deferring the verdict to the review-coverage verifier (fail-closed).")
               sys.exit(0)
 
@@ -287,6 +414,7 @@ jobs:
                       print(f"FAIL — the latest CodeRabbit review on head {head[:10]} requests changes. Resolve the findings; with request_changes_workflow the bot re-approves once comments are resolved, the latest commit is reviewed, and checks pass.")
                       sys.exit(1)
                   if state in ("APPROVED", "COMMENTED"):
+                      reverify_human_approval("review path")
                       print(f"PASS — latest CodeRabbit review on head {head[:10]} is {state} (submitted {latest['submitted_at']}); status: {status_desc}")
                       sys.exit(0)
                   if state == "DISMISSED":
@@ -305,7 +433,7 @@ jobs:
         id: coverage-pr
         uses: actions/github-script@v9
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+          PR_NUMBER: ${{ steps.pr-base.outputs.number }}
         with:
           script: |
             const number = Number(process.env.PR_NUMBER);
@@ -341,7 +469,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+          PR_NUMBER: ${{ steps.pr-base.outputs.number }}
           TRUSTED_BASE_SHA: ${{ steps.coverage-pr.outputs.base_sha }}
         run: >-
           python3 trusted/.ci/check_coderabbit_review_coverage.py
