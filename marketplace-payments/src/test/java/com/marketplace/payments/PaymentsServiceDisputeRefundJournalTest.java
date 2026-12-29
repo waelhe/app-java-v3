@@ -124,9 +124,15 @@ class PaymentsServiceDisputeRefundJournalTest {
     private void stubPaymentLookupForLiveRead(Payment payment) {
         when(paymentRepository.findByPaymentIntentId(payment.getPaymentIntentId()))
                 .thenReturn(Optional.of(payment));
-        org.mockito.Mockito.lenient()
-                .when(intentRepository.findById(payment.getPaymentIntentId()))
-                .thenReturn(Optional.of(collectedPaymentIntent.get()));
+        // Null-guarded: the caller may have built its payment outside
+        // collectedPayment (the door test's own inline intent) — the
+        // unlocked stub is only meaningful when the intent is known.
+        PaymentIntent intent = collectedPaymentIntent.get();
+        if (intent != null) {
+            org.mockito.Mockito.lenient()
+                    .when(intentRepository.findById(payment.getPaymentIntentId()))
+                    .thenReturn(Optional.of(intent));
+        }
     }
 
     private static String disputeKey(UUID paymentId, UUID disputeId) {
@@ -454,6 +460,7 @@ class PaymentsServiceDisputeRefundJournalTest {
         // answers the full refund the books already reached, and the
         // books-sync re-read rides the live-read path's own stubs.
         when(pspChannel.readRemoteRefundTotalCents("pi_remote_full")).thenReturn(5000L);
+        collectedPaymentIntent.set(intent); // the helper's unlocked read stub
         stubPaymentLookupForLiveRead(payment);
         PaymentRefundOperation executed =
                 new PaymentRefundOperation(disputeKey(payment.getId(), disputeId), payment.getId(), 3000L, 0L);

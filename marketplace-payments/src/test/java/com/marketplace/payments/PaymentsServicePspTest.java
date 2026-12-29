@@ -898,8 +898,12 @@ class PaymentsServicePspTest {
         executed.markExecuted("re_r9");
         // The #828 x main union seam (2026-12-29): refundPayment's intent
         // load is the LOCKED findByIdForUpdate (main's serialization), so the
-        // rollback-window journey stubs the locked read.
+        // rollback-window journey stubs the locked read — and the test's OWN
+        // mid-journey syncRemoteRefund call (the webhook's books settle below)
+        // reads the intent UNLOCKED through getIntent, so both reads are
+        // stubbed.
         when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
+        when(intentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(paymentRepository.findByPaymentIntentId(intent.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
