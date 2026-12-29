@@ -8,6 +8,7 @@ import com.marketplace.shared.api.ProviderLookupPort;
 import com.marketplace.shared.api.ReviewLookupPort;
 import com.marketplace.shared.api.ProviderSummary;
 import com.marketplace.shared.security.CurrentUserProvider;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Import;
