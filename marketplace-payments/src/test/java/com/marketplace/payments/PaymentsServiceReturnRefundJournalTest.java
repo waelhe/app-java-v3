@@ -98,7 +98,10 @@ class PaymentsServiceReturnRefundJournalTest {
             payment.markPartiallyRefunded(refundedSoFar);
             intent.markPartiallyRefunded(refundedSoFar);
         }
-        when(intentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
+        // The #828 x main union seam (2026-12-29): refundPayment's intent
+        // load is the LOCKED findByIdForUpdate (main's one-locked-load
+        // serialization — the pre-union #828 code read it unlocked).
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
         return payment;

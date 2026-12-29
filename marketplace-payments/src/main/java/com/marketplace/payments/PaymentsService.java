@@ -1020,22 +1020,6 @@ public class PaymentsService implements PaymentsSpi {
             amountCents = ride.effectiveAmountCents();
         }
 
-        // F-001 follow-up round 11 (the reconciled-dispute Major) — unioned
-        // from main's evolved dispute branch (the #828×main union seam,
-        // 2026-12-29): the refundability door sits HERE in the dispute
-        // branch — AFTER the amount-freeze check and the executed-reconciled
-        // answer (a fully-refunded payment IS the synced terminal truth of an
-        // EXECUTED operation; refusing it first would leave the dispute
-        // forever unable to complete its own resolution) and BEFORE the
-        // freeze and the provider: no durable attempt is journaled on an
-        // un-captured payment, exactly the round-10 protection — just
-        // ordered after the one answer that must survive the door. The caps
-        // and the freeze ride the union's common path: the scoped rides' own
-        // cap-before-freeze discipline below and the belt's find-or-create
-        // in refundThroughChannel (the return scope and every other caller
-        // are guarded at that belt).
-        requireRefundable(payment);
-
         // CodeRabbit round 1 on #828 (major — data integrity): the RETURN
         // scope's own executed-proof, the dispute twin's discipline verbatim.
         // The refund runs in THIS method's REQUIRES_NEW transaction, so it
@@ -1414,6 +1398,17 @@ public class PaymentsService implements PaymentsSpi {
             // settle; until it lands, the cap checks below stay in force.
             amountCents = operation.getAmountCents();
         }
+        // F-001 follow-up rounds 10-11 unioned into BOTH rides (the #828 x
+        // main union seam, 2026-12-29): the refundability door sits HERE —
+        // AFTER the existing-record block (the mismatch rejection and the
+        // executed-reconciled answer — a fully-refunded payment IS the
+        // synced terminal truth of an EXECUTED operation; refusing it first
+        // would leave the dispute or the return forever unable to complete
+        // its own resolution) and BEFORE the caps and the freeze: no durable
+        // attempt is journaled on an un-captured payment, exactly the
+        // round-10 protection — just ordered after the one answer that must
+        // survive the door.
+        requireRefundable(payment);
         // the cap validation runs BEFORE the freeze: the effective amount
         // must be refundable before any record is created.
         if (amountCents != null) {
@@ -1789,21 +1784,35 @@ public class PaymentsService implements PaymentsSpi {
                 ? idempotencyScope.idempotencyKey(payment.getId(), amountCents)
                 : refundIdempotencyKey(
                         payment.getId(), payment.getRefundedAmountCents(), amountCents);
-        // F-001 follow-up (CodeRabbit round 8, the partial-failure Major): the
-        // durable ATTEMPT record — committed in its own REQUIRES_NEW
-        // transaction BEFORE the provider call, so it survives the rollback
-        // window where the remote refund executed while every local write
-        // (the intent marks, the books) died. The dispute path already froze
-        // its row in the pre-check above (the same key — find-or-create is a
-        // no-op there); every OTHER scope now records the same durable
-        // attempt. The fulfillment gate's locked captured-read
+        // The #828 x main union seam (2026-12-29): the dispute and return
+        // scopes ALREADY froze their journal record through their rides in
+        // refundPayment (the exactly-once freeze contract their tests pin —
+        // the ride is the freeze owner for every ride-covered scope). The
+        // belt's find-or-create below serves every OTHER caller only; for
+        // the ride-covered kinds it would be a redundant second INSERT
+        // attempt on the same key.
+        boolean scopeFrozeThroughItsRide = idempotencyScope != null
+                && ("dispute".equals(idempotencyScope.kind())
+                        || "return".equals(idempotencyScope.kind()));
+        // F-001 follow-up (CodeRabbit round 8, the partial-failure Major),
+        // unioned with #828's rides (2026-12-29): the durable ATTEMPT record
+        // — committed in its own REQUIRES_NEW transaction BEFORE the provider
+        // call, so it survives the rollback window where the remote refund
+        // executed while every local write (the intent marks, the books)
+        // died. The dispute and return scopes already froze their rows
+        // through their rides in refundPayment (the exactly-once freeze
+        // contract — the ride is the freeze owner for every ride-covered
+        // scope); every OTHER caller records the same durable attempt HERE.
+        // The fulfillment gate's locked captured-read
         // (isOrderPaymentCapturedForUpdate) consults this journal: while any
         // attempt's refund is NOT reflected in the local books — pending at
         // the provider, executed remotely but rolled back locally — the gate
         // keeps answering "not captured" (fail-closed until the
         // charge.refunded sync or a retried submission lands the truth).
-        refundOperationJournal.ensureSubmitted(idempotencyKey, payment.getId(), amountCents,
-                payment.getRefundedAmountCents());
+        if (!scopeFrozeThroughItsRide) {
+            refundOperationJournal.ensureSubmitted(idempotencyKey, payment.getId(), amountCents,
+                    payment.getRefundedAmountCents());
+        }
         PspChannel.RemoteRefund remote = channel.createRemoteRefund(
                 intent.getPspIntentId(), amountCents, idempotencyKey);
         if ("pending".equals(remote.status())) {

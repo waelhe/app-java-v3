@@ -896,7 +896,10 @@ class PaymentsServicePspTest {
         PaymentRefundOperation frozen = new PaymentRefundOperation(key, payment.getId(), 2000L, 0L);
         PaymentRefundOperation executed = new PaymentRefundOperation(key, payment.getId(), 2000L, 0L);
         executed.markExecuted("re_r9");
-        when(intentRepository.findById(intent.getId())).thenReturn(Optional.of(intent));
+        // The #828 x main union seam (2026-12-29): refundPayment's intent
+        // load is the LOCKED findByIdForUpdate (main's serialization), so the
+        // rollback-window journey stubs the locked read.
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(paymentRepository.findByPaymentIntentId(intent.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
