@@ -15,6 +15,7 @@ import com.marketplace.shared.api.ProductPricingPort;
 import com.marketplace.shared.api.ProductStockPort;
 import com.marketplace.shared.api.ResourceNotFoundException;
 import com.marketplace.shared.security.CurrentUserProvider;
+import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import io.micrometer.observation.annotation.Observed;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
@@ -92,6 +93,7 @@ public class OrdersService implements OrderDeliveryPort {
     private final OrderPriceComponentRepository orderPriceComponentRepository;
     private final com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort;
     private final PaymentIntentLookupPort paymentIntentLookupPort;
+    private final OrderReturnRepository orderReturnRepository;
 
     public OrdersService(CartRepository cartRepository,
                          CartItemRepository cartItemRepository,
@@ -105,7 +107,8 @@ public class OrdersService implements OrderDeliveryPort {
                          CommercialPricingPort commercialPricingPort,
                          OrderPriceComponentRepository orderPriceComponentRepository,
                          com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort,
-                         PaymentIntentLookupPort paymentIntentLookupPort) {
+                         PaymentIntentLookupPort paymentIntentLookupPort,
+                         OrderReturnRepository orderReturnRepository) {
         this.cartRepository = cartRepository;
         this.cartItemRepository = cartItemRepository;
         this.orderRepository = orderRepository;
@@ -119,6 +122,7 @@ public class OrdersService implements OrderDeliveryPort {
         this.orderPriceComponentRepository = orderPriceComponentRepository;
         this.checkoutDeliveryPort = checkoutDeliveryPort;
         this.paymentIntentLookupPort = paymentIntentLookupPort;
+        this.orderReturnRepository = orderReturnRepository;
     }
 
     // ------------------------------------------------------------------
@@ -257,7 +261,16 @@ public class OrdersService implements OrderDeliveryPort {
      * the method with no destination and no fee. A null selection keeps
      * the legacy shape (the #604 manual add-on path stays available for
      * exactly these orders).
+     *
+     * <p><b>F-002 (the CodeRabbit review's per-key isolation Major): the
+     * GLOBAL aggregate tier.</b> The per-buyer budget lives at the HTTP edge
+     * ({@code orderplaceperbuyer} on the controller); this aggregate
+     * backstop ({@code orderplace}, 100/min per instance — the write path's
+     * own ceiling, the same level as the house default) bounds a
+     * DISTRIBUTED (multi-account) placement flood before it reaches the
+     * stock-reservation write. Fail-fast 429 RL-001, never queueing.</p>
      */
+    @RateLimiter(name = "orderplace")
     @Transactional
     @Observed(name = "order.place")
     public List<OrderDetail> place(UUID consumerId, String voucherCode,
@@ -822,6 +835,69 @@ public class OrdersService implements OrderDeliveryPort {
     public Order cancel(UUID orderId, String reason) {
         Order order = orderRepository.findByIdForUpdate(orderId)
                 .orElseThrow(() -> new ResourceNotFoundException("Order", orderId));
+        requireCancellable(order);
+        return doCancel(order, reason);
+    }
+
+    /**
+     * F-002 + the CodeRabbit review's TOCTOU Major: the unpaid-order sweep's
+     * OWN cancel edge — the machine's full cancellation guards PLUS the
+     * money fact re-read under the intent row's PESSIMISTIC_WRITE lock,
+     * INSIDE this transaction (the one that already holds the order row).
+     * The sweep's unlocked pre-read is a cheap optimization; a payment
+     * settlement landing between the pre-read and this edge serializes on
+     * the SAME intent row lock here:
+     * <ul>
+     *   <li>the settlement commits first → this re-read answers the settled
+     *   truth → the 409 refusal BEFORE any state move, any stock release,
+     *   or any event — a paid order is NEVER swept, whatever its
+     *   state;</li>
+     *   <li>this edge commits first → the settlement's intent UPDATE waits
+     *   and lands on the CANCELLED order — the pre-existing late-capture
+     *   flow the cancellation listener already settles (ADR-0002 Stage 6:
+     *   cancel the unpaid intent, refund the collected one).</li>
+     * </ul>
+     * The lock order is the fulfill gate's own (order row → intent row), so
+     * this edge introduces no lock-order cycle: the settlement's listener
+     * locks the order row in its OWN later transaction, never intent-then-
+     * order.
+     */
+    @Transactional
+    @Observed(name = "order.cancel-unpaid-sweep")
+    public Order cancelUnpaidForSweep(UUID orderId, String reason) {
+        Order order = orderRepository.findByIdForUpdate(orderId)
+                .orElseThrow(() -> new ResourceNotFoundException("Order", orderId));
+        requireCancellable(order);
+        if (paymentIntentLookupPort.isOrderPayableSettledForUpdate(orderId)) {
+            throw new ConflictException("Order " + orderId
+                    + " cannot be swept by the unpaid-order expiry — its payment settled");
+        }
+        // F-002 review (the CodeRabbit zero-replacement Major), the locked
+        // edge's own defense-in-depth twin of the money re-read above: an
+        // EXCHANGE's replacement order is born zero-total with NO payment
+        // intent (its money never flows — the original order already paid),
+        // so the payment gate can only ever answer "not settled" for it and
+        // the sweep's unlocked pre-filter already excludes it — but the
+        // decision of record stays HERE, inside the locked transaction,
+        // never in the pre-read. The link is immutable truth (set in the
+        // same transaction that created the replacement, never un-set), so
+        // this check cannot race. The MANUAL cancellation edge keeps its
+        // own policy unchanged — only the sweep answers this.
+        if (orderReturnRepository.existsByReplacementOrderId(orderId)) {
+            throw new ConflictException("Order " + orderId
+                    + " cannot be swept by the unpaid-order expiry — it is an exchange's"
+                    + " replacement order (zero-total by design, its lifecycle is the"
+                    + " return's own)");
+        }
+        return doCancel(order, reason);
+    }
+
+    /**
+     * The cancellation guards both edges share — the delivery lifecycle's
+     * ownership (the primary link and the V224 multi-leg truth) and the
+     * state machine's own window (PLACED/CONFIRMED only).
+     */
+    private void requireCancellable(Order order) {
         if (order.getDeliveryRequestId() != null) {
             throw new ConflictException("An order linked to an active delivery must be cancelled through its delivery lifecycle");
         }
@@ -831,7 +907,7 @@ public class OrdersService implements OrderDeliveryPort {
         // into several packages (a cancelled primary with live siblings
         // must not let the order — and its money — slip away).
         if (order.getFulfillmentMethod() == FulfillmentMethod.PLATFORM_DELIVERY
-                && checkoutDeliveryPort.remainingActiveLegs(orderId) > 0) {
+                && checkoutDeliveryPort.remainingActiveLegs(order.getId()) > 0) {
             throw new ConflictException("An order with an in-flight platform delivery cannot be cancelled — cancel its delivery legs first");
         }
         // CodeRabbit agent findings, row 13 (main export) — the delivered-goods
@@ -849,9 +925,17 @@ public class OrdersService implements OrderDeliveryPort {
                     + " cancellation of the undelivered rest is required");
         }
         if (order.getStatus() != OrderStatus.PLACED && order.getStatus() != OrderStatus.CONFIRMED) {
-            throw new ConflictException("Order " + orderId + " is " + order.getStatus()
+            throw new ConflictException("Order " + order.getId() + " is " + order.getStatus()
                     + " — cancel is legal from PLACED or CONFIRMED only");
         }
+    }
+
+    /**
+     * The shared cancellation core — the state move, the exactly-once stock
+     * release (the {@code stockReserved} flag), and the event the payments
+     * listener settles the money through (ADR-0002 Stage 6).
+     */
+    private Order doCancel(Order order, String reason) {
         order.cancel(reason, Instant.now());
         if (order.isStockReserved()) {
             productStockPort.release(productStockMapOf(order.getId()));

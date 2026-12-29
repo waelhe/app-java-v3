@@ -47,6 +47,7 @@ class OrdersDeliveryPortTest {
     @Mock private OrderPriceComponentRepository orderPriceComponentRepository;
     @Mock private com.marketplace.shared.api.CheckoutDeliveryPort checkoutDeliveryPort;
     @Mock private PaymentIntentLookupPort paymentIntentLookupPort;
+    @Mock private OrderReturnRepository orderReturnRepository;
     @Mock private Authentication authentication;
 
     private final UUID buyerId = UUID.randomUUID();
@@ -60,7 +61,7 @@ class OrdersDeliveryPortTest {
         return new OrdersService(cartRepository, cartItemRepository, orderRepository, orderItemRepository,
                 currentUserProvider, eventPublisher, productPricingPort, productStockPort, orderPaymentPort,
                 commercialPricingPort, orderPriceComponentRepository, checkoutDeliveryPort,
-                paymentIntentLookupPort);
+                paymentIntentLookupPort, orderReturnRepository);
     }
 
     private Order confirmedOrder() {
