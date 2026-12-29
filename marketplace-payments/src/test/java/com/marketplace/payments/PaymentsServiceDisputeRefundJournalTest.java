@@ -91,8 +91,12 @@ class PaymentsServiceDisputeRefundJournalTest {
     }
 
     /** A collected payment of 5000 with the given cumulative refunded total. */
+    private final java.util.concurrent.atomic.AtomicReference<PaymentIntent> collectedPaymentIntent =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
     private Payment collectedPayment(long refundedSoFar) {
         PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
+        collectedPaymentIntent.set(intent);
         intent.markProcessing();
         intent.markSucceeded();
         intent.assignPspIntentId("pi_remote_dispute");
@@ -106,6 +110,29 @@ class PaymentsServiceDisputeRefundJournalTest {
         when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
         when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
         return payment;
+    }
+
+    /**
+     * Stub only the live-read path, which asks for the payment by intent id
+     * and re-reads the intent through {@code getIntent}'s UNLOCKED
+     * findById (the #828 x main union seam, 2026-12-29: refundPayment's own
+     * intent load is the LOCKED findByIdForUpdate in the collectedPayment
+     * helper, while the live-read refresh through syncRemoteRefund reads
+     * the intent unlocked). Lenient because only the live-read tests reach
+     * this path — the pre-read and mismatch-rejection tests never do.
+     */
+    private void stubPaymentLookupForLiveRead(Payment payment) {
+        when(paymentRepository.findByPaymentIntentId(payment.getPaymentIntentId()))
+                .thenReturn(Optional.of(payment));
+        // Null-guarded: the caller may have built its payment outside
+        // collectedPayment (the door test's own inline intent) — the
+        // unlocked stub is only meaningful when the intent is known.
+        PaymentIntent intent = collectedPaymentIntent.get();
+        if (intent != null) {
+            org.mockito.Mockito.lenient()
+                    .when(intentRepository.findById(payment.getPaymentIntentId()))
+                    .thenReturn(Optional.of(intent));
+        }
     }
 
     private static String disputeKey(UUID paymentId, UUID disputeId) {
@@ -148,8 +175,17 @@ class PaymentsServiceDisputeRefundJournalTest {
         // shared transaction rollback-only and the attempts re-read the
         // caller's first-level cache), so the wait's retry vehicle is the
         // caller's FRESH re-invocation, which the 409 message prescribes.
+        // CodeRabbit round 16 (the retry-vehicle separation): this intent is
+        // channel-backed (pi_remote_dispute), so its wait rides the
+        // provider's own live cumulative — the unexposed cumulative answers
+        // the provider-total wording (the null-cumulative twin's own
+        // contract), never the webhook vehicle.
         UUID disputeId = UUID.randomUUID();
         Payment payment = collectedPayment(0L);
+        // the live read must find the payment row: the false verdict then
+        // comes from the unexposed cumulative itself, not a missing row
+        when(paymentRepository.findByPaymentIntentId(payment.getPaymentIntentId()))
+                .thenReturn(Optional.of(payment));
         PaymentRefundOperation executed =
                 new PaymentRefundOperation(disputeKey(payment.getId(), disputeId), payment.getId(), 3000L, 0L);
         executed.markExecuted("re_dispute_prior");
@@ -159,8 +195,9 @@ class PaymentsServiceDisputeRefundJournalTest {
         assertThatThrownBy(() -> service().refundPayment(payment.getId(), 3000L,
                 PaymentsService.StableRefundScope.forDispute(disputeId)))
                 .isInstanceOf(com.marketplace.shared.api.ConflictException.class)
-                .hasMessageContaining("charge.refunded")
+                .hasMessageContaining("has not reached the required amount yet")
                 .hasMessageContaining("re_dispute_prior");
+        verify(pspChannel).readRemoteRefundTotalCents("pi_remote_dispute");
 
         // nothing is re-submitted and the journal is untouched — the
         // operation is already answered by its EXECUTED record
@@ -177,11 +214,13 @@ class PaymentsServiceDisputeRefundJournalTest {
         // is still OPEN — the pre-fix cap check (3000 + 3000 > 5000) would
         // reject the very refund that already executed
         Payment payment = collectedPayment(3000L);
+        stubPaymentLookupForLiveRead(payment);
         PaymentRefundOperation executed =
                 new PaymentRefundOperation(disputeKey(payment.getId(), disputeId), payment.getId(), 3000L, 0L);
         executed.markExecuted("re_dispute_prior");
         when(journalRepository.findById(disputeKey(payment.getId(), disputeId)))
                 .thenReturn(Optional.of(executed));
+        when(pspChannel.readRemoteRefundTotalCents("pi_remote_dispute")).thenReturn(3000L);
 
         PaymentsService.RefundedPayment refunded = service().refundPayment(payment.getId(), 3000L,
                 PaymentsService.StableRefundScope.forDispute(disputeId));
@@ -195,45 +234,94 @@ class PaymentsServiceDisputeRefundJournalTest {
     }
 
     /**
-     * F-001 follow-up round 11 (CodeRabbit, the reconciled-dispute Major) —
-     * the reviewer's exact sequence: an executed dispute refund whose books
-     * synced all the way to the payment's REFUNDED terminal (the full refund
-     * executed remotely and landed), then the dispute's retry with the
-     * explicit frozen amount. The round-10 refundability door sat BEFORE the
-     * executed-reconciled answer and rejected the REFUNDED payment at the
-     * door — the dispute could never complete its own resolution. The door
-     * now sits AFTER the answer: the reconciled terminal truth arrives with
-     * no exception, no re-submission, and no journal write.
+     * CodeRabbit round 13 follow-up (the deliberate failure surface): the
+     * dispute re-completion's live grounding read FAILS — the books'
+     * arithmetic alone passed (3000 >= 0 + 3000), but the gate must NOT
+     * answer on it (an independent refund can saturate the arithmetic while
+     * this operation's money is not in the books), and the raw
+     * PspChannelException must NOT escape refundPayment as an undefined 500.
+     * The surface is the house 503 SERVICE_UNAVAILABLE: the message states
+     * the operation is EXECUTED and durable, that the reconciled answer
+     * stands on the provider's live cumulative — never the arithmetic alone
+     * — and prescribes the retry vehicle (the caller's fresh re-invocation,
+     * the same vehicle the books-sync wait's 409 prescribes). Nothing
+     * re-submits, nothing re-marks.
      */
     @Test
-    void aFullyRefundedPaymentStillReceivesTheExecutedDisputeAnswer_TheDoorCannotBlockTheTruth() {
+    void aFailedLiveGroundingRead_surfacesTheDeliberate503_neverTheArithmeticNorARaw500() {
         UUID disputeId = UUID.randomUUID();
-        PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
-        intent.markProcessing();
-        intent.markSucceeded();
-        intent.markRefunded();
-        intent.assignPspIntentId("pi_remote_full");
-        Payment payment = Payment.create(intent.getId(), 5000L);
-        payment.markCompleted("ch_full");
-        payment.markRefunded(); // 5000/5000 — the books reached the terminal
-        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
-        when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
-        when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
+        // the books' arithmetic alone passes: 3000 >= 0 + 3000
+        Payment payment = collectedPayment(3000L);
         PaymentRefundOperation executed =
                 new PaymentRefundOperation(disputeKey(payment.getId(), disputeId), payment.getId(), 3000L, 0L);
-        executed.markExecuted("re_dispute_full");
+        executed.markExecuted("re_dispute_prior");
         when(journalRepository.findById(disputeKey(payment.getId(), disputeId)))
                 .thenReturn(Optional.of(executed));
+        // the live grounding read FAILS — a transient provider outage
+        when(pspChannel.readRemoteRefundTotalCents("pi_remote_dispute"))
+                .thenThrow(new PspChannelException("Stripe charge listing failed (simulated outage)"));
 
-        PaymentsService.RefundedPayment refunded = service().refundPayment(payment.getId(), 3000L,
-                PaymentsService.StableRefundScope.forDispute(disputeId));
+        assertThatThrownBy(() -> service().refundPayment(payment.getId(), 3000L,
+                PaymentsService.StableRefundScope.forDispute(disputeId)))
+                .isInstanceOf(com.marketplace.shared.api.ServiceUnavailableException.class)
+                .hasMessageContaining("EXECUTED and durable")
+                .hasMessageContaining("re_dispute_prior")
+                .hasMessageContaining("live books-grounding read failed")
+                .hasMessageContaining("never the books' arithmetic alone")
+                .hasMessageContaining("retry the resolution");
 
-        // the reconciled terminal truth answers — the refundability door
-        // never fired, the provider was never called, the journal untouched
-        assertThat(refunded.payment().getStatus()).isEqualTo(PaymentStatus.REFUNDED);
-        assertThat(refunded.payment().getRefundedAmountCents()).isEqualTo(5000L);
+        // the gate held: no re-submission, no re-marking — the EXECUTED
+        // record stays the operation's own execution fact
         verify(pspChannel, never()).createRemoteRefund(anyString(), any(), anyString());
         verify(journalRepository, never()).save(any(PaymentRefundOperation.class));
+    }
+
+    @Test
+    void anExecutedOperationWithNoLiveCumulativeDoesNotUseAlreadySyncedBooks() {
+        UUID disputeId = UUID.randomUUID();
+        // Local books already show the frozen amount, but this configured
+        // provider channel cannot expose a charge-backed cumulative. The
+        // local total may include an independent refund, so it is not proof
+        // that this EXECUTED operation's money reached the ledger.
+        Payment payment = collectedPayment(3000L);
+        stubPaymentLookupForLiveRead(payment);
+        PaymentRefundOperation executed =
+                new PaymentRefundOperation(disputeKey(payment.getId(), disputeId), payment.getId(), 3000L, 0L);
+        executed.markExecuted("re_dispute_prior");
+        when(journalRepository.findById(disputeKey(payment.getId(), disputeId)))
+                .thenReturn(Optional.of(executed));
+        when(pspChannel.readRemoteRefundTotalCents("pi_remote_dispute")).thenReturn(null);
+
+        assertThatThrownBy(() -> service().refundPayment(payment.getId(), 3000L,
+                PaymentsService.StableRefundScope.forDispute(disputeId)))
+                .isInstanceOf(com.marketplace.shared.api.ConflictException.class)
+                .hasMessageContaining("has not reached the required amount yet");
+
+        verify(pspChannel).readRemoteRefundTotalCents("pi_remote_dispute");
+        verify(pspChannel, never()).createRemoteRefund(anyString(), any(), anyString());
+        verify(journalRepository, never()).save(any(PaymentRefundOperation.class));
+    }
+
+    @Test
+    void anExecutedOperationRejectsALiveCumulativeThatDoesNotCoverItsFrozenAmount() {
+        UUID disputeId = UUID.randomUUID();
+        // The local books already meet the amount threshold, but the live PSP
+        // cumulative does not; stale local arithmetic cannot close the dispute.
+        Payment payment = collectedPayment(3000L);
+        stubPaymentLookupForLiveRead(payment);
+        PaymentRefundOperation executed =
+                new PaymentRefundOperation(disputeKey(payment.getId(), disputeId), payment.getId(), 3000L, 0L);
+        executed.markExecuted("re_dispute_prior");
+        when(journalRepository.findById(disputeKey(payment.getId(), disputeId)))
+                .thenReturn(Optional.of(executed));
+        when(pspChannel.readRemoteRefundTotalCents("pi_remote_dispute")).thenReturn(2500L);
+
+        assertThatThrownBy(() -> service().refundPayment(payment.getId(), 3000L,
+                PaymentsService.StableRefundScope.forDispute(disputeId)))
+                .isInstanceOf(com.marketplace.shared.api.ConflictException.class)
+                .hasMessageContaining("has not reached the required amount yet");
+
+        verify(pspChannel, never()).createRemoteRefund(anyString(), any(), anyString());
     }
 
     @Test
@@ -341,6 +429,55 @@ class PaymentsServiceDisputeRefundJournalTest {
                 .isEqualTo("EXECUTED");
         assertThat(operation.getRemoteRefundId()).isEqualTo("re_dispute_1");
     }
+    /**
+     * F-001 follow-up round 11 (CodeRabbit, the reconciled-dispute Major) —
+     * the reviewer's exact sequence: an executed dispute refund whose books
+     * synced all the way to the payment's REFUNDED terminal (the full refund
+     * executed remotely and landed), then the dispute's retry with the
+     * explicit frozen amount. The round-10 refundability door sat BEFORE the
+     * executed-reconciled answer and rejected the REFUNDED payment at the
+     * door — the dispute could never complete its own resolution. The door
+     * now sits AFTER the answer: the reconciled terminal truth arrives with
+     * no exception, no re-submission, and no journal write.
+     */
+    @Test
+    void aFullyRefundedPaymentStillReceivesTheExecutedDisputeAnswer_TheDoorCannotBlockTheTruth() {
+        UUID disputeId = UUID.randomUUID();
+        PaymentIntent intent = PaymentIntent.create(UUID.randomUUID(), UUID.randomUUID(), 5000L, null, null, null);
+        intent.markProcessing();
+        intent.markSucceeded();
+        intent.markRefunded();
+        intent.assignPspIntentId("pi_remote_full");
+        Payment payment = Payment.create(intent.getId(), 5000L);
+        payment.markCompleted("ch_full");
+        payment.markRefunded(); // 5000/5000 — the books reached the terminal
+        when(intentRepository.findByIdForUpdate(intent.getId())).thenReturn(Optional.of(intent));
+        when(paymentRepository.findById(payment.getId())).thenReturn(Optional.of(payment));
+        when(boundChannel.getIfAvailable()).thenReturn(pspChannel);
+        // The #828 x main union seam (2026-12-29): the ride live-grounds the
+        // reconciled answer (an ANSWERED read is the only authority that this
+        // operation's money is in the books) — the provider's cumulative
+        // answers the full refund the books already reached, and the
+        // books-sync re-read rides the live-read path's own stubs.
+        when(pspChannel.readRemoteRefundTotalCents("pi_remote_full")).thenReturn(5000L);
+        collectedPaymentIntent.set(intent); // the helper's unlocked read stub
+        stubPaymentLookupForLiveRead(payment);
+        PaymentRefundOperation executed =
+                new PaymentRefundOperation(disputeKey(payment.getId(), disputeId), payment.getId(), 3000L, 0L);
+        executed.markExecuted("re_dispute_full");
+        when(journalRepository.findById(disputeKey(payment.getId(), disputeId)))
+                .thenReturn(Optional.of(executed));
+
+        PaymentsService.RefundedPayment refunded = service().refundPayment(payment.getId(), 3000L,
+                PaymentsService.StableRefundScope.forDispute(disputeId));
+
+        // the reconciled terminal truth answers — the refundability door
+        // never fired, the provider was never called, the journal untouched
+        assertThat(refunded.payment().getStatus()).isEqualTo(PaymentStatus.REFUNDED);
+        assertThat(refunded.payment().getRefundedAmountCents()).isEqualTo(5000L);
+        verify(pspChannel, never()).createRemoteRefund(anyString(), any(), anyString());
+        verify(journalRepository, never()).save(any(PaymentRefundOperation.class));
+    }
 
     /**
      * F-001 follow-up round 10 (CodeRabbit, the re-submission Major) — the
@@ -390,4 +527,5 @@ class PaymentsServiceDisputeRefundJournalTest {
                 .isEqualTo("EXECUTED");
         assertThat(stillExecuted.getRemoteRefundId()).isEqualTo("re_exec");
     }
+
 }
