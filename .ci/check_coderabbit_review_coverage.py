@@ -2068,7 +2068,7 @@ def has_actionable_findings(body):
     # cannot see them. The count line may be quoted ("> "); the section
     # heading may be a Markdown heading or bold.
     if re.search(
-        r"""(?is)(?:^|\n)[ \t]*(?:#{2,5}|\*\*)[ \t]*(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
+        r"""(?is)(?:^|\n)[ \t]*(?:>[ \t]*)*(?:<details\b[^>]*>\s*(?:<summary\b[^>]*>\s*)?)?(?:#{2,5}|\*\*|<strong>)?[ \t]*(?:[^\n<]{0,40}?)[ \t]*(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
         scan_text,
     ):
         return True
@@ -2163,7 +2163,7 @@ def has_actionable_findings_pre_masked(masked_body):
     # whether or not an "Actionable comments posted" line follows; a zero
     # heading never blocks.
     if re.search(
-        r"""(?is)(?:^|\n)[ \t]*(?:#{2,5}|\*\*)[ \t]*(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
+        r"""(?is)(?:^|\n)[ \t]*(?:>[ \t]*)*(?:<details\b[^>]*>\s*(?:<summary\b[^>]*>\s*)?)?(?:#{2,5}|\*\*|<strong>)?[ \t]*(?:[^\n<]{0,40}?)[ \t]*(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
         line_anchors,
     ):
         return True
@@ -2266,25 +2266,29 @@ def _blank_declared_lists(text):
     def _blank(match):
         return re.sub(r"[^\n]", " ", match.group(0))
 
+    # Round 1 on #897 (comment-hidden headings): declaration ranges are
+    # discovered on a comment-masked VIEW of the text (ordinary HTML
+    # comments hidden — a <summary> heading inside one is quoted example,
+    # not a declaration), and the SAME spans are applied to the passed
+    # text: the masking is offset-preserving, so the spans transfer
+    # exactly and real declarations stay blanked as before.
     result = text
-    # Loop: a blanked block no longer matches, so a single pass per heading
-    # form is not enough when several declarations sit in one body. Collect
-    # matches first, then replace by span.
+    discovery = mask_closed_html_comments(text)
     while True:
-        openings = list(re.finditer(r"<summary\b[^>]*>", result, re.I))
+        openings = list(re.finditer(r"<summary\b[^>]*>", discovery, re.I))
         replacements = []
         for index, opening in enumerate(openings):
             next_open = (openings[index + 1].start()
-                        if index + 1 < len(openings) else len(result))
-            segment = result[opening.end():next_open]
+                        if index + 1 < len(openings) else len(discovery))
+            segment = discovery[opening.end():next_open]
             details_close = re.search(r"</details\s*>", segment, re.I)
             boundary = opening.end() + details_close.start() if details_close else next_open
-            before_boundary = result[opening.end():boundary]
+            before_boundary = discovery[opening.end():boundary]
             closing = re.search(r"</summary\s*>", before_boundary, re.I)
             title_source = before_boundary[:closing.start()] if closing else before_boundary
             title = " ".join(unescape(re.sub(r"<[^>]*>", "", title_source)).split())
             if _is_processed_files_title(title) or re.match(r"^Files\s+skipped\b", title, re.I):
-                block_end = (result.find("</details>", opening.start())
+                block_end = (discovery.find("</details>", opening.start())
                              if details_close else next_open)
                 if details_close:
                     block_end = opening.end() + details_close.end()

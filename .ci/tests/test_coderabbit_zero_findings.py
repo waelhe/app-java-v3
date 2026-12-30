@@ -169,6 +169,23 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
         count = "**Actionable comments posted: 1**\n"
         self.assertTrue(gate.has_actionable_findings_pre_masked(count))
 
+    def test_summary_wrapped_section_heading_counts_block(self):
+        # Round 1 on #897: the section heading may arrive inside a
+        # <details><summary> wrapper, bold, quoted, or with an emoji — a
+        # positive count in any of those heading forms blocks.
+        shapes = [
+            "<details><summary><strong>Outside diff range comments: 1</strong></summary>\nx</details>\n",
+            "<details><summary>🔍 Nitpick comments (1)</summary>\ny</details>\n",
+            "> ## Nitpick comments (1)\n",
+        ]
+        for body in shapes:
+            with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+                gate.require_zero_findings(body, "test review")
+
+    def test_summary_wrapped_zero_heading_stays_clean(self):
+        body = "<details><summary>Nitpick comments</summary>\n</details>\n"
+        gate.require_zero_findings(body, "test review")
+
     def test_long_blocked_count_line_stays_linear(self):
         # Round 1 on #895: the count pattern's optional-star groups split
         # ambiguous space runs quadratically on almost-matching lines

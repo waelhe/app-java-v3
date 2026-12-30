@@ -2097,6 +2097,26 @@ class DeclaringBotCommentRoundScanTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "zero-findings"):
             self.declare(self.comment(body))
 
+    def test_summary_heading_inside_an_ordinary_html_comment_is_not_a_declaration(self):
+        # Round 1 on #897: declaration ranges are discovered on a
+        # comment-masked view — a <summary> heading quoted inside an
+        # ordinary HTML comment is not a declaration. The decisive shape
+        # (measured): the comment-quoted declaration carries NO closing
+        # </details> inside the comment, so a raw-text discovery would
+        # extend the blanking span past the comment's end and swallow a
+        # REAL badge that follows; the masked discovery blanks nothing
+        # and the real badge stays visible.
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                "<!-- quoted example:\n"
+                "<details><summary>Files selected for processing: 1</summary>\n"
+                "<dl><dd>\n* `src/QUOTED.java`\n"
+                "-->\n\n"
+                "<img alt=\"major\" src=\"x.svg\">\n"
+                + self.RANGE + "\n\n"
+                + self.DECL)
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            self.declare(self.comment(body))
+
     def test_severity_marker_after_a_fence_closer_inside_the_window_is_detected(self):
         # Round 1 on #894: a fence that opened BEFORE the window and closes
         # INSIDE it — re-deriving fence context from the window slice read
