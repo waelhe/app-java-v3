@@ -31,7 +31,8 @@ name: CodeRabbit Gate
 # Verdict model (human-authored PRs): the LATEST completed coderabbitai[bot]
 # review whose commit_id equals the PR's current head decides; error/rate-
 # limited review statuses fail first; CHANGES_REQUESTED and DISMISSED fail;
-# APPROVED and COMMENTED pass. Review fetches are fully paginated.
+# APPROVED is required. COMMENTED is never an approval; the trusted coverage verifier
+# additionally rejects any actionable CodeRabbit finding on the current head. Review fetches are fully paginated.
 #
 # Bot-exemption path (official CodeRabbit seat model, per
 # docs.coderabbit.ai/management/seat-assignment): accounts the Git provider
@@ -286,9 +287,12 @@ jobs:
                   if state == "CHANGES_REQUESTED":
                       print(f"FAIL — the latest CodeRabbit review on head {head[:10]} requests changes. Resolve the findings; with request_changes_workflow the bot re-approves once comments are resolved, the latest commit is reviewed, and checks pass.")
                       sys.exit(1)
-                  if state in ("APPROVED", "COMMENTED"):
-                      print(f"PASS — latest CodeRabbit review on head {head[:10]} is {state} (submitted {latest['submitted_at']}); status: {status_desc}")
+                  if state == "APPROVED":
+                      print(f"PASS — latest CodeRabbit review on head {head[:10]} is APPROVED (submitted {latest['submitted_at']}); zero-findings verification follows; status: {status_desc}")
                       sys.exit(0)
+                  if state == "COMMENTED":
+                      print(f"FAIL — latest CodeRabbit review on head {head[:10]} is COMMENTED, not APPROVED. The merge gate requires an explicit APPROVED verdict and zero findings.")
+                      sys.exit(1)
                   if state == "DISMISSED":
                       print(f"FAIL — the CodeRabbit review on head {head[:10]} was dismissed; a fresh review is required (comment '@coderabbitai review') and re-run this gate.")
                       sys.exit(1)

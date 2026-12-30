@@ -307,6 +307,108 @@ class GitHub:
     def issue_comments(self, number):
         return self.pages(f"/issues/{number}/comments")
 
+    def review_threads(self, number):
+        """Read every PR review thread and its comments through GraphQL.
+
+        The REST review-body API does not expose whether inline findings remain
+        unresolved. The merge policy therefore reads the authoritative thread
+        state and fails closed on incomplete pagination or query errors.
+        """
+        repository = self.root.removeprefix(f"{API}/repos/")
+        owner, name = repository.split("/", 1)
+        query = """
+        query ZeroFindingsReviewThreads($owner: String!, $name: String!,
+                                        $number: Int!, $after: String) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $number) {
+              reviewThreads(first: 100, after: $after) {
+                nodes {
+                  id
+                  isResolved
+                  isOutdated
+                  comments(first: 100) {
+                    nodes {
+                      id
+                      body
+                      author { login }
+                      commit { oid }
+                    }
+                    pageInfo { hasNextPage }
+                  }
+                }
+                pageInfo { hasNextPage endCursor }
+              }
+            }
+          }
+        }
+        """
+        result = []
+        cursor = None
+        while True:
+            payload = json.dumps({
+                "query": query,
+                "variables": {
+                    "owner": owner,
+                    "name": name,
+                    "number": number,
+                    "after": cursor,
+                },
+            }).encode("utf-8")
+            request = urllib.request.Request(
+                "https://api.github.com/graphql",
+                data=payload,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {self.token}",
+                    "Content-Type": "application/json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "User-Agent": "saleor-review-coverage-gate",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    document = json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:800]
+                raise GateError(
+                    f"GitHub GraphQL review-thread lookup: HTTP {exc.code}: {detail}") from exc
+            except (urllib.error.URLError, TimeoutError) as exc:
+                raise GateError(f"GitHub GraphQL review-thread lookup: {exc}") from exc
+            need(isinstance(document, dict),
+                 "GitHub GraphQL review-thread lookup returned a non-object response")
+            need(not document.get("errors"),
+                 f"GitHub GraphQL review-thread lookup returned errors: {document.get('errors')}")
+            data = document.get("data") or {}
+            repository_data = data.get("repository") or {}
+            pull = repository_data.get("pullRequest")
+            need(isinstance(pull, dict),
+                 f"GitHub GraphQL could not read review threads for PR #{number}")
+            connection = pull.get("reviewThreads") or {}
+            nodes = connection.get("nodes")
+            page = connection.get("pageInfo") or {}
+            need(isinstance(nodes, list) and isinstance(page.get("hasNextPage"), bool),
+                 "GitHub GraphQL returned an incomplete review-thread page")
+            for thread in nodes:
+                need(isinstance(thread, dict)
+                     and isinstance(thread.get("isResolved"), bool),
+                     "GitHub GraphQL returned an incomplete review thread")
+                comments = thread.get("comments") or {}
+                comment_nodes = comments.get("nodes")
+                comment_page = comments.get("pageInfo") or {}
+                need(isinstance(comment_nodes, list)
+                     and isinstance(comment_page.get("hasNextPage"), bool),
+                     "GitHub GraphQL returned an incomplete review-thread comment list")
+                need(not comment_page["hasNextPage"],
+                     f"review thread {thread.get('id')} has more than 100 comments; zero-findings check cannot complete")
+                thread["comments"] = comment_nodes
+                result.append(thread)
+            if not page["hasNextPage"]:
+                return result
+            cursor = page.get("endCursor")
+            need(isinstance(cursor, str) and cursor,
+                 "GitHub GraphQL omitted the next review-thread cursor")
+
     def tree(self, sha, source_repo=None):
         root = self.repo_root(source_repo)
         response = self.get_from(root, f"/git/trees/{sha}?recursive=1")
@@ -1254,6 +1356,9 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
     App declaration, it is read again after all shard checks, then the
     candidate verdict is re-read. These independent GitHub resources are not
     atomic; each snapshot is bounded by surrounding identity/activity reads.
+    Review threads are re-read after the last review-history and
+    service-check reads — for the candidate and every counted shard — so a
+    thread reopened during those requests cannot survive a stale PASS.
     The candidate PR is the final remote read immediately before PASS.
     """
     for shard in shard_review_items or []:
@@ -1270,11 +1375,18 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
              and (current_head.get("repo") or {}).get("full_name") == shard["head_repo"],
              f"shard PR #{shard_number} head changed while verifying coverage")
         final_shard_reviews = client.reviews(shard_number)
+        require_zero_findings_on_reviews(
+            final_shard_reviews, shard["head_sha"], BOT,
+            f"final review shard PR #{shard_number}")
+        require_zero_findings_in_unresolved_threads(
+            client.review_threads(shard_number),
+            f"final review shard PR #{shard_number}")
         final_shard_review = exact_review(
             final_shard_reviews, shard["review_id"], shard["head_sha"], BOT, GOOD_STATES)
         final_newest_shard = latest_review(final_shard_reviews, shard["head_sha"], BOT)
         need(final_newest_shard is not None
-             and final_newest_shard.get("id") == final_shard_review["id"],
+             and final_newest_shard.get("id") == final_shard_review["id"]
+             and final_newest_shard.get("state") == "APPROVED",
              f"shard PR #{shard_number} review is no longer the latest accepted review")
         need(
             candidate_review_snapshot(final_shard_reviews, shard["head_sha"], BOT)
@@ -1340,6 +1452,9 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             # shard SHA before taking the final formal review-history snapshot.
             verify_coderabbit_check_on_head(client, shard["head_sha"])
             post_comment_shard_reviews = client.reviews(shard_number)
+            require_zero_findings_on_reviews(
+                post_comment_shard_reviews, shard["head_sha"], BOT,
+                f"post-comment review shard PR #{shard_number}")
             post_comment_shard_review = exact_review(
                 post_comment_shard_reviews,
                 shard["review_id"],
@@ -1350,7 +1465,8 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             post_comment_latest_shard = latest_review(
                 post_comment_shard_reviews, shard["head_sha"], BOT)
             need(post_comment_latest_shard is not None
-                 and post_comment_latest_shard.get("id") == post_comment_shard_review["id"],
+                 and post_comment_latest_shard.get("id") == post_comment_shard_review["id"]
+                 and post_comment_latest_shard.get("state") == "APPROVED",
                  f"shard PR #{shard_number} review is no longer the latest accepted review after its CodeRabbit App declaration was read")
             need(
                 candidate_review_snapshot(
@@ -1385,11 +1501,15 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             # review history AFTER it so a dismissal or superseding verdict
             # during the comment/editor lookup cannot retain stale shard approval.
             final_app_reviews = client.reviews(shard_number)
+            require_zero_findings_on_reviews(
+                final_app_reviews, shard["head_sha"], BOT,
+                f"final App review shard PR #{shard_number}")
             final_app_review = exact_review(
                 final_app_reviews, shard["review_id"], shard["head_sha"], BOT, GOOD_STATES)
             final_app_latest = latest_review(final_app_reviews, shard["head_sha"], BOT)
             need(final_app_latest is not None
-                 and final_app_latest.get("id") == final_app_review["id"],
+                 and final_app_latest.get("id") == final_app_review["id"]
+                 and final_app_latest.get("state") == "APPROVED",
                  f"shard PR #{shard_number} review is no longer the latest accepted review after final CodeRabbit App declaration read")
             need(
                 candidate_review_snapshot(final_app_reviews, shard["head_sha"], BOT)
@@ -1414,6 +1534,14 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
                 client, shard["head_sha"], final_app_shard)
             need(final_app_push == shard_app_declaration["head_pushed_at"],
                  f"shard PR #{shard_number} branch activity changed after final shard review-history read")
+
+        # Threads were first read before this loop's review-history,
+        # App-declaration, and service-check reads. A CodeRabbit thread can
+        # be reopened during any of those requests, so re-read the shard's
+        # thread store after the last of them before counting its review.
+        require_zero_findings_in_unresolved_threads(
+            client.review_threads(shard_number),
+            f"final review shard PR #{shard_number}")
 
     current = client.pull(number)
     need(current.get("state") == "open",
@@ -1452,12 +1580,16 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         )
 
     final_reviews = client.reviews(number)
+    require_zero_findings_on_reviews(
+        final_reviews, candidate["head"]["sha"], BOT, f"final candidate PR #{number}")
+    require_zero_findings_in_unresolved_threads(
+        client.review_threads(number), f"final candidate PR #{number}")
     final_latest = latest_review(final_reviews, candidate["head"]["sha"], BOT)
     if require_head_review:
-        need(final_latest is not None and final_latest.get("state") in GOOD_STATES,
+        need(final_latest is not None and final_latest.get("state") == "APPROVED",
              "the latest CodeRabbit review changed or is no longer acceptable while verifying candidate coverage; re-run this gate")
     else:
-        need(final_latest is None or final_latest.get("state") in GOOD_STATES,
+        need(final_latest is None or final_latest.get("state") == "APPROVED",
              "a blocking CodeRabbit verdict arrived while verifying candidate coverage; re-run this gate")
     need(
         candidate_review_snapshot(final_reviews, candidate["head"]["sha"], BOT)
@@ -1524,12 +1656,15 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
              f"shard PR #{shard_number} branch activity changed after final shard review-history verification; re-run this gate")
 
         final_shard_reviews = client.reviews(shard_number)
+        require_zero_findings_on_reviews(
+            final_shard_reviews, shard["head_sha"], BOT, "zero-findings review snapshot")
         final_shard_review = exact_review(
             final_shard_reviews, shard["review_id"], shard["head_sha"], BOT, GOOD_STATES)
         final_shard_latest = latest_review(
             final_shard_reviews, shard["head_sha"], BOT)
         need(final_shard_latest is not None
-             and final_shard_latest.get("id") == final_shard_review["id"],
+             and final_shard_latest.get("id") == final_shard_review["id"]
+             and final_shard_latest.get("state") == "APPROVED",
              f"shard PR #{shard_number} review is no longer the latest accepted review after final branch activity verification")
         need(
             candidate_review_snapshot(final_shard_reviews, shard["head_sha"], BOT)
@@ -1549,13 +1684,16 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         # the later read. The service check cannot replace that verdict.
         verify_coderabbit_check_on_head(client, shard["head_sha"])
         post_check_shard_reviews = client.reviews(shard_number)
+        require_zero_findings_on_reviews(
+            post_check_shard_reviews, shard["head_sha"], BOT, "zero-findings review snapshot")
         post_check_shard_review = exact_review(
             post_check_shard_reviews, shard["review_id"], shard["head_sha"],
             BOT, GOOD_STATES)
         post_check_shard_latest = latest_review(
             post_check_shard_reviews, shard["head_sha"], BOT)
         need(post_check_shard_latest is not None
-             and post_check_shard_latest.get("id") == post_check_shard_review["id"],
+             and post_check_shard_latest.get("id") == post_check_shard_review["id"]
+             and post_check_shard_latest.get("state") == "APPROVED",
              f"shard PR #{shard_number} review is no longer the latest accepted review after the final CodeRabbit service check")
         need(
             candidate_review_snapshot(
@@ -1567,6 +1705,12 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             client, shard["head_sha"], final_shard)
         need(post_check_shard_push == declaration["head_pushed_at"],
              f"shard PR #{shard_number} branch activity changed during the final CodeRabbit service-check read")
+        # The service-check and review-history reads above can overlap a
+        # reopened CodeRabbit thread on this shard; re-read its thread store
+        # after the last of them.
+        require_zero_findings_in_unresolved_threads(
+            client.review_threads(shard_number),
+            f"final review shard PR #{shard_number}")
 
     # The shard loop above is the last independent review-shard read. When
     # the candidate itself uses an App comment, re-read that declaration only
@@ -1580,15 +1724,17 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
     if app_declaration is not None:
         verify_coderabbit_check_on_head(client, candidate["head"]["sha"])
         post_shard_candidate_reviews = client.reviews(number)
+        require_zero_findings_on_reviews(
+            post_shard_candidate_reviews, candidate["head"]["sha"], BOT, "zero-findings review snapshot")
         post_shard_candidate_latest = latest_review(
             post_shard_candidate_reviews, candidate["head"]["sha"], BOT)
         if require_head_review:
             need(post_shard_candidate_latest is not None
-                 and post_shard_candidate_latest.get("state") in GOOD_STATES,
+                 and post_shard_candidate_latest.get("state") == "APPROVED",
                  "latest CodeRabbit review changed after the final App declaration read or final shard verification; re-run this gate")
         else:
             need(post_shard_candidate_latest is None
-                 or post_shard_candidate_latest.get("state") in GOOD_STATES,
+                 or post_shard_candidate_latest.get("state") == "APPROVED",
                  "a blocking CodeRabbit verdict arrived after final shard verification; re-run this gate")
         need(
             candidate_review_snapshot(
@@ -1624,8 +1770,12 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         # This is a point-in-time ordering, not an atomic lock over GitHub's
         # independently mutable reviews, comments, and branch activity.
         post_evidence_reviews = client.reviews(number)
+        require_zero_findings_on_reviews(
+            post_evidence_reviews, candidate["head"]["sha"], BOT, "zero-findings review snapshot")
     elif has_app_backed_shards:
         post_evidence_reviews = client.reviews(number)
+        require_zero_findings_on_reviews(
+            post_evidence_reviews, candidate["head"]["sha"], BOT, "zero-findings review snapshot")
     else:
         post_evidence_reviews = final_reviews
 
@@ -1633,11 +1783,11 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         post_evidence_reviews, candidate["head"]["sha"], BOT)
     if require_head_review:
         need(post_evidence_latest is not None
-             and post_evidence_latest.get("state") in GOOD_STATES,
+             and post_evidence_latest.get("state") == "APPROVED",
              "the latest CodeRabbit review changed after the final App declaration read or final shard verification; re-run this gate")
     else:
         need(post_evidence_latest is None
-             or post_evidence_latest.get("state") in GOOD_STATES,
+             or post_evidence_latest.get("state") == "APPROVED",
              "a blocking CodeRabbit verdict arrived after the final App declaration read or final shard verification; re-run this gate")
     need(
         candidate_review_snapshot(
@@ -1677,15 +1827,17 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(final_candidate_push == app_declaration["head_pushed_at"],
              "candidate branch push activity changed after the final App declaration read; re-run this gate")
         final_candidate_reviews = client.reviews(number)
+        require_zero_findings_on_reviews(
+            final_candidate_reviews, candidate["head"]["sha"], BOT, "zero-findings review snapshot")
         final_candidate_latest = latest_review(
             final_candidate_reviews, candidate["head"]["sha"], BOT)
         if require_head_review:
             need(final_candidate_latest is not None
-                 and final_candidate_latest.get("state") in GOOD_STATES,
+                 and final_candidate_latest.get("state") == "APPROVED",
                  "latest CodeRabbit review changed during the final App declaration read; re-run this gate")
         else:
             need(final_candidate_latest is None
-                 or final_candidate_latest.get("state") in GOOD_STATES,
+                 or final_candidate_latest.get("state") == "APPROVED",
                  "a blocking CodeRabbit review arrived during the final App declaration read; re-run this gate")
         need(
             candidate_review_snapshot(
@@ -1724,15 +1876,18 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         # check. Re-read reviews AFTER the last CodeRabbit check so a blocking
         # review arriving during that request cannot leave a stale PASS.
         post_check_reviews = client.reviews(number)
+        require_zero_findings_on_reviews(
+            post_check_reviews, candidate["head"]["sha"], BOT,
+            f"post-check candidate PR #{number}")
         post_check_latest = latest_review(
             post_check_reviews, candidate["head"]["sha"], BOT)
         if require_head_review:
             need(post_check_latest is not None
-                 and post_check_latest.get("state") in GOOD_STATES,
+                 and post_check_latest.get("state") == "APPROVED",
                  "latest CodeRabbit review changed during the final service-check read; re-run this gate")
         else:
             need(post_check_latest is None
-                 or post_check_latest.get("state") in GOOD_STATES,
+                 or post_check_latest.get("state") == "APPROVED",
                  "a blocking CodeRabbit review arrived during the final service-check read; re-run this gate")
         need(
             candidate_review_snapshot(
@@ -1768,6 +1923,14 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         need(item["evidenceUrl"] == review.get("html_url") and bool(review.get("html_url")),
              "manual review evidence URL does not identify the recorded review")
 
+    # Threads were first read before the review-history, App-declaration, and
+    # service-check reads above. A CodeRabbit thread can be reopened or added
+    # during any of those requests, so re-read the candidate's thread store
+    # now — after the last review/service read — while the candidate identity
+    # read stays the final remote request before PASS.
+    require_zero_findings_in_unresolved_threads(
+        client.review_threads(number), f"final candidate PR #{number}")
+
     # This is deliberately the final remote request before PASS.
     final_pull = client.pull(number)
     need(final_pull.get("state") == "open",
@@ -1781,6 +1944,109 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
          and (final_head.get("repo") or {}).get("full_name")
              == (candidate.get("head", {}).get("repo") or {}).get("full_name"),
          "candidate PR head changed after the final review-history read; re-run this gate")
+
+def has_actionable_findings(body):
+    """Return whether CodeRabbit's current-head review payload contains findings.
+
+    CodeRabbit publishes substantive findings in its review body or in its
+    authenticated App issue comment. The current review format marks those
+    sections with actionable-findings-layout / cr-comment markers and
+    severity badges. A clean file-processing declaration or analysis-only
+    comment does not contain these markers.
+    """
+    body = body or ""
+    if not body.strip():
+        return False
+
+    markers = (
+        "actionable-findings-layout:v1",
+        "cr-comment:v1:",
+        "actionable-architecture-row:start",
+        "severity:critical",
+        "severity:major",
+        "severity:minor",
+        "severity:trivial",
+    )
+    if any(marker in body.lower() for marker in markers):
+        return True
+
+    if re.search(
+        r"""<img\b[^>]*\balt=["'](?:critical|major|minor|nitpick|trivial|additional comments)["']""",
+        body,
+        re.I,
+    ):
+        return True
+
+    if re.search(
+        r"""(?im)^\s*#{2,5}\s*(?:Actionable comments|Review comments|Architecture Findings|Inline Comments)\b""",
+        body,
+    ):
+        return True
+
+    # Real provider output (measured: #822 review 5860914051, #841 review
+    # 5916782542, #821 review 5856959031, #826 review 5899122453, #816
+    # review 5836875126): a standalone bold count line that carries NO
+    # other marker in the body. A review in this shape — a COMMENTED body
+    # whose findings are all inline — would otherwise read as clean, so a
+    # later empty approval on the same head could pass it through. Block
+    # on any positive count; zero stays clean. Whitespace stays INSIDE the
+    # line ([ \t], never \s*) — line-crossing classes made every line-start
+    # attempt rescan all following blank lines (measured round 5: 1.71s at
+    # 1000 blank lines, 13.61s at 2000) — and the optional \r keeps CRLF
+    # bodies detected.
+    if re.search(
+        r"""(?im)^[ \t]*\*{0,2}[ \t]*Actionable comments posted:[ \t]*[1-9]\d*[ \t]*\*{0,2}[ \t]*\r?$""",
+        body,
+    ):
+        return True
+
+    if re.search(r"(?is)Pre-merge checks.{0,2000}\b(?:failed|warning)\b", body):
+        return True
+
+    return False
+
+
+def require_zero_findings(body, source):
+    """Fail closed when the current CodeRabbit review contains any finding."""
+    if has_actionable_findings(body):
+        raise GateError(
+            f"CodeRabbit reported review findings in {source}; "
+            "the zero-findings merge policy blocks this PR"
+        )
+
+
+def require_zero_findings_on_reviews(reviews, head_sha, login, source):
+    """Reject findings in every formal CodeRabbit review attached to this head."""
+    for review in reviews:
+        if ((review.get("user") or {}).get("login") == login
+                and review.get("commit_id") == head_sha
+                and review.get("state") != "PENDING"):
+            require_zero_findings(
+                review.get("body", ""),
+                f"{source} review {review.get('id')} on head {head_sha[:10]}",
+            )
+
+
+def require_zero_findings_in_unresolved_threads(threads, source):
+    """Reject unresolved inline findings authored by CodeRabbit.
+
+    Threads are read through GraphQL, where a GitHub App bot's login carries
+    no ``[bot]`` suffix — REST reports "coderabbitai[bot]" for the same
+    account while GraphQL reports "coderabbitai". The author comparison must
+    accept both spellings, or every unresolved-thread check silently passes.
+    """
+    for thread in threads:
+        if thread.get("isResolved") is True:
+            continue
+        for comment in thread.get("comments", []):
+            author = (comment.get("author") or {}).get("login")
+            if author is not None and author.removesuffix("[bot]") == BOT.removesuffix("[bot]"):
+                raise GateError(
+                    f"unresolved CodeRabbit inline comment in {source} "
+                    f"(thread {thread.get('id')}, comment {comment.get('id')}); "
+                    "the zero-findings merge policy blocks this PR"
+                )
+
 
 def declares_processed_files(body):
     """Detect real selected-file summary headings, including malformed ones.
@@ -2361,6 +2627,10 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
          f"{newest_effective}; coverage cannot order them — fresh evidence required")
     _, comment, block = candidates[-1]
     selected_range, section_end, _scan_text = block
+    require_zero_findings(
+        (comment.get("body") or "")[selected_range.start():section_end],
+        f"CodeRabbit App review comment {comment.get('id')}",
+    )
     # Stage 2 — the fail-closed checks run only on the ONE newest surviving
     # candidate: the derived-baseline start check (raises on mismatch, never
     # falling back to an older comment) and the actual file-list parse.
@@ -2556,6 +2826,10 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     _, candidate_expanded, candidate_by_name = fileset(candidate_records)
     need(candidate_expanded == set(candidate_changes), "candidate PR file list differs from complete Git-tree diff")
     candidate_reviews = client.reviews(number)
+    require_zero_findings_on_reviews(
+        candidate_reviews, head_sha, BOT, f"candidate PR #{number}")
+    require_zero_findings_in_unresolved_threads(
+        client.review_threads(number), f"candidate PR #{number}")
     newest = latest_review(candidate_reviews, head_sha, BOT)
     direct = set()
     app_declaration = None
@@ -2578,12 +2852,17 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         # here). The declaring pair measured live on #819/#820/#831 stays
         # accepted: a newest APPROVED state — even an empty-bodied one — is
         # a good state over a full declaration.
-        need(newest.get("state") in GOOD_STATES,
+        need(newest.get("state") == "APPROVED",
              f"latest CodeRabbit review on head {head_sha} is {newest.get('state')}; "
-             "coverage requires a good verdict")
+             "the zero-findings policy requires an APPROVED verdict")
         review, declaration = declaring_review(
             candidate_reviews, head_sha, BOT, GOOD_STATES, with_skipped=True)
         declaration_source = "review body"
+        if review is not None:
+            require_zero_findings(
+                review.get("body", ""),
+                f"CodeRabbit direct review {review.get('id')} on head {head_sha[:10]}",
+            )
         if review is None:
             # Provider drift fallback (measured 2026-12-12 on #867/#860, see
             # declaring_bot_comment): the newest provider shape posts the
@@ -2692,13 +2971,24 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
              f"shard PR #{number_for_shard} must use exact candidate base {base_sha}")
         need(shard.get("role") == "review", "reviewShards entries must declare role='review'")
         reviews = client.reviews(number_for_shard)
+        require_zero_findings_on_reviews(
+            reviews, shard_head, BOT, f"review shard PR #{number_for_shard}")
+        require_zero_findings_in_unresolved_threads(
+            client.review_threads(number_for_shard),
+            f"review shard PR #{number_for_shard}")
         r = exact_review(reviews, shard["reviewId"], shard_head, BOT, GOOD_STATES)
         newest_shard = latest_review(reviews, shard_head, BOT)
-        need(newest_shard and newest_shard["id"] == r["id"], f"shard PR #{number_for_shard} review is stale")
+        need(newest_shard and newest_shard["id"] == r["id"]
+             and newest_shard.get("state") == "APPROVED",
+             f"shard PR #{number_for_shard} latest CodeRabbit review is not APPROVED")
         shard_merge_base = client.merge_base(base_sha, shard_head, shard_head_repo)
 
         shard_app_declaration = None
         if declares_processed_files(r.get("body", "")):
+            require_zero_findings(
+                r.get("body", ""),
+                f"CodeRabbit direct review {r.get('id')} on shard PR #{number_for_shard}",
+            )
             selected_files, skipped_files = processed_files(
                 r.get("body", ""), with_skipped=True)
         else:
@@ -2845,12 +3135,14 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     # The latest candidate review snapshot follows the final branch-activity
     # read, so verdicts and manual approvals cannot be stale across that read.
     post_check_reviews = client.reviews(number)
+    require_zero_findings_on_reviews(
+        post_check_reviews, candidate["head"]["sha"], BOT, "zero-findings review snapshot")
     post_check_latest = latest_review(post_check_reviews, candidate["head"]["sha"], BOT)
     if len(candidate_by_name) <= MAX_FILES:
-        need(post_check_latest is not None and post_check_latest.get("state") in GOOD_STATES,
+        need(post_check_latest is not None and post_check_latest.get("state") == "APPROVED",
              "latest CodeRabbit review changed during final alternative-check verification; re-run this gate")
     else:
-        need(post_check_latest is None or post_check_latest.get("state") in GOOD_STATES,
+        need(post_check_latest is None or post_check_latest.get("state") == "APPROVED",
              "a blocking CodeRabbit review arrived during final alternative-check verification; re-run this gate")
     need(
         candidate_review_snapshot(post_check_reviews, candidate["head"]["sha"], BOT)
@@ -2887,15 +3179,17 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         need(post_app_push == app_declaration["head_pushed_at"],
              "candidate branch push activity changed after final App declaration read; re-run this gate")
         final_candidate_reviews = client.reviews(number)
+        require_zero_findings_on_reviews(
+            final_candidate_reviews, candidate["head"]["sha"], BOT, "zero-findings review snapshot")
         final_candidate_latest = latest_review(
             final_candidate_reviews, candidate["head"]["sha"], BOT)
         if len(candidate_by_name) <= MAX_FILES:
             need(final_candidate_latest is not None
-                 and final_candidate_latest.get("state") in GOOD_STATES,
+                 and final_candidate_latest.get("state") == "APPROVED",
                  "latest CodeRabbit review changed during final App declaration read; re-run this gate")
         else:
             need(final_candidate_latest is None
-                 or final_candidate_latest.get("state") in GOOD_STATES,
+                 or final_candidate_latest.get("state") == "APPROVED",
                  "a blocking CodeRabbit review arrived during final App declaration read; re-run this gate")
         need(
             candidate_review_snapshot(
@@ -2908,6 +3202,13 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     # Revalidate manual-review alternatives against the last review snapshot.
     for item in counted_manual_reviews:
         verify_alternative(item, candidate, final_candidate_reviews, client, alternative_config)
+
+    # The final review-history, service-check, and App-declaration reads
+    # above can overlap a reopened CodeRabbit thread on the candidate.
+    # Re-read the thread store after the last of them, keeping the candidate
+    # identity read as the final remote request before PASS.
+    require_zero_findings_in_unresolved_threads(
+        client.review_threads(number), f"final candidate PR #{number}")
 
     # Final candidate identity read follows the last mutable evidence read.
     final_candidate = client.pull(number)

@@ -840,6 +840,8 @@ class HeadPushLookupTests(unittest.TestCase):
 
     def test_activity_api_errors_are_not_collapsed_into_missing_declaration(self):
         class Client:
+            def review_threads(self, number):
+                return []
             def branch_push_time(self, branch, head_sha, source_repo=None):
                 raise gate.GitHubAPIError(
                     "/activity?ref=refs/heads/review-candidate",
@@ -855,6 +857,8 @@ class HeadPushLookupTests(unittest.TestCase):
 
     def test_activity_lookup_must_return_a_server_timestamp(self):
         class Client:
+            def review_threads(self, number):
+                return []
             def branch_push_time(self, branch, head_sha, source_repo=None):
                 return None
 
@@ -1494,6 +1498,8 @@ class BranchPushActivityTests(unittest.TestCase):
 
 class ExpectedReviewRangeStartTests(unittest.TestCase):
     class Client:
+        def review_threads(self, number):
+            return []
         def __init__(self, merge_bases, missing_commits=None):
             self.merge_bases = merge_bases
             self.missing_commits = set(missing_commits or ())
@@ -1875,6 +1881,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         final = [self.bot_review(), self.manual_review("DISMISSED")]
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 return candidate
 
@@ -1896,6 +1904,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         self_review = self.bot_review()
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return candidate if calls.count(("pull", number)) == 1 else moved
@@ -1916,7 +1926,7 @@ class FinalCandidateStateTests(unittest.TestCase):
         bot_review = self.bot_review()
         shard_review = {
             "id": 17, "user": {"login": gate.BOT}, "commit_id": "shard-A",
-            "state": "COMMENTED", "submitted_at": "2026-12-12T17:50:00Z",
+            "state": "APPROVED", "submitted_at": "2026-12-12T17:50:00Z",
             "body": shard_review_body(["src/A.java"]),
         }
         shard_pull = {
@@ -1936,6 +1946,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         calls = []
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
@@ -1949,6 +1961,154 @@ class FinalCandidateStateTests(unittest.TestCase):
         self.assertEqual(calls, [
             ("pull", 51), ("reviews", 51), ("pull", 50), ("reviews", 50),
             ("pull", 50)])
+
+    def test_shard_thread_reopened_during_final_verification_is_rejected(self):
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        shard_review = {
+            "id": 17, "user": {"login": gate.BOT}, "commit_id": "shard-A",
+            "state": "APPROVED", "submitted_at": "2026-12-12T17:50:00Z",
+            "body": shard_review_body(["src/A.java"]),
+        }
+        shard_pull = {
+            "state": "open",
+            "base": {"ref": "main", "sha": "base-A"},
+            "head": {"sha": "shard-A", "ref": "review-shard",
+                     "repo": {"full_name": "example/repo"}},
+        }
+        item = {
+            "pr_number": 51, "head_sha": "shard-A", "head_ref": "review-shard",
+            "head_repo": "example/repo", "base_sha": "base-A", "base_ref": "main",
+            "review_id": 17,
+            "review_snapshot": gate.candidate_review_snapshot(
+                [shard_review], "shard-A", gate.BOT),
+            "selected_files": ["src/A.java"],
+        }
+        reopened_thread = [{
+            "id": "thread-1",
+            "isResolved": False,
+            "comments": [{
+                "author": {"login": "coderabbitai"},
+                "body": "Reopened during the late verification requests",
+            }],
+        }]
+        thread_reads = []
+
+        class Client:
+            def review_threads(self, number):
+                thread_reads.append(number)
+                # The first read (before the shard's review-history reads)
+                # observes a clean store; the re-read after them observes a
+                # CodeRabbit thread reopened during those requests.
+                return reopened_thread if len(thread_reads) > 1 else []
+
+            def pull(self, number):
+                return shard_pull if number == 51 else candidate
+
+            def reviews(self, number):
+                return [shard_review] if number == 51 else [bot_review]
+
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "unresolved CodeRabbit inline comment in final review shard PR #51"):
+            gate.verify_final_candidate_state(
+                Client(), 50, candidate, [bot_review], True,
+                shard_review_items=[item])
+        self.assertEqual(thread_reads, [51, 51])
+
+    def test_candidate_thread_reopened_during_final_verification_is_rejected(self):
+        candidate = self.candidate()
+        self_review = self.bot_review()
+        reopened_thread = [{
+            "id": "thread-1",
+            "isResolved": False,
+            "comments": [{
+                "author": {"login": "coderabbitai"},
+                "body": "Reopened during the late verification requests",
+            }],
+        }]
+        thread_reads = []
+
+        class Client:
+            def review_threads(self, number):
+                thread_reads.append(number)
+                # The first read (before the final review-history reads)
+                # observes a clean store; the re-read after them observes a
+                # CodeRabbit thread reopened during those requests.
+                return reopened_thread if len(thread_reads) > 1 else []
+
+            def pull(self, number):
+                return candidate
+
+            def reviews(self, number):
+                return [self_review]
+
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "unresolved CodeRabbit inline comment in final candidate PR #50"):
+            gate.verify_final_candidate_state(
+                Client(), 50, candidate, [self_review], True)
+        self.assertEqual(thread_reads, [50, 50])
+
+    def test_app_shard_thread_reopened_during_the_final_service_check_is_rejected(self):
+        # Round 4 (the loop-2 coverage gap): an App-declaration shard
+        # re-reads its thread store at the end of the SECOND verification
+        # loop — the one whose last requests are the late CodeRabbit
+        # service check and the review-history read after it. A thread
+        # reopened while that late service check is in flight must fail
+        # the gate; the first loop's earlier re-read runs before the
+        # service check and cannot see it.
+        (candidate, candidate_review, shard_review, shard_pull,
+         app_declaration, comment, shard_item) = self.shard_app_state()
+        checks_reads = 0
+        reopened_thread = [{
+            "id": "thread-late",
+            "isResolved": False,
+            "comments": [{
+                "author": {"login": "coderabbitai"},
+                "body": "Reopened during the final service-check read",
+            }],
+        }]
+
+        class Client:
+            def review_threads(self, number):
+                # Reopen only once the SECOND service-check request is in
+                # flight; every earlier read observes a clean store.
+                return reopened_thread if checks_reads >= 2 and number == 51 else []
+
+            def pull(self, number):
+                return shard_pull if number == 51 else candidate
+
+            def issue_comments(self, number):
+                return [comment]
+
+            def checks(self, head_sha, source_repo=None):
+                nonlocal checks_reads
+                checks_reads += 1
+                return [{
+                    "id": 12, "name": "CodeRabbit", "head_sha": head_sha,
+                    "status": "completed", "conclusion": "success",
+                    "started_at": "2026-12-12T18:40:00Z",
+                    "app": {"slug": "coderabbitai"},
+                }]
+
+            def reviews(self, number):
+                return [shard_review] if number == 51 else [candidate_review]
+
+            def branch_push_time(self, branch, head_sha, source_repo=None):
+                return app_declaration["head_pushed_at"]
+
+        def read_declaration(*args, **kwargs):
+            return comment, (["src/A.java"], set())
+
+        with patch.object(gate, "declaring_bot_comment", side_effect=read_declaration):
+            with self.assertRaisesRegex(
+                    gate.GateError,
+                    "unresolved CodeRabbit inline comment in final review shard PR #51"):
+                gate.verify_final_candidate_state(
+                    Client(), 50, candidate, [candidate_review], True,
+                    shard_review_items=[shard_item])
+        self.assertGreaterEqual(checks_reads, 2)
 
     def test_manifest_rejects_a_shard_review_changed_after_coverage_read(self):
         candidate = self.candidate()
@@ -1977,6 +2137,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         }
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 return shard_pull if number == 51 else candidate
 
@@ -1992,7 +2154,7 @@ class FinalCandidateStateTests(unittest.TestCase):
         candidate_review = self.bot_review()
         shard_review = {
             "id": 17, "user": {"login": gate.BOT}, "commit_id": "shard-A",
-            "state": "COMMENTED", "submitted_at": "2026-12-12T17:50:00Z",
+            "state": "APPROVED", "submitted_at": "2026-12-12T17:50:00Z",
             "body": "",
         }
         shard_pull = {
@@ -2032,6 +2194,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         push_reads = 0
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
@@ -2083,6 +2247,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         push_reads = 0
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
@@ -2141,6 +2307,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         push_reads = 0
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
@@ -2190,6 +2358,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         calls = []
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
@@ -2257,6 +2427,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         blocker_visible = False
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
@@ -2331,6 +2503,8 @@ class FinalCandidateStateTests(unittest.TestCase):
             submitted_at="2026-12-12T19:00:00Z", body="late blocker")
 
         class Client:
+            def review_threads(self, number):
+                return []
             candidate_review_reads = 0
 
             def pull(self, number):
@@ -2387,6 +2561,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         activity_read = False
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return candidate
@@ -2448,6 +2624,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         calls = []
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return candidate
@@ -2510,6 +2688,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         calls = []
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return candidate
@@ -2563,6 +2743,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         calls = []
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
@@ -2640,6 +2822,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         candidate_reads = 0
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
@@ -2699,6 +2883,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         calls = []
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
@@ -2755,6 +2941,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         ])
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
@@ -2808,6 +2996,8 @@ class FinalCandidateStateTests(unittest.TestCase):
             submitted_at="2026-12-12T18:30:00Z", body="")
 
         class Client:
+            def review_threads(self, number):
+                return []
             review_reads = 0
 
             def pull(self, number):
@@ -2859,6 +3049,8 @@ class FinalCandidateStateTests(unittest.TestCase):
             submitted_at="2026-12-12T18:50:00Z", body="")
 
         class Client:
+            def review_threads(self, number):
+                return []
             review_reads = 0
 
             def pull(self, number):
@@ -2925,6 +3117,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         }
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return candidate
@@ -2958,6 +3152,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         calls = []
 
         class Client:
+            def review_threads(self, number):
+                return []
             def issue_comments(self, number):
                 calls.append(("issue_comments", number))
                 return [{"id": 77}]
@@ -3000,6 +3196,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         calls = []
 
         class Client:
+            def review_threads(self, number):
+                return []
             def issue_comments(self, number):
                 calls.append(("issue_comments", number))
                 return [comment]
@@ -3045,6 +3243,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         }
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return candidate
@@ -3120,6 +3320,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         }
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return candidate
@@ -3187,6 +3389,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         }
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return candidate
@@ -3247,6 +3451,8 @@ class FinalCandidateStateTests(unittest.TestCase):
         calls = []
 
         class Client:
+            def review_threads(self, number):
+                return []
             def pull(self, number):
                 calls.append(("pull", number))
                 return candidate
@@ -3348,7 +3554,7 @@ class FinalCandidateStateTests(unittest.TestCase):
 class RunClient:
     """In-memory GitHub client for gate.run() integration tests."""
 
-    def __init__(self, pulls=None, files=None, reviews=None, trees=None, manifests=None, merge_bases=None, comments=None, push_times=None, comment_editors=None, missing_commits=None):
+    def __init__(self, pulls=None, files=None, reviews=None, trees=None, manifests=None, merge_bases=None, comments=None, push_times=None, comment_editors=None, missing_commits=None, review_threads=None):
         self._pulls = pulls or {}
         self._files = files or {}
         self._reviews = reviews or {}
@@ -3359,7 +3565,15 @@ class RunClient:
         self._push_times = push_times or {}
         self._comment_editors = comment_editors or {}
         self._missing_commits = set(missing_commits or ())
+        # The zero-findings gate's GraphQL review-thread store, keyed by PR
+        # number — the default (absent key) answers NO threads, matching the
+        # pre-thread-check world the existing integration scenarios describe.
+        self._review_threads = review_threads or {}
         self.calls = []
+
+    def review_threads(self, number):
+        self.calls.append(("review_threads", number))
+        return self._review_threads.get(number, [])
 
     def pull(self, number):
         self.calls.append(("pull", number))
@@ -3495,7 +3709,7 @@ class RunPathTests(ManifestTests):
         }
         self.shard_review = {
             "id": 9, "user": {"login": gate.BOT}, "commit_id": "shard-head-A",
-            "state": "COMMENTED", "submitted_at": "2026-10-31T19:40:00Z",
+            "state": "APPROVED", "submitted_at": "2026-10-31T19:40:00Z",
             "body": shard_review_body(self.PRODUCT),
         }
         self.manifest = {
@@ -3640,6 +3854,37 @@ class RunPathTests(ManifestTests):
         self.assertIn(("issue_comments", 51), client.calls)
         self.assertIn(("comment_editors", ("IC_shard_review_declaration",)), client.calls)
 
+    def test_candidate_thread_reopened_after_the_final_review_reads_fails_closed(self):
+        # A CodeRabbit thread reopened while the gate is already reading the
+        # candidate's final review-history snapshots must still fail the
+        # gate: the thread store is re-read after the last review and
+        # service-check reads, right before the final identity read.
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        reopened_thread = [{
+            "id": "thread-9",
+            "isResolved": False,
+            "comments": [{
+                "author": {"login": "coderabbitai"},
+                "body": "A late finding reopened after the final review reads",
+            }],
+        }]
+        clean_threads = client.review_threads
+
+        def reopening_threads(number):
+            # Reopen only after the candidate's review history has been read
+            # for the last time (the run-tail snapshot): every earlier thread
+            # read observes a clean store, so only the final re-read can
+            # catch this.
+            if number == 50 and client.calls.count(("reviews", 50)) >= 3:
+                return reopened_thread
+            return clean_threads(number)
+
+        client.review_threads = reopening_threads
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "unresolved CodeRabbit inline comment in final candidate PR #50"):
+            self.run_gate(client)
+
     def test_partial_direct_coverage_parses_app_shard_skip_inside_unclosed_outer_fence(self):
         # The head-bound range starts after an unclosed Markdown fence. A
         # later tilde pair surrounds the skipped section; parsing a sliced
@@ -3747,7 +3992,7 @@ class RunPathTests(ManifestTests):
         }
         shard_review = {
             "id": 9, "user": {"login": gate.BOT}, "commit_id": "shard-head-A",
-            "state": "COMMENTED", "submitted_at": "2026-12-12T19:10:00Z",
+            "state": "APPROVED", "submitted_at": "2026-12-12T19:10:00Z",
             "body": shard_review_body(changed),
         }
         manifest = {
@@ -3908,7 +4153,7 @@ class RunPathTests(ManifestTests):
         }
         shard_review = {
             "id": 9, "user": {"login": gate.BOT}, "commit_id": "shard-head-A",
-            "state": "COMMENTED", "submitted_at": "2026-12-12T18:00:00Z",
+            "state": "APPROVED", "submitted_at": "2026-12-12T18:00:00Z",
             "body": shard_review_body(["src/B.java"]),
         }
         comment = {
@@ -4183,7 +4428,7 @@ class RunPathTests(ManifestTests):
             "id": 90,
             "user": {"login": gate.BOT},
             "commit_id": "head-A",
-            "state": "COMMENTED",
+            "state": "APPROVED",
             "submitted_at": "2026-12-12T19:00:00Z",
             "body": shard_review_body([source_path]),
         }
@@ -4333,7 +4578,7 @@ class RunPathTests(ManifestTests):
                           for old, new in zip(old_names, new_names)]
         review = {
             "id": 8, "user": {"login": gate.BOT}, "commit_id": "head-A",
-            "state": "COMMENTED", "submitted_at": "2026-10-31T19:00:00Z",
+            "state": "APPROVED", "submitted_at": "2026-10-31T19:00:00Z",
             "body": shard_review_body(new_names),
         }
         client = self.client(
@@ -4356,7 +4601,7 @@ class RunPathTests(ManifestTests):
         small = ["src/A.java", "src/B.java"]
         candidate_review = {
             "id": 8, "user": {"login": gate.BOT}, "commit_id": "head-A",
-            "state": "COMMENTED", "submitted_at": "2026-10-31T19:00:00Z",
+            "state": "APPROVED", "submitted_at": "2026-10-31T19:00:00Z",
             "body": shard_review_body(small),
         }
         base = {path: (path + "-base", "100644", "blob") for path in small}
@@ -5817,7 +6062,7 @@ class RunPathTests(ManifestTests):
         # its own message (the declaring_review selection would have
         # rejected this review too — the newest-state check names the
         # cause precisely).
-        with self.assertRaisesRegex(gate.GateError, "coverage requires a good verdict"):
+        with self.assertRaisesRegex(gate.GateError, "the zero-findings policy requires an APPROVED verdict"):
             self.run_gate(client)
 
     def test_malformed_declaration_never_falls_back_to_an_older_review(self):
@@ -5832,7 +6077,7 @@ class RunPathTests(ManifestTests):
         # the older (complete) declaration.
         malformed = {
             "id": 10, "user": {"login": gate.BOT}, "commit_id": "head-A",
-            "state": "COMMENTED", "submitted_at": "2026-10-31T19:05:00Z",
+            "state": "APPROVED", "submitted_at": "2026-10-31T19:05:00Z",
             "body": shard_review_body(small).replace("processing: 2", "processing: 3"),
         }
         base = {path: (path + "-base", "100644", "blob") for path in small}
@@ -5866,7 +6111,7 @@ class RunPathTests(ManifestTests):
         }
         unparseable = {
             "id": 11, "user": {"login": gate.BOT}, "commit_id": "head-A",
-            "state": "COMMENTED", "submitted_at": "2026-10-31T19:07:00Z",
+            "state": "APPROVED", "submitted_at": "2026-10-31T19:07:00Z",
             "body": shard_review_body(small).replace("processing: 2", "processing: unknown"),
         }
         base = {path: (path + "-base", "100644", "blob") for path in small}
@@ -5896,7 +6141,7 @@ class RunPathTests(ManifestTests):
         # declaration were used, the gate would wrongly pass.
         newest = {
             "id": 10, "user": {"login": gate.BOT}, "commit_id": "head-A",
-            "state": "COMMENTED", "submitted_at": "2026-10-31T19:05:00Z",
+            "state": "APPROVED", "submitted_at": "2026-10-31T19:05:00Z",
             "body": shard_review_body(small[:1]),
         }
         base = {path: (path + "-base", "100644", "blob") for path in small}
@@ -5952,7 +6197,7 @@ class RunPathTests(ManifestTests):
         )
         with self.assertRaisesRegex(
                 gate.GateError,
-                "coverage requires a good verdict"):
+                "the zero-findings policy requires an APPROVED verdict"):
             self.run_gate(client)
 
     def test_newest_dismissed_rejects_an_older_declaration(self):
@@ -5990,7 +6235,7 @@ class RunPathTests(ManifestTests):
         )
         with self.assertRaisesRegex(
                 gate.GateError,
-                "coverage requires a good verdict"):
+                "the zero-findings policy requires an APPROVED verdict"):
             self.run_gate(client)
 
     def test_submitted_at_tie_resolves_to_the_later_declaration(self):
@@ -6080,7 +6325,7 @@ class RunPathTests(ManifestTests):
         )
         with self.assertRaisesRegex(
                 gate.GateError,
-                "coverage requires a good verdict"):
+                "the zero-findings policy requires an APPROVED verdict"):
             self.run_gate(client)
 
     def test_submitted_at_tie_in_verdict_selector_dismissed_also_blocks(self):
@@ -6122,7 +6367,7 @@ class RunPathTests(ManifestTests):
         )
         with self.assertRaisesRegex(
                 gate.GateError,
-                "coverage requires a good verdict"):
+                "the zero-findings policy requires an APPROVED verdict"):
             self.run_gate(client)
 
 
