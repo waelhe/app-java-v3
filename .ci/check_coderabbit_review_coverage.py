@@ -2090,8 +2090,84 @@ def has_actionable_findings(body):
     return False
 
 
-def require_zero_findings(body, source):
-    """Fail closed when the current CodeRabbit review contains any finding."""
+def has_actionable_findings_pre_masked(masked_body):
+    """Marker detection on ALREADY-MASKED text (the round-window basis).
+
+    The same detector set as has_actionable_findings, minus the masking the
+    caller already applied: the HTML markers (themselves comments — kept
+    visible by the window basis), the count/heading/pre-merge line anchors,
+    and the badge scans on the declaration-blanked basis the window already
+    carries. No fence or comment masking is re-derived from the slice.
+    """
+    body = masked_body or ""
+    if not body.strip():
+        return False
+    markers = (
+        "actionable-findings-layout:v1",
+        "cr-comment:v1:",
+        "actionable-architecture-row:start",
+        "severity:critical",
+        "severity:major",
+        "severity:minor",
+        "severity:trivial",
+    )
+    # The window basis keeps HTML comments visible; a marker comment inside
+    # a fenced example was already hidden by the caller's fence masking, so
+    # a visible "<!-- marker" here is a REAL marker.
+    if any(f"<!-- {marker}" in body.lower() for marker in markers):
+        return True
+    if re.search(
+        r"""<img\b[^>]*\balt=["'](?:critical|major|minor|nitpick|trivial|additional comments)["']""",
+        body, re.I,
+    ):
+        return True
+    if re.search(
+        r"""!\[[^\]]*\]\([^)\s]*(?:critical|major|minor|nitpick|trivial)[^)\s]*\)"""
+        r"""|<img\b[^>]*src=["'][^"']*(?:critical|major|minor|nitpick|trivial)""",
+        body,
+    ):
+        return True
+    if re.search(
+        r"""(?im)^[ \t]*\*{0,2}[ \t]*Actionable comments posted:[ \t]*[1-9]\d*[ \t]*\*{0,2}[ \t]*\r?$""",
+        body,
+    ):
+        return True
+    if re.search(
+        r"""(?im)^[ \t]*#{2,5}[ \t]*(?:Actionable comments|Review comments|Architecture Findings|Inline Comments)\b""",
+        body,
+    ):
+        return True
+    if re.search(
+        r"""(?im)^[ \t]*\*{0,2}[ \t]*Pre-merge checks:[ \t]*[1-9]\d*[ \t]+failed\b""",
+        body,
+    ):
+        return True
+    if re.search(
+        r"""!\[[^\]]*\]\([^)\s]*pre-merge-checks-warning\.svg[^)]*\)"""
+        r"""|<img\b[^>]*src=["'][^"']*pre-merge-checks-warning\.svg""",
+        body,
+    ):
+        return True
+    return False
+
+
+def require_zero_findings(body, source, pre_masked=False):
+    """Fail closed when the current CodeRabbit review contains any finding.
+
+    ``pre_masked`` marks text whose Markdown masking (fences, HTML comments,
+    inline spans) was already applied by the caller — a round window sliced
+    from a fully masked comment. Re-deriving fence context from a slice can
+    misread a fence that opened before the window (its closer then reads as
+    a fresh opener and masks the REST of the window, hiding real markers);
+    the pre-masked path detects markers directly on the given text.
+    """
+    if pre_masked:
+        if has_actionable_findings_pre_masked(body):
+            raise GateError(
+                f"CodeRabbit reported review findings in {source}; "
+                "the zero-findings merge policy blocks this PR"
+            )
+        return
     if has_actionable_findings(body):
         raise GateError(
             f"CodeRabbit reported review findings in {source}; "
@@ -2827,6 +2903,7 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
         require_zero_findings(
             window_basis[round_start:section_end],
             f"CodeRabbit App review comment {comment.get('id')}",
+            pre_masked=True,
         )
     except GateError as exc:
         if not older_round_trails:

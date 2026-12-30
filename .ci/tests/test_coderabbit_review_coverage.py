@@ -2097,6 +2097,25 @@ class DeclaringBotCommentRoundScanTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "zero-findings"):
             self.declare(self.comment(body))
 
+    def test_severity_marker_after_a_fence_closer_inside_the_window_is_detected(self):
+        # Round 1 on #894: a fence that opened BEFORE the window and closes
+        # INSIDE it — re-deriving fence context from the window slice read
+        # the CLOSER as a fresh opener and masked the rest of the window,
+        # hiding a real <!-- severity:major --> marker (measured). The
+        # pre-masked window path detects markers without any re-masking.
+        fence_close = "```\n"
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                + self.OLD_RANGE + "\n\n"
+                "<details><summary>Files selected for processing: 1</summary>\n"
+                "<dl><dd>\n* `src/B.java`\n</dd></dl></details>\n"
+                + fence_close
+                + self.RANGE + "\n"
+                "<!-- severity:major -->\n"
+                "A major finding.\n\n"
+                + self.DECL)
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            self.declare(self.comment(body))
+
 
 class FinalCandidateStateTests(unittest.TestCase):
     def candidate(self):
