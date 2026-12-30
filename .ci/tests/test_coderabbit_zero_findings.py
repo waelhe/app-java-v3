@@ -73,8 +73,9 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
 
     def test_pre_merge_warning_badge_still_blocks(self):
         # The measured warning-row shape (round 5 on #883, the description
-        # check): the badge asset pre-merge-checks-warning.svg is the row's
-        # failure state — anchored detection keeps blocking it.
+        # check): the badge asset pre-merge-checks-warning.svg inside its
+        # Markdown image reference is the row's failure state — the
+        # structure-anchored detection keeps blocking it.
         body = ("<details><summary>Pre-merge checks: 1</summary>\n"
                 "<dl><dd>\n"
                 "| Check | Details |\n| :- | :- |\n"
@@ -83,6 +84,16 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
                 "</dd></dl></details>")
         with self.assertRaisesRegex(gate.GateError, "zero-findings"):
             gate.require_zero_findings(body, "test review")
+
+    def test_pre_merge_warning_named_file_path_stays_clean(self):
+        # Round 1 on #888 (badge structure): a reviewed file named
+        # docs/pre-merge-checks-warning.md is not a warning badge — the
+        # badge is matched by its emitted structure (an image reference or
+        # an img source), which a listed file path never carries.
+        body = ("<details><summary>Files selected for processing: 1</summary>\n"
+                "<dl><dd>\n* `docs/pre-merge-checks-warning.md`\n"
+                "</dd></dl></details>")
+        gate.require_zero_findings(body, "test review")
 
     def test_unresolved_inline_finding_blocks(self):
         threads = [{

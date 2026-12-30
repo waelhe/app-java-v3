@@ -2026,7 +2026,16 @@ def has_actionable_findings(body):
         body,
     ):
         return True
-    if "pre-merge-checks-warning" in body:
+    # Round 1 on #888 (badge structure): the warning badge is matched by its
+    # actual emitted structure — a Markdown image reference or an HTML img
+    # whose SOURCE is the badge asset — never as a bare substring of the
+    # body, which read a reviewed file named docs/pre-merge-checks-warning.md
+    # as a warning row.
+    if re.search(
+        r"""!\[[^\]]*\]\([^)\s]*pre-merge-checks-warning\.svg[^)]*\)"""
+        r"""|<img\b[^>]*src=["'][^"']*pre-merge-checks-warning\.svg""",
+        body,
+    ):
         return True
 
     return False
