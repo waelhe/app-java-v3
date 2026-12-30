@@ -1383,6 +1383,15 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             f"final review shard PR #{shard_number}")
         final_shard_review = exact_review(
             final_shard_reviews, shard["review_id"], shard["head_sha"], BOT, GOOD_STATES)
+        # Round 1 on #891 (eligibility): revalidate the recorded review when
+        # its declaration lives in the review BODY — same declaring_review
+        # rules as the initial loop. App-comment declarations are
+        # revalidated by their own comment path below.
+        if declares_processed_files(final_shard_review.get("body", "")):
+            final_eligible, _ = declaring_review(
+                final_shard_reviews, shard["head_sha"], BOT, GOOD_STATES, with_skipped=True)
+            need(final_eligible is not None and final_eligible.get("id") == final_shard_review["id"],
+                 f"shard PR #{shard_number} recorded review {shard['review_id']} is no longer the eligible coverage declaration on this head")
         # Round 1 on #890 (separation): same rule as the initial shard loop —
         # the newest review must be an APPROVED, but the coverage
         # declaration review and the newest approval may differ.
@@ -2062,15 +2071,16 @@ def has_actionable_findings(body):
         scan_text,
     ):
         return True
-    # Round 1 on #888 (badge structure): the warning badge is matched by its
-    # actual emitted structure — a Markdown image reference or an HTML img
-    # whose SOURCE is the badge asset — never as a bare substring of the
-    # body, which read a reviewed file named docs/pre-merge-checks-warning.md
-    # as a warning row.
+    # Round 1 on #888 + #891 (badge structure): the warning badge is matched
+    # by its actual emitted structure — a Markdown image reference or an
+    # HTML img whose SOURCE is the badge asset — on the same masked,
+    # declaration-blanked basis as the other badge checks (a fenced example
+    # or a reviewed file named docs/pre-merge-checks-warning.md reads as
+    # neither).
     if re.search(
         r"""!\[[^\]]*\]\([^)\s]*pre-merge-checks-warning\.svg[^)]*\)"""
         r"""|<img\b[^>]*src=["'][^"']*pre-merge-checks-warning\.svg""",
-        body,
+        badge_text,
     ):
         return True
 
@@ -3143,6 +3153,24 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             client.review_threads(number_for_shard),
             f"review shard PR #{number_for_shard}")
         r = exact_review(reviews, shard["reviewId"], shard_head, BOT, GOOD_STATES)
+        # Round 1 on #891 (eligibility): the manifest's reviewId alone is not
+        # authority — the declaration it names must still be the shard's
+        # LIVE eligible declaration under declaring_review's own rules (the
+        # newest declaration on this head, strictly after any blocking
+        # review). A stale manifest entry naming an older declaration must
+        # not count; a valid COMMENTED declaration followed by an
+        # empty APPROVED (the measured request_changes_workflow pair)
+        # stays eligible.
+        if declares_processed_files(r.get("body", "")):
+            # Round 1 on #891 (eligibility): when the declaration lives in the
+            # review BODY, the recorded review must still be the shard's
+            # LIVE eligible declaration under declaring_review's own rules
+            # (the newest body declaration on this head, strictly after any
+            # blocking review). An App-comment declaration is validated by
+            # its own comment path below instead.
+            eligible, _ = declaring_review(reviews, shard_head, BOT, GOOD_STATES, with_skipped=True)
+            need(eligible is not None and eligible.get("id") == r["id"],
+                 f"shard PR #{number_for_shard} recorded review {shard['reviewId']} is no longer the eligible coverage declaration on this head")
         # Round 1 on #890 (separation): the shard's coverage declaration and
         # the newest approval are DIFFERENT reviews by design — the measured
         # request_changes_workflow shape posts the substantive COMMENTED

@@ -95,6 +95,18 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
                 "</dd></dl></details>")
         gate.require_zero_findings(body, "test review")
 
+    def test_fenced_warning_badge_example_stays_clean(self):
+        # Round 1 on #891: a fenced example showing the warning badge does
+        # not reject a clean review — the badge check runs on the masked,
+        # declaration-blanked basis like every other badge check.
+        body = ("Some review prose.\n\n"
+                "~~~markdown\n"
+                "![Warning](https://storage.googleapis.com/coderabbit_public_assets/"
+                "pre-merge-checks-warning.svg)\n"
+                "~~~\n\n"
+                "Checks passed.")
+        gate.require_zero_findings(body, "test review")
+
     def test_literal_html_named_files_in_a_clean_declaration_do_not_read_as_badges(self):
         # Round 1 on #889: a listed file can be named literally
         # "docs/<img alt='minor'>.md" (raw angle brackets — the measured

@@ -2362,14 +2362,62 @@ class FinalCandidateStateTests(unittest.TestCase):
         gate.verify_final_candidate_state(
             Client(), 50, candidate, [bot_review], True, shard_review_items=[item])
 
+    def test_shard_body_declaration_invalidated_by_a_later_blocking_review_is_rejected(self):
+        # Round 1 on #891 (eligibility): a recorded shard review whose
+        # BODY carried the declaration is rejected when a LATER blocking
+        # review on the same head invalidated it — declaring_review's own
+        # freshness rule, applied to shards. (Round 1 on #884's test now
+        # reaches this same check; this one pins it directly through the
+        # separation scenario inverted.)
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        declaration_review = {
+            "id": 17, "user": {"login": gate.BOT}, "commit_id": "shard-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T17:50:00Z",
+            "body": shard_review_body(["src/A.java"]),
+        }
+        later_blocker = dict(
+            declaration_review, id=19, state="CHANGES_REQUESTED",
+            submitted_at="2026-12-12T18:30:00Z", body="later blocking review")
+        shard_pull = {
+            "state": "open",
+            "base": {"ref": "main", "sha": "base-A"},
+            "head": {"sha": "shard-A", "ref": "review-shard",
+                     "repo": {"full_name": "example/repo"}},
+        }
+        item = {
+            "pr_number": 51, "head_sha": "shard-A", "head_ref": "review-shard",
+            "head_repo": "example/repo", "base_sha": "base-A", "base_ref": "main",
+            "review_id": 17,
+            "review_snapshot": gate.candidate_review_snapshot(
+                [declaration_review, later_blocker], "shard-A", gate.BOT),
+            "selected_files": ["src/A.java"],
+        }
+        reviews_by_pr = {51: [declaration_review, later_blocker], 50: [bot_review]}
+
+        class Client:
+            def review_threads(self, number):
+                return []
+            def pull(self, number):
+                return shard_pull if number == 51 else candidate
+
+            def reviews(self, number):
+                return reviews_by_pr[number]
+
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "no longer the eligible coverage declaration"):
+            gate.verify_final_candidate_state(
+                Client(), 50, candidate, [bot_review], True, shard_review_items=[item])
+
     def test_manifest_rejects_a_shard_review_changed_after_coverage_read(self):
         candidate = self.candidate()
         bot_review = self.bot_review()
-        # Round 1 on #884: the starting shard review must be APPROVED. A
-        # COMMENTED start trips the latest-review APPROVED requirement on
-        # its own — with the same message — so the test passed even with the
-        # later blocker deleted; an APPROVED start makes the blocker the
-        # only thing the test can be rejecting.
+        # Round 1 on #884 + #891: the starting shard review must be APPROVED
+        # (a COMMENTED start failed on its own), and the later blocker now
+        # trips the ELIGIBILITY check first — the declaration it
+        # invalidates is no longer the live eligible one — which is the
+        # precise reason this test exists.
         shard_review = {
             "id": 17, "user": {"login": gate.BOT}, "commit_id": "shard-A",
             "state": "APPROVED", "submitted_at": "2026-12-12T17:50:00Z",
@@ -2402,7 +2450,7 @@ class FinalCandidateStateTests(unittest.TestCase):
             def reviews(self, number):
                 return [shard_review, later_blocker] if number == 51 else [bot_review]
 
-        with self.assertRaisesRegex(gate.GateError, "shard PR #51 latest CodeRabbit review is not APPROVED"):
+        with self.assertRaisesRegex(gate.GateError, "shard PR #51 recorded review 17 is no longer the eligible coverage declaration"):
             gate.verify_final_candidate_state(
                 Client(), 50, candidate, [bot_review], True, shard_review_items=[item])
 
