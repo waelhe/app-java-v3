@@ -2068,8 +2068,7 @@ def has_actionable_findings(body):
     # cannot see them. The count line may be quoted ("> "); the section
     # heading may be a Markdown heading or bold.
     if re.search(
-        r"""(?is)(?:^|\n)[ \t]*(?:#{2,5}|\*\*)[ \t]*(?:Outside diff range comments|Nitpick comments)\b"""
-        r""".{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$""",
+        r"""(?is)(?:^|\n)[ \t]*(?:#{2,5}|\*\*)[ \t]*(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
         scan_text,
     ):
         return True
@@ -2140,9 +2139,17 @@ def has_actionable_findings_pre_masked(masked_body):
         body,
     ):
         return True
+    # Round 1 on #896 (ordinary-comment masking): the count/heading checks
+    # run on a variant with ORDINARY HTML comments hidden — a quoted
+    # "<!-- Actionable comments posted: 1 -->" example inside the window
+    # would otherwise read as a real count line. The SPECIAL finding
+    # markers (cr-comment / severity / actionable-findings-layout) are
+    # checked above on the window basis itself: they are the real markers
+    # the round window exists to detect.
+    line_anchors = mask_closed_html_comments(body)
     if re.search(
         r"""(?im)^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$""",
-        body,
+        line_anchors,
     ):
         return True
 
@@ -2151,16 +2158,18 @@ def has_actionable_findings_pre_masked(masked_body):
     # sections (measured on this repository) — findings published as plain
     # review-body text create NO review threads, so the thread checks
     # cannot see them. The count line may be quoted ("> "); the section
-    # heading may be a Markdown heading or bold.
+    # heading may be a Markdown heading or bold. Round 1 on #896: a
+    # positive count in the HEADING ITSELF blocks ("Nitpick comments (2)")
+    # whether or not an "Actionable comments posted" line follows; a zero
+    # heading never blocks.
     if re.search(
-        r"""(?is)(?:^|\n)[ \t]*(?:#{2,5}|\*\*)[ \t]*(?:Outside diff range comments|Nitpick comments)\b"""
-        r""".{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$""",
-        body,
+        r"""(?is)(?:^|\n)[ \t]*(?:#{2,5}|\*\*)[ \t]*(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
+        line_anchors,
     ):
         return True
     if re.search(
         r"""(?im)^[ \t]*#{2,5}[ \t]*(?:Actionable comments|Review comments|Architecture Findings|Inline Comments)\b""",
-        body,
+        line_anchors,
     ):
         return True
     if re.search(

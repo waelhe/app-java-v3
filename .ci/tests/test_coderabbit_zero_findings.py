@@ -137,6 +137,38 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
                 "## Outside diff range comments\n\n**Actionable comments posted: 0**\n")
         gate.require_zero_findings(body, "test review")
 
+    def test_threadless_section_positive_heading_with_zero_count_line_blocks(self):
+        # Round 1 on #896: a positive count in the section HEADING itself
+        # blocks, even when the "Actionable comments posted" line says zero.
+        body = "## Nitpick comments (1)\n\n**Actionable comments posted: 0**\n"
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+
+    def test_threadless_section_positive_heading_without_count_line_blocks(self):
+        # Round 1 on #896: a positive count in the heading blocks with no
+        # count line at all — the heading carries the finding signal.
+        body = "**Outside diff range comments (2)**\n\n> [!NOTE]\n> note\n"
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+
+    def test_threadless_section_zero_heading_without_count_line_stays_clean(self):
+        # Round 1 on #896: a zero heading with no count line stays clean.
+        body = "## Nitpick comments\n\n> [!NOTE]\n> nothing posted\n"
+        gate.require_zero_findings(body, "test review")
+
+    def test_pre_masked_window_ordinary_html_comment_quoting_count_stays_clean(self):
+        # Round 1 on #896: in the pre-masked round-window path, ORDINARY
+        # HTML comments are hidden from the count/heading anchors — a
+        # multi-line comment quoting the count line (its inner line
+        # satisfies the ^...$ anchor) must not read as a count. The special
+        # finding markers stay detected on the window basis itself.
+        window = "Prose.\n<!--\n**Actionable comments posted: 1**\n-->\nEnd.\n"
+        self.assertFalse(gate.has_actionable_findings_pre_masked(window))
+        real = "<!-- cr-comment:v1:abc -->\n"
+        self.assertTrue(gate.has_actionable_findings_pre_masked(real))
+        count = "**Actionable comments posted: 1**\n"
+        self.assertTrue(gate.has_actionable_findings_pre_masked(count))
+
     def test_long_blocked_count_line_stays_linear(self):
         # Round 1 on #895: the count pattern's optional-star groups split
         # ambiguous space runs quadratically on almost-matching lines
