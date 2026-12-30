@@ -2000,7 +2000,20 @@ def has_actionable_findings(body):
     ):
         return True
 
-    if re.search(r"(?is)Pre-merge checks.{0,2000}\b(?:failed|warning)\b", body):
+    # Round 1 on #886 (confinement): the pre-merge failure scan is anchored
+    # to the pre-merge checks' OWN evidence, never a free-text sweep of
+    # everything after the section header — that read a reviewed file path
+    # like src/warning/A.java as a warning row. Two measured shapes carry
+    # the failure state: the section's status line ("Pre-merge checks:
+    # N failed. …", with the same bold/whitespace tolerance as the
+    # count-line detector) and the warning-row badge asset
+    # (pre-merge-checks-warning.svg), emitted only by pre-merge rows.
+    if re.search(
+        r"""(?im)^[ \t]*\*{0,2}[ \t]*Pre-merge checks:[ \t]*[1-9]\d*[ \t]+failed\b""",
+        body,
+    ):
+        return True
+    if "pre-merge-checks-warning" in body:
         return True
 
     return False
@@ -2627,33 +2640,52 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
          f"{newest_effective}; coverage cannot order them — fresh evidence required")
     _, comment, block = candidates[-1]
     selected_range, section_end, scan_text = block
-    # Round 1 on #885: the findings scan must cover the CURRENT round's
-    # whole content, including the preamble that precedes the range line.
-    # The measured provider shapes put round content on both sides of it —
-    # #884's App comment (8208318197) carries the pre-merge-checks table
-    # BEFORE the range line, while #883's reused comment (8164973713)
-    # carries it after. The reuse model PREPENDS each round: the newest
-    # head's range line comes first and older rounds trail after their own
-    # range lines. So when the selected range is the FIRST range block in
-    # the comment, everything from the comment start to this round's
-    # section end is the current round's content — a pre-merge failure or
-    # an actionable-findings layout in that preamble must reject. When the
-    # selected range is not first, the preceding text belongs to other
-    # (newer/same-head) rounds and stays excluded: no format marker
-    # separates a later round's preamble, so the head-bound block remains
-    # the only provable boundary (fail closed on the ambiguity). The
-    # earlier-round test runs on the SAME masked basis the range selection
-    # itself used (inline code spans masked too, offsets preserved): a
-    # range line quoted inside backticks is never a selectable block and
-    # must not shadow the preamble scan either (round 2 on #885).
+    # Round 1 on #885 + round 1 on #886: the findings scan covers the
+    # CURRENT round's content, including the preamble that precedes the
+    # range line — the measured provider shapes put round content on both
+    # sides of it (#884's App comment 8208318197 carries the pre-merge
+    # table BEFORE the range line; #883's reused comment 8164973713
+    # carries it after). The reuse model PREPENDS rounds, so when the
+    # selected range is the FIRST range block the window starts at the
+    # comment start; when it is not first, the preceding text belongs to
+    # other rounds and stays excluded (no documented separator proves
+    # where a later round's preamble ends). The earlier-round test runs on
+    # the SAME masked basis the range selection itself used (inline code
+    # spans masked too, offsets preserved): a range line quoted inside
+    # backticks is never a selectable block and must not shadow the
+    # preamble scan either (round 2 on #885).
+    # BUT the window's TAIL is never provably the current round's when
+    # older rounds trail in the same reused comment: the next-older
+    # round's preamble sits between this round's declaration and its own
+    # range line — measured in 8164973713, where the older round's
+    # pre-merge table (offset 6979) falls between the current range (2561)
+    # and the older range (14188). A failure indicator in that region may
+    # belong to either round: the head is NOT accepted on text that cannot
+    # be tied to its round — the rejection stands and names the ambiguity
+    # instead of attributing the finding to the current head. Any future
+    # separator format must be measured from real provider output and
+    # documented here before it is used to narrow the window.
     earlier_range = any(match.start() < selected_range.start()
                         for match in REVIEWED_HEAD_RANGE.finditer(
                             mask_inline_code_spans(scan_text)))
     round_start = selected_range.start() if earlier_range else 0
-    require_zero_findings(
-        (comment.get("body") or "")[round_start:section_end],
-        f"CodeRabbit App review comment {comment.get('id')}",
-    )
+    older_round_trails = section_end < len(scan_text)
+    try:
+        require_zero_findings(
+            (comment.get("body") or "")[round_start:section_end],
+            f"CodeRabbit App review comment {comment.get('id')}",
+        )
+    except GateError as exc:
+        if not older_round_trails:
+            raise
+        raise GateError(
+            f"CodeRabbit App review comment {comment.get('id')} carries a "
+            "failure indicator inside a window whose round boundaries are "
+            "ambiguous: older review rounds trail in the same reused comment "
+            "and no documented separator proves which round the text belongs "
+            "to. The current head is not accepted on text that cannot be tied "
+            "to its round; re-run this gate after a fresh review round on "
+            "this head.") from exc
     # Stage 2 — the fail-closed checks run only on the ONE newest surviving
     # candidate: the derived-baseline start check (raises on mismatch, never
     # falling back to an older comment) and the actual file-list parse.

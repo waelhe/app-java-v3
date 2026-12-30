@@ -54,6 +54,36 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "zero-findings"):
             gate.require_zero_findings(body, "test review")
 
+    def test_warning_named_file_path_after_a_passing_pre_merge_section_stays_clean(self):
+        # Round 1 on #886 (confinement): a reviewed file path like
+        # src/warning/A.java is NOT a warning row. The free-text sweep after
+        # the section header read the path's "warning" segment as a failed
+        # pre-merge state and blocked a clean review; the detection is now
+        # anchored to the section's own evidence (its status line and its
+        # warning badge asset) — neither of which a file path can carry.
+        body = ("<details><summary>Pre-merge checks: 4</summary>\n"
+                "<dl><dd>\n"
+                "| Check | Explanation |\n| :- | :- |\n"
+                "| ![Passed](https://storage.googleapis.com/coderabbit_public_assets/"
+                "pre-merge-checks-passed.svg) Title check | ok |\n"
+                "</dd></dl></details>\n\n"
+                "<details><summary>Files selected for processing: 1</summary>\n"
+                "<ul><li><code>src/warning/A.java</code></li></ul></details>")
+        gate.require_zero_findings(body, "test review")
+
+    def test_pre_merge_warning_badge_still_blocks(self):
+        # The measured warning-row shape (round 5 on #883, the description
+        # check): the badge asset pre-merge-checks-warning.svg is the row's
+        # failure state — anchored detection keeps blocking it.
+        body = ("<details><summary>Pre-merge checks: 1</summary>\n"
+                "<dl><dd>\n"
+                "| Check | Details |\n| :- | :- |\n"
+                "| ![Warning](https://storage.googleapis.com/coderabbit_public_assets/"
+                "pre-merge-checks-warning.svg) Description check | needs the template |\n"
+                "</dd></dl></details>")
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+
     def test_unresolved_inline_finding_blocks(self):
         threads = [{
             "id": "thread-1",

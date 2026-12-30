@@ -2035,6 +2035,22 @@ class DeclaringBotCommentRoundScanTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "zero-findings"):
             self.declare(self.comment(body))
 
+    def test_older_round_preamble_failure_reports_ambiguous_boundaries(self):
+        # Round 1 on #886: the current head's range, then its CLEAN
+        # declaration, then an OLDER round's preamble (before its own range
+        # line) carrying a pre-merge failure. The window cannot tie the
+        # failure to either round — the rejection stands, and the error
+        # names the ambiguity instead of attributing the finding to the
+        # current head.
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                + self.RANGE + "\n\n" + self.DECL + "\n\n"
+                "<details><summary>Pre-merge checks: 1</summary>\n"
+                "<dl><dd>\nPre-merge checks: 1 failed. Description check did not pass.\n"
+                "</dd></dl></details>\n\n"
+                + self.OLD_RANGE + "\n\n" + self.OLD_DECL)
+        with self.assertRaisesRegex(gate.GateError, "round boundaries are ambiguous"):
+            self.declare(self.comment(body))
+
 
 class FinalCandidateStateTests(unittest.TestCase):
     def candidate(self):
