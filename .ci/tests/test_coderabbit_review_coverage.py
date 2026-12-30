@@ -2017,6 +2017,24 @@ class DeclaringBotCommentRoundScanTests(unittest.TestCase):
         selected, skipped = declaration
         self.assertEqual(set(selected), {"src/A.java"})
 
+    def test_a_range_quoted_inside_backticks_does_not_shadow_the_preamble_scan(self):
+        # Round 2 on #885: a "Reviewing files..." line quoted inside inline
+        # backticks is not a selectable block (head_bound_block masks inline
+        # code before matching), so it must not count as an earlier round
+        # either — the preamble before the REAL range line stays inside the
+        # zero-findings scan.
+        bt = self.BTK
+        quoted = ("`Reviewing files that changed from the base of the PR and "
+                  "between " + "b" * 40 + " and " + "o" * 40 + ".`")
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                + quoted + "\n\n"
+                "<details><summary>Pre-merge checks: 1</summary>\n"
+                "<dl><dd>\nPre-merge checks: 1 failed. Description check did not pass.\n"
+                "</dd></dl></details>\n\n"
+                + self.RANGE + "\n\n" + self.DECL)
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            self.declare(self.comment(body))
+
 
 class FinalCandidateStateTests(unittest.TestCase):
     def candidate(self):

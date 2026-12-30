@@ -2641,9 +2641,14 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
     # selected range is not first, the preceding text belongs to other
     # (newer/same-head) rounds and stays excluded: no format marker
     # separates a later round's preamble, so the head-bound block remains
-    # the only provable boundary (fail closed on the ambiguity).
+    # the only provable boundary (fail closed on the ambiguity). The
+    # earlier-round test runs on the SAME masked basis the range selection
+    # itself used (inline code spans masked too, offsets preserved): a
+    # range line quoted inside backticks is never a selectable block and
+    # must not shadow the preamble scan either (round 2 on #885).
     earlier_range = any(match.start() < selected_range.start()
-                        for match in REVIEWED_HEAD_RANGE.finditer(scan_text))
+                        for match in REVIEWED_HEAD_RANGE.finditer(
+                            mask_inline_code_spans(scan_text)))
     round_start = selected_range.start() if earlier_range else 0
     require_zero_findings(
         (comment.get("body") or "")[round_start:section_end],
