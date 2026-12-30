@@ -107,6 +107,29 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
                 "Checks passed.")
         gate.require_zero_findings(body, "test review")
 
+    def test_multiline_inline_code_count_example_stays_clean(self):
+        # Round 1 on #892: a multi-line INLINE code span (`` … ``) wrapping
+        # the count line across lines hides the example — the span masking
+        # is part of the count detector's basis.
+        body = ("Some review prose.\n"
+                "``\n"
+                "**Actionable comments posted: 1**\n"
+                "``\n"
+                "Checks passed.")
+        gate.require_zero_findings(body, "test review")
+
+    def test_real_count_after_an_earlier_closed_fence_example_still_blocks(self):
+        # Round 1 on #892: a REAL unquoted count line following an earlier
+        # closed fenced example stays detected — the fence masks only the
+        # example block, never the trailing real content.
+        body = ("Some prose.\n\n"
+                "~~~markdown\n"
+                "example\n"
+                "~~~\n\n"
+                "**Actionable comments posted: 1**\n")
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+
     def test_literal_html_named_files_in_a_clean_declaration_do_not_read_as_badges(self):
         # Round 1 on #889: a listed file can be named literally
         # "docs/<img alt='minor'>.md" (raw angle brackets — the measured

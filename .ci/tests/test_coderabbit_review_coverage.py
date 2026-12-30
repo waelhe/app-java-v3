@@ -2051,6 +2051,37 @@ class DeclaringBotCommentRoundScanTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "round boundaries are ambiguous"):
             self.declare(self.comment(body))
 
+    def test_current_round_fence_example_in_preamble_does_not_hide_the_range(self):
+        # Round 1 on #892 (masked window): an UNCLOSED fence example in the
+        # current round's own preamble leaves the rest of the masked text
+        # visible by design — the range line stays selectable and a REAL
+        # count line after the preamble still blocks. (A closed example is
+        # hidden; an unclosed one never hides what follows it.)
+        quoted_range = ("Reviewing files that changed from the base of the PR and "
+                        "between " + "b" * 40 + " and " + "o" * 40 + ".")
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                "```markdown\n"
+                + quoted_range + "\n"
+                "``` \n\n"
+                + self.RANGE + "\n\n"
+                "**Actionable comments posted: 1**\n")
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            self.declare(self.comment(body))
+
+    def test_fenced_count_example_in_preamble_stays_clean(self):
+        # Round 1 on #892: a CLOSED fenced example in the current round's
+        # preamble showing the count line does not reject the round — the
+        # window is sliced from the fully masked comment before scanning.
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                "~~~markdown\n"
+                "**Actionable comments posted: 1**\n"
+                "~~~\n\n"
+                + self.RANGE + "\n\n" + self.DECL)
+        comment, declaration = self.declare(self.comment(body))
+        self.assertIsNotNone(comment)
+        selected, skipped = declaration
+        self.assertEqual(set(selected), {"src/A.java"})
+
 
 class FinalCandidateStateTests(unittest.TestCase):
     def candidate(self):

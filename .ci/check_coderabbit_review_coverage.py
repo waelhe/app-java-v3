@@ -1974,11 +1974,14 @@ def has_actionable_findings(body):
     # the parser uses) — an "Analysis chain" fenced example showing
     # "**Actionable comments posted: 1**" must not reject a clean APPROVED.
     # Fences are closed-block masking; real markers outside code examples
-    # stay fully visible. Inline-code masking is NOT applied here: the
-    # count-line and heading detectors are line-anchored patterns that a
-    # backticked example cannot satisfy anyway, and the HTML markers are
-    # comment-anchored.
-    scan_text = mask_closed_html_comments(mask_closed_markdown_fences(body))
+    # stay fully visible. Round 1 on #892: multi-line INLINE code spans
+    # (a `` … `` example wrapping the count line across lines) are masked
+    # too — the count detector is line-anchored against a single line, but
+    # a multi-line span leaves the example's own line intact inside the
+    # span; masking the whole span hides it. A real unquoted count line
+    # outside any span stays detectable.
+    scan_text = mask_inline_code_spans(
+        mask_closed_html_comments(mask_closed_markdown_fences(body)))
     # Round 1 on #889 + #890 (literal file names / strong-wrapped heading):
     # a listed file can be named literally "docs/<img alt='minor'>.md"; a
     # raw-body badge scan then reads the file NAME as a badge. The badge
@@ -2791,9 +2794,19 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
                             mask_inline_code_spans(scan_text)))
     round_start = selected_range.start() if earlier_range else 0
     older_round_trails = section_end < len(scan_text)
+    # Round 1 on #892 (masked window): the window is sliced from the FULLY
+    # masked comment (fences, HTML comments, inline code — all offset-
+    # preserving) instead of the raw body, then scanned WITHOUT re-masking:
+    # re-deriving fence context from a slice could misread an outer fence
+    # that opened before the window. An unclosed fence deliberately leaves
+    # the rest of the text visible in the masked basis, so a finding
+    # indicator in a later round's entry is never hidden by an earlier
+    # round's unclosed example — the earlier_range check runs on the same
+    # basis, so a quoted range cannot hide the window either.
+    masked_comment = mask_inline_code_spans(scan_text)
     try:
         require_zero_findings(
-            (comment.get("body") or "")[round_start:section_end],
+            masked_comment[round_start:section_end],
             f"CodeRabbit App review comment {comment.get('id')}",
         )
     except GateError as exc:
