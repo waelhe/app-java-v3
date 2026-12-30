@@ -2626,9 +2626,27 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
          f"{len(tied)} CodeRabbit declarations share the same effective second "
          f"{newest_effective}; coverage cannot order them — fresh evidence required")
     _, comment, block = candidates[-1]
-    selected_range, section_end, _scan_text = block
+    selected_range, section_end, scan_text = block
+    # Round 1 on #885: the findings scan must cover the CURRENT round's
+    # whole content, including the preamble that precedes the range line.
+    # The measured provider shapes put round content on both sides of it —
+    # #884's App comment (8208318197) carries the pre-merge-checks table
+    # BEFORE the range line, while #883's reused comment (8164973713)
+    # carries it after. The reuse model PREPENDS each round: the newest
+    # head's range line comes first and older rounds trail after their own
+    # range lines. So when the selected range is the FIRST range block in
+    # the comment, everything from the comment start to this round's
+    # section end is the current round's content — a pre-merge failure or
+    # an actionable-findings layout in that preamble must reject. When the
+    # selected range is not first, the preceding text belongs to other
+    # (newer/same-head) rounds and stays excluded: no format marker
+    # separates a later round's preamble, so the head-bound block remains
+    # the only provable boundary (fail closed on the ambiguity).
+    earlier_range = any(match.start() < selected_range.start()
+                        for match in REVIEWED_HEAD_RANGE.finditer(scan_text))
+    round_start = selected_range.start() if earlier_range else 0
     require_zero_findings(
-        (comment.get("body") or "")[selected_range.start():section_end],
+        (comment.get("body") or "")[round_start:section_end],
         f"CodeRabbit App review comment {comment.get('id')}",
     )
     # Stage 2 — the fail-closed checks run only on the ONE newest surviving

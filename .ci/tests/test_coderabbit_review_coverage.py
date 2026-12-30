@@ -1932,6 +1932,92 @@ class CommentEditorGraphQLTests(unittest.TestCase):
         self.assertIsNone(result["IC_test_comment"]["last_edited_at"])
 
 
+class DeclaringBotCommentRoundScanTests(unittest.TestCase):
+    """Round 1 on #885: the App-comment findings scan covers the round's
+    FULL content — the preamble BEFORE the range line included — while the
+    content of rounds bound to previous heads stays excluded."""
+
+    BTK = chr(96)
+
+    RANGE = ("Reviewing files that changed from the base of the PR and "
+             "between base-A and head-A.")
+    OLD_RANGE = ("Reviewing files that changed from the base of the PR and "
+                 "between base-A and old-head.")
+    DECL = ("<details><summary>Files selected for processing: 1</summary>\n"
+            "<dl><dd>\n* " + BTK + "src/A.java" + BTK + "\n</dd></dl></details>")
+    OLD_DECL = ("<details><summary>Files selected for processing: 1</summary>\n"
+                "<dl><dd>\n* " + BTK + "src/A.java" + BTK + "\n</dd></dl></details>")
+
+    def comment(self, body):
+        return {
+            "id": 901, "node_id": "IC_round_scan",
+            "user": {"login": gate.BOT},
+            "performed_via_github_app": {"slug": "coderabbitai"},
+            "body": body,
+            "created_at": "2026-12-12T10:01:00Z",
+            "updated_at": "2026-12-12T10:01:00Z",
+        }
+
+    def head_reviews(self):
+        return [{"id": 92, "user": {"login": gate.BOT}, "commit_id": "head-A",
+                 "state": "APPROVED", "submitted_at": "2026-12-12T10:02:00Z",
+                 "body": ""}]
+
+    def client(self, comment):
+        class Client:
+            def comment_editors(self, comments):
+                return {comment["node_id"]: {
+                    "editor": None, "last_edited_at": None,
+                    "body": comment["body"],
+                    "updated_at": comment["updated_at"],
+                }}
+        return Client()
+
+    def declare(self, comment):
+        return gate.declaring_bot_comment(
+            self.client(comment), [comment], self.head_reviews(), "head-A",
+            gate.BOT, head_pushed_at="2026-12-12T10:00:00Z",
+            expected_range_start_sha="base-A", with_skipped=True)
+
+    def test_pre_merge_failure_before_the_range_line_rejects(self):
+        # The measured #884 App-comment shape (8208318197): the pre-merge
+        # checks table sits BEFORE the range line. A failing row in that
+        # preamble must fail the zero-findings policy.
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                "<details><summary>Pre-merge checks: 1</summary>\n"
+                "<dl><dd>\nPre-merge checks: 1 failed. Description check did not pass.\n"
+                "</dd></dl></details>\n\n" + self.RANGE + "\n\n" + self.DECL)
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            self.declare(self.comment(body))
+
+    def test_clean_preamble_still_declares(self):
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                "<details><summary>Run configuration</summary>\n"
+                "<dl><dd>Repository: example/repo</dd></dl></details>\n\n"
+                + self.RANGE + "\n\n" + self.DECL)
+        comment, declaration = self.declare(self.comment(body))
+        self.assertIsNotNone(comment)
+        selected, skipped = declaration
+        self.assertEqual(set(selected), {"src/A.java"})
+        self.assertEqual(set(skipped), set())
+
+    def test_previous_head_round_content_stays_excluded(self):
+        # The measured reuse model (comment 8164973713 on #883) PREPENDS the
+        # newest round; older rounds trail after their own range lines. A
+        # failing pre-merge table inside the OLDER round's entry — after the
+        # current round's section end — must not block the current round.
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                + self.RANGE + "\n\n" + self.DECL + "\n\n"
+                + self.OLD_RANGE + "\n\n"
+                "<details><summary>Pre-merge checks: 1</summary>\n"
+                "<dl><dd>\nPre-merge checks: 1 failed. Description check did not pass.\n"
+                "</dd></dl></details>\n\n" + self.OLD_DECL)
+        comment, declaration = self.declare(self.comment(body))
+        self.assertIsNotNone(comment)
+        selected, skipped = declaration
+        self.assertEqual(set(selected), {"src/A.java"})
+
+
 class FinalCandidateStateTests(unittest.TestCase):
     def candidate(self):
         return {
