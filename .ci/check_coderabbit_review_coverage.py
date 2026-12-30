@@ -1977,10 +1977,31 @@ def has_actionable_findings(body):
     if any(f"<!-- {marker}" in body.lower() for marker in markers):
         return True
 
+    # Round 1 on #889 (literal file names): a listed file can be named
+    # literally "docs/<img alt='minor'>.md"; a raw-body alt-attribute scan
+    # then reads the file NAME as a badge. The badge checks run on the
+    # declared-list-free text instead: every processed-file declaration's
+    # listed names are blanked (offsets preserved, the same masking family
+    # the parser itself uses), so a file name can never impersonate badge
+    # structure while real badges — emitted by the provider outside any
+    # declared list — stay fully visible.
+    badge_text = mask_inline_code_spans(
+        mask_closed_html_comments(mask_closed_markdown_fences(body)))
+    badge_text = re.sub(
+        r"""(?s)<details\b[^>]*>\s*<summary[^>]*>\s*(?:\*{0,2})?[^\n<]*?(?:Files selected for processing|Files skipped[^\n]*?)[^\n<]*(?:\*{0,2})?\s*</summary>.*?</details>""",
+        lambda m: re.sub(r"[^\n]", " ", m.group(0)),
+        badge_text,
+    )
     if re.search(
         r"""<img\b[^>]*\balt=["'](?:critical|major|minor|nitpick|trivial|additional comments)["']""",
-        body,
+        badge_text,
         re.I,
+    ):
+        return True
+    if re.search(
+        r"""!\[[^\]]*\]\([^)\s]*(?:critical|major|minor|nitpick|trivial)[^)\s]*\)"""
+        r"""|<img\b[^>]*src=["'][^"']*(?:critical|major|minor|nitpick|trivial)""",
+        badge_text,
     ):
         return True
 

@@ -95,6 +95,31 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
                 "</dd></dl></details>")
         gate.require_zero_findings(body, "test review")
 
+    def test_literal_html_named_files_in_a_clean_declaration_do_not_read_as_badges(self):
+        # Round 1 on #889: a listed file can be named literally
+        # "docs/<img alt='minor'>.md" (raw angle brackets — the measured
+        # report path goes through the Markdown list, where a name is
+        # reproducible without HTML escaping). The badge checks run on
+        # text with every processed-file declaration's listed names blanked
+        # (offsets preserved), so a file NAME never impersonates badge
+        # structure. The bare-path list form is the shape the masking tiers
+        # above do NOT already cover — inline-code masking only hides
+        # backticked names.
+        body = ("<details><summary>Files selected for processing: 2</summary>\n"
+                "<dl><dd>\n* docs/<img alt='minor'>.md\n"
+                "* docs/badge.md\n</dd></dl></details>")
+        gate.require_zero_findings(body, "test review")
+
+    def test_real_md_badge_outside_any_declaration_still_blocks(self):
+        # The measured emitted badge shape (the finding-badges asset family)
+        # stays detectable when it appears as an actual image reference in
+        # the review body, outside any processed-file declaration.
+        body = ("## Review comments\n"
+                "![Nitpick](https://storage.googleapis.com/coderabbit_public_assets/"
+                "review-finding-badges-v1/nitpick.svg)\nsome nitpick")
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+
     def test_unresolved_inline_finding_blocks(self):
         threads = [{
             "id": "thread-1",
