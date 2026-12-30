@@ -1383,11 +1383,13 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
             f"final review shard PR #{shard_number}")
         final_shard_review = exact_review(
             final_shard_reviews, shard["review_id"], shard["head_sha"], BOT, GOOD_STATES)
+        # Round 1 on #890 (separation): same rule as the initial shard loop —
+        # the newest review must be an APPROVED, but the coverage
+        # declaration review and the newest approval may differ.
         final_newest_shard = latest_review(final_shard_reviews, shard["head_sha"], BOT)
         need(final_newest_shard is not None
-             and final_newest_shard.get("id") == final_shard_review["id"]
              and final_newest_shard.get("state") == "APPROVED",
-             f"shard PR #{shard_number} review is no longer the latest accepted review")
+             f"shard PR #{shard_number} latest CodeRabbit review is not APPROVED")
         need(
             candidate_review_snapshot(final_shard_reviews, shard["head_sha"], BOT)
             == shard["review_snapshot"],
@@ -1958,6 +1960,31 @@ def has_actionable_findings(body):
     if not body.strip():
         return False
 
+    # Round 1 on #890 (fenced examples): the count-line, heading, and
+    # HTML-marker checks run on fence-masked text (the same masking family
+    # the parser uses) — an "Analysis chain" fenced example showing
+    # "**Actionable comments posted: 1**" must not reject a clean APPROVED.
+    # Fences are closed-block masking; real markers outside code examples
+    # stay fully visible. Inline-code masking is NOT applied here: the
+    # count-line and heading detectors are line-anchored patterns that a
+    # backticked example cannot satisfy anyway, and the HTML markers are
+    # comment-anchored.
+    scan_text = mask_closed_html_comments(mask_closed_markdown_fences(body))
+    # Round 1 on #889 + #890 (literal file names / strong-wrapped heading):
+    # a listed file can be named literally "docs/<img alt='minor'>.md"; a
+    # raw-body badge scan then reads the file NAME as a badge. The badge
+    # checks run on declaration-blanked text: every processed-file
+    # declaration's listed names are blanked using the parser's OWN summary
+    # title normalization (strong-wrapped and plain headings alike), so a
+    # file name can never impersonate badge structure while real badges —
+    # emitted by the provider outside any declaration — stay visible.
+    # badge_text omits HTML-COMMENT masking: the markers are HTML comments
+    # themselves and comment masking would hide the real ones. The
+    # declaration blanking plus fence and inline-code masking keep listed
+    # file names from impersonating markers.
+    badge_text = _blank_declared_lists(
+        mask_inline_code_spans(mask_closed_markdown_fences(body)))
+
     # Round 1 on #887 (structure anchoring): the markers are matched in the
     # structure the provider actually emits — an HTML comment
     # ("<!-- cr-comment:v1:… -->", "<!-- actionable-findings-layout:v1 -->",
@@ -1974,24 +2001,12 @@ def has_actionable_findings(body):
         "severity:minor",
         "severity:trivial",
     )
-    if any(f"<!-- {marker}" in body.lower() for marker in markers):
+    # The markers are HTML comments themselves, so fence/comment masking
+    # would hide the REAL ones; they run on the declaration-blanked badge
+    # text instead — a listed file name can no longer impersonate one.
+    if any(f"<!-- {marker}" in badge_text.lower() for marker in markers):
         return True
 
-    # Round 1 on #889 (literal file names): a listed file can be named
-    # literally "docs/<img alt='minor'>.md"; a raw-body alt-attribute scan
-    # then reads the file NAME as a badge. The badge checks run on the
-    # declared-list-free text instead: every processed-file declaration's
-    # listed names are blanked (offsets preserved, the same masking family
-    # the parser itself uses), so a file name can never impersonate badge
-    # structure while real badges — emitted by the provider outside any
-    # declared list — stay fully visible.
-    badge_text = mask_inline_code_spans(
-        mask_closed_html_comments(mask_closed_markdown_fences(body)))
-    badge_text = re.sub(
-        r"""(?s)<details\b[^>]*>\s*<summary[^>]*>\s*(?:\*{0,2})?[^\n<]*?(?:Files selected for processing|Files skipped[^\n]*?)[^\n<]*(?:\*{0,2})?\s*</summary>.*?</details>""",
-        lambda m: re.sub(r"[^\n]", " ", m.group(0)),
-        badge_text,
-    )
     if re.search(
         r"""<img\b[^>]*\balt=["'](?:critical|major|minor|nitpick|trivial|additional comments)["']""",
         badge_text,
@@ -2013,7 +2028,7 @@ def has_actionable_findings(body):
     # line end, so the \r? of the count-line detector is not needed here).
     if re.search(
         r"""(?im)^[ \t]*#{2,5}[ \t]*(?:Actionable comments|Review comments|Architecture Findings|Inline Comments)\b""",
-        body,
+        scan_text,
     ):
         return True
 
@@ -2030,7 +2045,7 @@ def has_actionable_findings(body):
     # bodies detected.
     if re.search(
         r"""(?im)^[ \t]*\*{0,2}[ \t]*Actionable comments posted:[ \t]*[1-9]\d*[ \t]*\*{0,2}[ \t]*\r?$""",
-        body,
+        scan_text,
     ):
         return True
 
@@ -2044,7 +2059,7 @@ def has_actionable_findings(body):
     # (pre-merge-checks-warning.svg), emitted only by pre-merge rows.
     if re.search(
         r"""(?im)^[ \t]*\*{0,2}[ \t]*Pre-merge checks:[ \t]*[1-9]\d*[ \t]+failed\b""",
-        body,
+        scan_text,
     ):
         return True
     # Round 1 on #888 (badge structure): the warning badge is matched by its
@@ -2102,6 +2117,59 @@ def require_zero_findings_in_unresolved_threads(threads, source):
                     f"(thread {thread.get('id')}, comment {comment.get('id')}); "
                     "the zero-findings merge policy blocks this PR"
                 )
+
+
+def _is_processed_files_title(title):
+    """The parser's own normalized heading semantics (declares_processed_files).
+
+    Matches "Files selected for processing" after tag stripping, entity
+    unescaping, and whitespace collapsing — the strong-wrapped and plain
+    forms alike. Shared with the declaration-blanking regex so a listed file
+    name can never be read as a badge through a heading form the parser
+    itself accepts (round 1 on #890).
+    """
+    return re.match(r"^Files\s+selected\s+for\s+processing\b", title, re.I) is not None
+
+
+def _blank_declared_lists(text):
+    """Blank every processed-file declaration's listed names, offsets kept.
+
+    Uses the parser's own summary-title normalization (strong-wrapped,
+    entity-escaped, or plain headings) to find the declaration blocks, then
+    blanks each block character-for-character (newlines preserved) so the
+    badge checks can never read a LISTED FILE NAME as badge structure.
+    """
+    def _blank(match):
+        return re.sub(r"[^\n]", " ", match.group(0))
+
+    result = text
+    # Loop: a blanked block no longer matches, so a single pass per heading
+    # form is not enough when several declarations sit in one body. Collect
+    # matches first, then replace by span.
+    while True:
+        openings = list(re.finditer(r"<summary\b[^>]*>", result, re.I))
+        replacements = []
+        for index, opening in enumerate(openings):
+            next_open = (openings[index + 1].start()
+                        if index + 1 < len(openings) else len(result))
+            segment = result[opening.end():next_open]
+            details_close = re.search(r"</details\s*>", segment, re.I)
+            boundary = opening.end() + details_close.start() if details_close else next_open
+            before_boundary = result[opening.end():boundary]
+            closing = re.search(r"</summary\s*>", before_boundary, re.I)
+            title_source = before_boundary[:closing.start()] if closing else before_boundary
+            title = " ".join(unescape(re.sub(r"<[^>]*>", "", title_source)).split())
+            if _is_processed_files_title(title) or re.match(r"^Files\s+skipped\b", title, re.I):
+                block_end = (result.find("</details>", opening.start())
+                             if details_close else next_open)
+                if details_close:
+                    block_end = opening.end() + details_close.end()
+                replacements.append((opening.start(), block_end))
+        if not replacements:
+            return result
+        for start, end in sorted(replacements, reverse=True):
+            result = result[:start] + _blank(type("M", (), {"group": lambda self, s=start, e=end: result[s:e]})()) + result[end:]
+        return result
 
 
 def declares_processed_files(body):
@@ -3075,8 +3143,14 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             client.review_threads(number_for_shard),
             f"review shard PR #{number_for_shard}")
         r = exact_review(reviews, shard["reviewId"], shard_head, BOT, GOOD_STATES)
+        # Round 1 on #890 (separation): the shard's coverage declaration and
+        # the newest approval are DIFFERENT reviews by design — the measured
+        # request_changes_workflow shape posts the substantive COMMENTED
+        # declaration and then an empty-bodied APPROVED on the same head.
+        # The newest review must be an approval (or another GOOD state);
+        # it does NOT have to be the declaration itself.
         newest_shard = latest_review(reviews, shard_head, BOT)
-        need(newest_shard and newest_shard["id"] == r["id"]
+        need(newest_shard is not None
              and newest_shard.get("state") == "APPROVED",
              f"shard PR #{number_for_shard} latest CodeRabbit review is not APPROVED")
         shard_merge_base = client.merge_base(base_sha, shard_head, shard_head_repo)
@@ -3211,6 +3285,15 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     # take a fresh candidate activity/review/App-declaration snapshot.
     for item in counted_alternative_checks:
         verify_alternative(item, candidate, candidate_reviews, client, alternative_config)
+
+    # Round 1 on #890 (late reopen): every counted shard's thread store is
+    # re-read AFTER the final alternative-check reads, so a CodeRabbit
+    # thread reopened on a shard during those requests cannot survive a
+    # stale PASS; the candidate's own thread re-read below still follows.
+    for shard in shard_review_items:
+        require_zero_findings_in_unresolved_threads(
+            client.review_threads(shard["pr_number"]),
+            f"final review shard PR #{shard['pr_number']}")
 
     post_check_pull = client.pull(number)
     need(post_check_pull.get("state") == "open",

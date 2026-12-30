@@ -2315,6 +2315,53 @@ class FinalCandidateStateTests(unittest.TestCase):
                     shard_review_items=[shard_item])
         self.assertGreaterEqual(checks_reads, 2)
 
+    def test_shard_declaration_and_newest_approval_may_be_different_reviews(self):
+        # Round 1 on #890 (separation): the measured request_changes_workflow
+        # shape — a substantive COMMENTED declaration followed by an
+        # empty-bodied APPROVED on the same shard head — must be accepted:
+        # the newest review must be an approval, but the coverage
+        # declaration review does not have to BE that newest review.
+        candidate = self.candidate()
+        bot_review = self.bot_review()
+        declaration_review = {
+            "id": 17, "user": {"login": gate.BOT}, "commit_id": "shard-A",
+            "state": "COMMENTED", "submitted_at": "2026-12-12T17:50:00Z",
+            "body": shard_review_body(["src/A.java"]),
+        }
+        later_approval = dict(
+            declaration_review, id=18, state="APPROVED",
+            submitted_at="2026-12-12T18:10:00Z", body="")
+        shard_pull = {
+            "state": "open",
+            "base": {"ref": "main", "sha": "base-A"},
+            "head": {"sha": "shard-A", "ref": "review-shard",
+                     "repo": {"full_name": "example/repo"}},
+        }
+        item = {
+            "pr_number": 51, "head_sha": "shard-A", "head_ref": "review-shard",
+            "head_repo": "example/repo", "base_sha": "base-A", "base_ref": "main",
+            "review_id": 17,
+            "review_snapshot": gate.candidate_review_snapshot(
+                [declaration_review, later_approval], "shard-A", gate.BOT),
+            "selected_files": ["src/A.java"],
+        }
+        reviews_by_pr = {51: [declaration_review, later_approval], 50: [bot_review]}
+
+        class Client:
+            def review_threads(self, number):
+                return []
+            def pull(self, number):
+                return shard_pull if number == 51 else candidate
+
+            def reviews(self, number):
+                return reviews_by_pr[number]
+
+        # verify_final_candidate_state must not raise: the newest shard
+        # review is APPROVED even though the declaration is the older
+        # COMMENTED one.
+        gate.verify_final_candidate_state(
+            Client(), 50, candidate, [bot_review], True, shard_review_items=[item])
+
     def test_manifest_rejects_a_shard_review_changed_after_coverage_read(self):
         candidate = self.candidate()
         bot_review = self.bot_review()
@@ -2355,7 +2402,7 @@ class FinalCandidateStateTests(unittest.TestCase):
             def reviews(self, number):
                 return [shard_review, later_blocker] if number == 51 else [bot_review]
 
-        with self.assertRaisesRegex(gate.GateError, "shard PR #51 review is no longer the latest"):
+        with self.assertRaisesRegex(gate.GateError, "shard PR #51 latest CodeRabbit review is not APPROVED"):
             gate.verify_final_candidate_state(
                 Client(), 50, candidate, [bot_review], True, shard_review_items=[item])
 
@@ -4063,6 +4110,37 @@ class RunPathTests(ManifestTests):
         self.assertIsNone(self.run_gate(client))
         self.assertIn(("issue_comments", 51), client.calls)
         self.assertIn(("comment_editors", ("IC_shard_review_declaration",)), client.calls)
+
+    def test_shard_thread_reopened_after_the_final_alternative_checks_fails_closed(self):
+        # Round 1 on #890 (late reopen, run tail): every counted shard's
+        # thread store is re-read AFTER the final alternative-check reads,
+        # so a CodeRabbit thread reopened on the shard during those
+        # requests fails the gate instead of surviving a stale PASS.
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        reopened_thread = [{
+            "id": "thread-shard-late",
+            "isResolved": False,
+            "comments": [{
+                "author": {"login": "coderabbitai"},
+                "body": "A late shard finding reopened after the final checks",
+            }],
+        }]
+        clean_threads = client.review_threads
+
+        def reopening_threads(number):
+            # The shard's thread reopens only after the gate has moved past
+            # its final-state verification (more than two thread reads for
+            # the shard mean the run-tail re-read is in flight).
+            reads = [c for c in client.calls if c == ("review_threads", 51)]
+            if number == 51 and len(reads) > 2:
+                return reopened_thread
+            return clean_threads(number)
+
+        client.review_threads = reopening_threads
+        with self.assertRaisesRegex(
+                gate.GateError,
+                "unresolved CodeRabbit inline comment in final review shard PR #51"):
+            self.run_gate(client)
 
     def test_candidate_thread_reopened_after_the_final_review_reads_fails_closed(self):
         # A CodeRabbit thread reopened while the gate is already reading the

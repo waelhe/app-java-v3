@@ -113,12 +113,53 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
     def test_real_md_badge_outside_any_declaration_still_blocks(self):
         # The measured emitted badge shape (the finding-badges asset family)
         # stays detectable when it appears as an actual image reference in
-        # the review body, outside any processed-file declaration.
-        body = ("## Review comments\n"
+        # the review body, outside any processed-file declaration. Round 1
+        # on #890: NO findings heading accompanies it — the badge path is
+        # pinned independently of the heading detector.
+        body = ("Some review prose.\n"
                 "![Nitpick](https://storage.googleapis.com/coderabbit_public_assets/"
                 "review-finding-badges-v1/nitpick.svg)\nsome nitpick")
         with self.assertRaisesRegex(gate.GateError, "zero-findings"):
             gate.require_zero_findings(body, "test review")
+
+    def test_fenced_count_example_does_not_reject_a_clean_approval(self):
+        # Round 1 on #890: a fenced example showing the count line must not
+        # reject a clean APPROVED — the count, heading, and HTML-marker
+        # checks run on fence-masked text. The fence sits at top level:
+        # inside an HTML block (e.g. nested in <details>) fence-looking
+        # text is literal HTML content by the parser's own rule and is
+        # deliberately NOT masked there.
+        body = ("Some review prose.\n\n"
+                "~~~markdown\n"
+                "**Actionable comments posted: 1**\n"
+                "## Review comments\n"
+                "~~~\n\n"
+                "Read-only checks completed.")
+        gate.require_zero_findings(body, "test review")
+
+    def test_html_img_badge_without_heading_or_comment_markers_still_blocks(self):
+        # Round 1 on #890: an HTML img badge ALONE — no findings heading, no
+        # HTML comment marker — must still block; this pins the badge path
+        # independently of every other detector.
+        body = ("<dl><dd>Some prose.\n"
+                "<img alt=\"minor\" src=\"https://x/y.svg\">\n"
+                "</dd></dl>")
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+
+    def test_strong_wrapped_heading_declaration_still_blanks_listed_names(self):
+        # Round 1 on #890: the declaration blanking uses the parser's own
+        # summary-title normalization — the strong-wrapped heading form is
+        # recognized exactly like the plain one, for the same file name.
+        body_strong = ("<details><summary><strong>Files selected for processing: 1"
+                       "</strong></summary>\n"
+                       "<dl><dd>\n* docs/<img alt='minor'>.md\n"
+                       "</dd></dl></details>")
+        gate.require_zero_findings(body_strong, "test review")
+        body_plain = ("<details><summary>Files selected for processing: 1</summary>\n"
+                      "<dl><dd>\n* docs/<img alt='minor'>.md\n"
+                      "</dd></dl></details>")
+        gate.require_zero_findings(body_plain, "test review")
 
     def test_unresolved_inline_finding_blocks(self):
         threads = [{
