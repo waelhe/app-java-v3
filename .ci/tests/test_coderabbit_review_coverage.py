@@ -1710,6 +1710,91 @@ class AppCommentHeadBindingTests(unittest.TestCase):
             gate.processed_files_for_head(body, "head-A")
 
 
+class ReviewThreadsLookupTests(unittest.TestCase):
+    """Direct coverage for the production GitHub.review_threads reader.
+
+    Round 1 on #884: the reopen/ordering tests exercise read ORDER through
+    fake clients, but nothing exercised the real GraphQL method itself — a
+    regression that made it return an empty list, or dropped page two,
+    would pass the whole suite. These tests drive the production method by
+    patching urlopen.
+    """
+
+    class Response:
+        def __init__(self, value):
+            self.value = value
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            return False
+
+        def read(self):
+            return json.dumps(self.value).encode("utf-8")
+
+    @staticmethod
+    def page(threads, has_next=False, end_cursor=None):
+        return {
+            "data": {"repository": {"pullRequest": {"reviewThreads": {
+                "nodes": threads,
+                "pageInfo": {"hasNextPage": has_next,
+                             "endCursor": end_cursor},
+            }}}},
+        }
+
+    @staticmethod
+    def thread(tid, *, resolved, login="waelhe", outdated=False):
+        return {
+            "id": tid, "isResolved": resolved, "isOutdated": outdated,
+            "comments": {"nodes": [{
+                "id": tid + "-c1", "body": "thread comment",
+                # GraphQL reports a GitHub App bot login WITHOUT the
+                # "[bot]" suffix; REST reports it with one.
+                "author": {"login": login},
+                "commit": {"oid": "a" * 40},
+            }], "pageInfo": {"hasNextPage": False}},
+        }
+
+    def setUp(self):
+        self.client = gate.GitHub("example/repo", "token")
+
+    def test_follows_thread_pagination_and_page_two_reaches_the_thread_checker(self):
+        page_one = self.page(
+            [self.thread("PRRT-page-one", resolved=True)],
+            has_next=True, end_cursor="cursor-1")
+        page_two = self.page(
+            [self.thread("PRRT-page-two", resolved=False, login="coderabbitai")])
+        with patch("urllib.request.urlopen",
+                   side_effect=[self.Response(page_one), self.Response(page_two)]) as opened:
+            threads = self.client.review_threads(50)
+        self.assertEqual(len(threads), 2)
+        # The followed cursor proves page two was requested, not assumed away.
+        cursors = [json.loads(call.args[0].data.decode("utf-8"))["variables"]["after"]
+                   for call in opened.call_args_list]
+        self.assertEqual(cursors, [None, "cursor-1"])
+        # A CodeRabbit thread that only exists on page two must still fail
+        # the zero-findings check.
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings_in_unresolved_threads(threads, "test PR")
+
+    def test_graphql_errors_fail_closed_even_when_partial_data_is_present(self):
+        response = dict(self.page([self.thread("PRRT-1", resolved=True)]))
+        response["errors"] = [{"message": "Something went wrong while executing your query"}]
+        with patch("urllib.request.urlopen",
+                   return_value=self.Response(response)):
+            with self.assertRaisesRegex(gate.GateError, "returned errors"):
+                self.client.review_threads(50)
+
+    def test_incomplete_comment_pagination_fails_closed(self):
+        thread = self.thread("PRRT-1", resolved=True)
+        thread["comments"]["pageInfo"]["hasNextPage"] = True
+        with patch("urllib.request.urlopen",
+                   return_value=self.Response(self.page([thread]))):
+            with self.assertRaisesRegex(gate.GateError, "more than 100 comments"):
+                self.client.review_threads(50)
+
+
 class CommentEditorGraphQLTests(unittest.TestCase):
     class Response:
         def __init__(self, value):
@@ -2113,9 +2198,14 @@ class FinalCandidateStateTests(unittest.TestCase):
     def test_manifest_rejects_a_shard_review_changed_after_coverage_read(self):
         candidate = self.candidate()
         bot_review = self.bot_review()
+        # Round 1 on #884: the starting shard review must be APPROVED. A
+        # COMMENTED start trips the latest-review APPROVED requirement on
+        # its own — with the same message — so the test passed even with the
+        # later blocker deleted; an APPROVED start makes the blocker the
+        # only thing the test can be rejecting.
         shard_review = {
             "id": 17, "user": {"login": gate.BOT}, "commit_id": "shard-A",
-            "state": "COMMENTED", "submitted_at": "2026-12-12T17:50:00Z",
+            "state": "APPROVED", "submitted_at": "2026-12-12T17:50:00Z",
             "body": shard_review_body(["src/A.java"]),
         }
         later_blocker = dict(
