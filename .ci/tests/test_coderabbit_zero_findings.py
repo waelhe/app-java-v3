@@ -213,6 +213,41 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
             gate.require_zero_findings(body, "test review")
 
 
+    def test_marker_named_file_paths_in_a_clean_declaration_do_not_read_as_findings(self):
+        # Round 1 on #887: the marker texts are matched only in the
+        # structure the provider emits (an HTML comment), so reviewed file
+        # paths that merely CONTAIN the marker text stay clean in an
+        # otherwise clean approval.
+        body = ("<details><summary>Files selected for processing: 2</summary>\n"
+                "<dl><dd>\n* `docs/cr-comment:v1:examples.md`\n"
+                "* `docs/severity:minor-guide.md`\n</dd></dl></details>")
+        gate.require_zero_findings(body, "test review")
+
+    def test_actual_marker_comment_still_blocks(self):
+        # The actual emitted structure — an HTML comment carrying the
+        # marker — keeps blocking: this is the shape real findings use.
+        body = ("<details><summary>Files selected for processing: 1</summary>\n"
+                "<dl><dd>\n* `src/A.java`\n</dd></dl></details>\n\n"
+                "<!-- cr-comment:v1:a104f9e4b62bd86a187e4e9b -->")
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+
+    def test_heading_scan_stays_fast_on_blank_lines_before_a_benign_heading(self):
+        # Round 1 on #887: the heading skip is horizontal-only. With the
+        # line-crossing \s* every blank-line start rescanned all following
+        # blank lines whenever the trailing heading did NOT match the
+        # findings alternation — the same measured pathology as the
+        # count-line detector (measured with the old pattern: 87ms at 3000
+        # blank lines, 3.96s at 20000, 15.46s at 40000 — quadratic). A
+        # benign heading after thirty thousand blank lines must scan in
+        # milliseconds and stay clean.
+        import time
+        body = "\r\n" * 30000 + "## Walkthrough\r\n"
+        start = time.perf_counter()
+        gate.require_zero_findings(body, "test review")
+        self.assertLess(time.perf_counter() - start, 5.0)
+
+
     def test_findings_then_empty_approval_on_same_head_still_blocks(self):
         reviews = [
             {"id": 1, "user": {"login": "coderabbitai[bot]"},

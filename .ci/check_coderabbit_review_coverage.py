@@ -1958,6 +1958,13 @@ def has_actionable_findings(body):
     if not body.strip():
         return False
 
+    # Round 1 on #887 (structure anchoring): the markers are matched in the
+    # structure the provider actually emits — an HTML comment
+    # ("<!-- cr-comment:v1:… -->", "<!-- actionable-findings-layout:v1 -->",
+    # "<!-- severity:major -->") — never as a bare substring anywhere in the
+    # body, which read marker-like text inside a REVIEWED FILE PATH as a
+    # finding. The badge shape stays covered by the alt-attribute check
+    # below, which is structure-anchored by construction.
     markers = (
         "actionable-findings-layout:v1",
         "cr-comment:v1:",
@@ -1967,7 +1974,7 @@ def has_actionable_findings(body):
         "severity:minor",
         "severity:trivial",
     )
-    if any(marker in body.lower() for marker in markers):
+    if any(f"<!-- {marker}" in body.lower() for marker in markers):
         return True
 
     if re.search(
@@ -1977,8 +1984,14 @@ def has_actionable_findings(body):
     ):
         return True
 
+    # Round 1 on #887: heading skipping stays INSIDE the line ([ \t], never
+    # \s*) — the same measured line-crossing pathology as the count-line
+    # detector (every line-start attempt rescanned all following blank
+    # lines). Heading detection, positive counts, and CRLF line endings
+    # keep their existing behavior (the heading prefix never anchors at a
+    # line end, so the \r? of the count-line detector is not needed here).
     if re.search(
-        r"""(?im)^\s*#{2,5}\s*(?:Actionable comments|Review comments|Architecture Findings|Inline Comments)\b""",
+        r"""(?im)^[ \t]*#{2,5}[ \t]*(?:Actionable comments|Review comments|Architecture Findings|Inline Comments)\b""",
         body,
     ):
         return True
