@@ -118,6 +118,37 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
                 "Checks passed.")
         gate.require_zero_findings(body, "test review")
 
+    def test_threadless_section_counts_still_block(self):
+        # Round 1 on #895: findings published as plain review-body text in
+        # the "Outside diff range comments" / "Nitpick comments" sections
+        # create NO review threads — the thread checks cannot see them, so
+        # the section's positive count line (quoted or bold) blocks here.
+        body = ("## Outside diff range comments\n\n"
+                "> [!NOTE]\n"
+                "> Some note.\n\n"
+                "**Actionable comments posted: 1**\n\n"
+                "## Nitpick comments\n\n"
+                "> **Actionable comments posted: 1**\n")
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+
+    def test_threadless_section_zero_counts_stay_clean(self):
+        body = ("## Nitpick comments\n\n**Actionable comments posted: 0**\n"
+                "## Outside diff range comments\n\n**Actionable comments posted: 0**\n")
+        gate.require_zero_findings(body, "test review")
+
+    def test_long_blocked_count_line_stays_linear(self):
+        # Round 1 on #895: the count pattern's optional-star groups split
+        # ambiguous space runs quadratically on almost-matching lines
+        # (measured 33ms → 131ms → 522ms per doubling). The star groups now
+        # consume at least one star and the split cannot be empty —
+        # measured 11ms → 22ms for the full detector (linear).
+        import time
+        body = "> **Actionable comments posted:" + " " * 8000 + "1" + " " * 8000 + "tail\n"
+        start = time.perf_counter()
+        gate.require_zero_findings(body, "test review")
+        self.assertLess(time.perf_counter() - start, 1.0)
+
     def test_real_count_after_an_earlier_closed_fence_example_still_blocks(self):
         # Round 1 on #892: a REAL unquoted count line following an earlier
         # closed fenced example stays detected — the fence masks only the

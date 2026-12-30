@@ -2056,7 +2056,20 @@ def has_actionable_findings(body):
     # 1000 blank lines, 13.61s at 2000) — and the optional \r keeps CRLF
     # bodies detected.
     if re.search(
-        r"""(?im)^[ \t]*\*{0,2}[ \t]*Actionable comments posted:[ \t]*[1-9]\d*[ \t]*\*{0,2}[ \t]*\r?$""",
+        r"""(?im)^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$""",
+        scan_text,
+    ):
+        return True
+
+    # Round 1 on #895 (threadless findings): positive counts also appear
+    # inside the "Outside diff range comments" and "Nitpick comments"
+    # sections (measured on this repository) — findings published as plain
+    # review-body text create NO review threads, so the thread checks
+    # cannot see them. The count line may be quoted ("> "); the section
+    # heading may be a Markdown heading or bold.
+    if re.search(
+        r"""(?is)(?:^|\n)[ \t]*(?:#{2,5}|\*\*)[ \t]*(?:Outside diff range comments|Nitpick comments)\b"""
+        r""".{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$""",
         scan_text,
     ):
         return True
@@ -2128,7 +2141,20 @@ def has_actionable_findings_pre_masked(masked_body):
     ):
         return True
     if re.search(
-        r"""(?im)^[ \t]*\*{0,2}[ \t]*Actionable comments posted:[ \t]*[1-9]\d*[ \t]*\*{0,2}[ \t]*\r?$""",
+        r"""(?im)^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$""",
+        body,
+    ):
+        return True
+
+    # Round 1 on #895 (threadless findings): positive counts also appear
+    # inside the "Outside diff range comments" and "Nitpick comments"
+    # sections (measured on this repository) — findings published as plain
+    # review-body text create NO review threads, so the thread checks
+    # cannot see them. The count line may be quoted ("> "); the section
+    # heading may be a Markdown heading or bold.
+    if re.search(
+        r"""(?is)(?:^|\n)[ \t]*(?:#{2,5}|\*\*)[ \t]*(?:Outside diff range comments|Nitpick comments)\b"""
+        r""".{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$""",
         body,
     ):
         return True
