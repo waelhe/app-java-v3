@@ -2082,6 +2082,21 @@ class DeclaringBotCommentRoundScanTests(unittest.TestCase):
         selected, skipped = declaration
         self.assertEqual(set(selected), {"src/A.java"})
 
+    def test_real_html_markers_inside_the_round_window_still_reject(self):
+        # Round 1 on #893: the real finding markers ARE HTML comments; the
+        # round-window basis keeps HTML comments visible (comment masking
+        # would hide them — measured) and only masks fences/inline spans
+        # and blanks declared lists. A real marker pair inside the round
+        # window must reject the round.
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                + self.RANGE + "\n\n"
+                "<!-- cr-comment:v1:abc123 -->\n"
+                "<!-- severity:major -->\n"
+                "A major finding.\n\n"
+                + self.DECL)
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            self.declare(self.comment(body))
+
 
 class FinalCandidateStateTests(unittest.TestCase):
     def candidate(self):

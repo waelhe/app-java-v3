@@ -2180,8 +2180,15 @@ def _blank_declared_lists(text):
                 replacements.append((opening.start(), block_end))
         if not replacements:
             return result
-        for start, end in sorted(replacements, reverse=True):
-            result = result[:start] + _blank(type("M", (), {"group": lambda self, s=start, e=end: result[s:e]})()) + result[end:]
+        # Capture the exact substrings BEFORE any splice: every replacement
+        # span is computed against the SAME text state, and the blanked form
+        # is character-for-character (newlines kept), so splicing them back
+        # in any order preserves offsets exactly.
+        captured = [(start, end, text[start:end]) for start, end in replacements]
+        for start, end, original in sorted(captured, reverse=True):
+            result = (result[:start]
+                      + re.sub(r"[^\n]", " ", original)
+                      + result[end:])
         return result
 
 
@@ -2803,10 +2810,22 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
     # indicator in a later round's entry is never hidden by an earlier
     # round's unclosed example — the earlier_range check runs on the same
     # basis, so a quoted range cannot hide the window either.
-    masked_comment = mask_inline_code_spans(scan_text)
+    # Round 1 on #893 (marker-preserving window): the window basis keeps
+    # HTML comments VISIBLE — the real finding markers ARE HTML comments
+    # (<!-- cr-comment:v1:… -->, <!-- severity:major -->) and the comment-
+    # masked basis hid them inside the round window (measured). Fences and
+    # inline spans are masked, declared file lists are blanked, and the
+    # window is scanned as-is with NO re-derived Markdown interpretation
+    # after the slice — re-parsing a truncated block could misread the
+    # structure that opened before it. Quoted markers inside fenced or
+    # inline examples stay hidden by those maskings; a listed file name
+    # stays blanked.
+    window_basis = _blank_declared_lists(
+        mask_inline_code_spans(mask_closed_markdown_fences(
+            comment.get("body") or "")))
     try:
         require_zero_findings(
-            masked_comment[round_start:section_end],
+            window_basis[round_start:section_end],
             f"CodeRabbit App review comment {comment.get('id')}",
         )
     except GateError as exc:
