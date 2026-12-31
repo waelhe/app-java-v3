@@ -1550,6 +1550,14 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
         # App-declaration, and service-check reads. A CodeRabbit thread can
         # be reopened during any of those requests, so re-read the shard's
         # thread store after the last of them before counting its review.
+        # Round 1 on #900 (final App-comment re-scan): the App-comment
+        # findings scan is re-run after those same reads too — the coverage
+        # declaration's source never gates it, so a marker published in a
+        # shard App comment during the final reads cannot survive a stale
+        # PASS even when every shard declared in the review body.
+        scan_current_app_comment_for_findings(
+            client, shard_number, shard["head_sha"],
+            f" on shard PR #{shard_number}")
         require_zero_findings_in_unresolved_threads(
             client.review_threads(shard_number),
             f"final review shard PR #{shard_number}")
@@ -1939,6 +1947,12 @@ def verify_final_candidate_state(client, number, candidate, initial_reviews,
     # during any of those requests, so re-read the candidate's thread store
     # now — after the last review/service read — while the candidate identity
     # read stays the final remote request before PASS.
+    # Round 1 on #900 (final App-comment re-scan): the candidate's App-comment
+    # findings scan is re-run after the same reads — the coverage
+    # declaration's source (review body or App comment) never gates it, so a
+    # marker published in an App comment during the final reads cannot
+    # survive a stale PASS.
+    scan_current_app_comment_for_findings(client, number, candidate["head"]["sha"])
     require_zero_findings_in_unresolved_threads(
         client.review_threads(number), f"final candidate PR #{number}")
 
@@ -2074,7 +2088,14 @@ def has_actionable_findings(body):
     # cannot see them. The count line may be quoted ("> "); the section
     # heading may be a Markdown heading or bold.
     if re.search(
-        r"""(?is)(?:^|\n)(?:[ \t]*>[ \t]*)*(?:<details\b[^>]*>\s*<summary\b[^>]*>\s*)?(?:#{2,5}|\*\*|<strong>)?[ \t]*[^\n<]{0,40}?(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
+        # Round 1 on #900 (linear quote prefix): each space belongs to
+        # exactly one part of the prefix — the repeated group ends at a
+        # quote mark (no trailing space class), and the space classes of the
+        # optional details/heading-marker groups precede their tokens, so a
+        # long quoted or space-padded prefix cannot split its spaces across
+        # overlapping repetitions (measured exponential blowup: "> " * 22 +
+        # "Walkthrough" cost ~5.9s under the old shape).
+        r"""(?is)(?:^|\n)(?:[ \t]*>)*(?:[ \t]*<details\b[^>]*>\s*<summary\b[^>]*>\s*)?(?:[ \t]*(?:#{2,5}|\*\*|<strong>))?[ \t]*[^\n<]{0,40}?(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
         # Round 1 on #898 + #899 (listed names, ordinary comments): the
         # heading check runs on the declaration-blanked, comment-masked
         # basis — a listed file named "src/Nitpick comments (2).java" must
@@ -2180,7 +2201,14 @@ def has_actionable_findings_pre_masked(masked_body):
     # whether or not an "Actionable comments posted" line follows; a zero
     # heading never blocks.
     if re.search(
-        r"""(?is)(?:^|\n)(?:[ \t]*>[ \t]*)*(?:<details\b[^>]*>\s*<summary\b[^>]*>\s*)?(?:#{2,5}|\*\*|<strong>)?[ \t]*[^\n<]{0,40}?(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
+        # Round 1 on #900 (linear quote prefix): each space belongs to
+        # exactly one part of the prefix — the repeated group ends at a
+        # quote mark (no trailing space class), and the space classes of the
+        # optional details/heading-marker groups precede their tokens, so a
+        # long quoted or space-padded prefix cannot split its spaces across
+        # overlapping repetitions (measured exponential blowup: "> " * 22 +
+        # "Walkthrough" cost ~5.9s under the old shape).
+        r"""(?is)(?:^|\n)(?:[ \t]*>)*(?:[ \t]*<details\b[^>]*>\s*<summary\b[^>]*>\s*)?(?:[ \t]*(?:#{2,5}|\*\*|<strong>))?[ \t]*[^\n<]{0,40}?(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
         line_anchors,
     ):
         return True
@@ -2986,8 +3014,8 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
     return comment, selected
 
 
-def current_app_comment_for_findings(client, comments, sha, login):
-    """Find the CURRENT CodeRabbit App issue comment bound to this head, for FINDINGS.
+def current_app_comments_for_findings(client, comments, sha, login):
+    """Find EVERY CodeRabbit App issue comment bound to this head, for FINDINGS.
 
     Separated from declaring_bot_comment's declaration-eligibility rules
     (round 1 on #898): a comment posted AFTER the newest review is exactly
@@ -2996,10 +3024,14 @@ def current_app_comment_for_findings(client, comments, sha, login):
     still see it. Identity rules stay: authored by the bot, published
     through the official CodeRabbit App, carrying the auto-generated
     marker, and containing a review-range block bound to this exact head.
-    Returns the comment dict or None.
+    Round 1 on #900 (scan all matching comments): creation order does not
+    decide which comment holds the newest content — a finding published
+    in an earlier comment is not erased by a later clean comment, so
+    EVERY matching comment is returned and scanned, not just the newest.
+    Returns the matching comments as a list (possibly empty).
     """
     marker = "coderabbit-ai-generated"
-    newest = None
+    matches = []
     for item in comments:
         if (item.get("user") or {}).get("login") != login:
             continue
@@ -3011,8 +3043,41 @@ def current_app_comment_for_findings(client, comments, sha, login):
         block = head_bound_block(body, sha)
         if block is None:
             continue
-        newest = item  # comments arrive chronologically; keep the last match
-    return newest
+        matches.append(item)
+    return matches
+
+
+def scan_current_app_comment_for_findings(client, number, sha, label_suffix=""):
+    """Scan every current CodeRabbit App issue comment bound to this head.
+
+    The shared findings window (round 1 on #899): the head-bound block
+    anchors the round, older review trails in a reused comment push the
+    window start to the newest range, and the zero-findings policy runs
+    pre-masked on the blanked basis. Used at the initial candidate/shard
+    reads AND re-run after the final review-history and service-check
+    reads (round 1 on #900): the coverage declaration's source never
+    gates this scan — an App comment is mutable evidence independent of
+    which review supplied the coverage.
+    """
+    comments = current_app_comments_for_findings(
+        client, client.issue_comments(number), sha, BOT)
+    for comment in comments:
+        body = comment.get("body") or ""
+        block = head_bound_block(body, sha)
+        if block is None:
+            continue
+        selected_range, section_end, scan_text = block
+        earlier = any(match.start() < selected_range.start()
+                       for match in REVIEWED_HEAD_RANGE.finditer(
+                           mask_inline_code_spans(scan_text)))
+        round_start = selected_range.start() if earlier else 0
+        window_basis = _blank_declared_lists(
+            mask_inline_code_spans(mask_closed_markdown_fences(body)))
+        require_zero_findings(
+            window_basis[round_start:section_end],
+            f"CodeRabbit App review comment {comment.get('id')}{label_suffix}",
+            pre_masked=True,
+        )
 
 
 def exact_review(reviews, review_id, sha, login, states):
@@ -3244,50 +3309,40 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             client, candidate_reviews, head_sha, BOT,
             candidate_merge_base, candidate_head_repo)
         candidate_head_pushed_at = _head_pushed_at(client, head_sha, candidate)
-        comment, comment_declaration = declaring_bot_comment(
-            client, client.issue_comments(number), candidate_reviews, head_sha, BOT,
-            head_pushed_at=candidate_head_pushed_at,
-            expected_range_start_sha=expected_start_sha,
-            with_skipped=True)
-        # Round 1 on #899 (source identity): app_declaration is created ONLY
-        # when the comment actually supplies the coverage (no review-body
-        # declaration exists); a review-body declaration keeps its own
-        # source identity. The findings scan below stays independent.
-        if comment is not None and declaration is None:
-            declaration = comment_declaration
-            review, declaration_source = comment, "CodeRabbit app comment"
-            selected, skipped = declaration
-            app_declaration = {
-                "head_pushed_at": candidate_head_pushed_at,
-                "expected_range_start_sha": expected_start_sha,
-                "comment_id": review.get("id"),
-                "selected": selected,
-                "skipped": sorted(skipped),
-            }
-        # Round 1 on #898 (findings/coverage separation): the CURRENT App
-        # comment for this head is scanned for findings through the
-        # lightweight lookup — its identity/head rules exclude stale
-        # comments, and it is NOT bound to declaring_bot_comment's
-        # review-round ordering (a comment posted after the newest review
-        # is the live one a new finding would land in).
-        findings_comment = current_app_comment_for_findings(
-            client, client.issue_comments(number), head_sha, BOT)
-        if findings_comment is not None:
-            findings_body = findings_comment.get("body") or ""
-            block = head_bound_block(findings_body, head_sha)
-            if block is not None:
-                selected_range, section_end, scan_text = block
-                earlier = any(match.start() < selected_range.start()
-                              for match in REVIEWED_HEAD_RANGE.finditer(
-                                  mask_inline_code_spans(scan_text)))
-                round_start = selected_range.start() if earlier else 0
-                window_basis = _blank_declared_lists(
-                    mask_inline_code_spans(mask_closed_markdown_fences(findings_body)))
-                require_zero_findings(
-                    window_basis[round_start:section_end],
-                    f"CodeRabbit App review comment {findings_comment.get('id')}",
-                    pre_masked=True,
-                )
+        # Round 1 on #900 (declaration parsing on demand): the App
+        # comment's coverage declaration is parsed ONLY when the review
+        # body supplied none — declaring_bot_comment enforces the
+        # declared-vs-listed file consistency and can reject an App
+        # comment whose declaration the valid body declaration never
+        # needed. The findings scan below stays independent and runs in
+        # both branches.
+        if declaration is None:
+            comment, comment_declaration = declaring_bot_comment(
+                client, client.issue_comments(number), candidate_reviews, head_sha, BOT,
+                head_pushed_at=candidate_head_pushed_at,
+                expected_range_start_sha=expected_start_sha,
+                with_skipped=True)
+            # Round 1 on #899 (source identity): app_declaration is created
+            # ONLY when the comment actually supplies the coverage; the
+            # body declaration keeps its own source identity.
+            if comment is not None:
+                declaration = comment_declaration
+                review, declaration_source = comment, "CodeRabbit app comment"
+                selected, skipped = declaration
+                app_declaration = {
+                    "head_pushed_at": candidate_head_pushed_at,
+                    "expected_range_start_sha": expected_start_sha,
+                    "comment_id": review.get("id"),
+                    "selected": selected,
+                    "skipped": sorted(skipped),
+                }
+        # Round 1 on #898 (findings/coverage separation) + #900 (scan all
+        # matching comments): the CURRENT App comments for this head are
+        # scanned for findings through the lightweight lookup — identity/
+        # head rules exclude stale comments, creation order does not pick
+        # a winner, and the scan is not bound to declaring_bot_comment's
+        # review-round ordering or to the coverage declaration's source.
+        scan_current_app_comment_for_findings(client, number, head_sha)
         # No review-body declaration AND no App-comment declaration:
         # coverage evidence is missing; the verdict gate above already ran
         # (GOOD_STATES enforced from the review objects). The need() below
@@ -3409,51 +3464,20 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         shard_merge_base = client.merge_base(base_sha, shard_head, shard_head_repo)
 
         shard_app_declaration = None
-        # Round 1 on #898 (findings/coverage separation): the shard's App
-        # comment is looked up and scanned whether the declaration came
-        # from the review body or the comment — same identity/head/round
-        # rules as the candidate path; a stale comment never qualifies.
+        # Round 1 on #898 (findings/coverage separation) + #900 (scan all
+        # matching comments): the shard's App comments are scanned for
+        # findings through the lightweight lookup — same identity/head
+        # rules as the candidate path, every matching comment scanned,
+        # and the scan runs whether the declaration came from the review
+        # body or the comment; a stale comment never qualifies.
         shard_declares_in_body = declares_processed_files(r.get("body", ""))
         expected_start_sha = expected_review_range_start(
             client, reviews, shard_head, BOT, shard_merge_base, shard_head_repo)
         shard_head_pushed_at = _head_pushed_at(client, shard_head, pull)
-        shard_comment, shard_comment_declaration = declaring_bot_comment(
-            client,
-            client.issue_comments(number_for_shard),
-            reviews,
-            shard_head,
-            BOT,
-            head_pushed_at=shard_head_pushed_at,
-            expected_range_start_sha=expected_start_sha,
-            with_skipped=True,
-        )
-        # Round 1 on #899 (shard findings independence): the shard's App
-        # comment is scanned for findings through the lightweight finder —
-        # independent of its eligibility as coverage evidence, exactly as
-        # the candidate path does. A declared finding affects the gate's
-        # verdict: the zero-findings policy applies to shards too.
-        shard_findings_comment = current_app_comment_for_findings(
-            client,
-            client.issue_comments(number_for_shard),
-            shard_head,
-            BOT,
-        )
-        if shard_findings_comment is not None:
-            shard_findings_body = shard_findings_comment.get("body") or ""
-            shard_block = head_bound_block(shard_findings_body, shard_head)
-            if shard_block is not None:
-                shard_range, shard_section_end, shard_scan = shard_block
-                shard_earlier = any(match.start() < shard_range.start()
-                                    for match in REVIEWED_HEAD_RANGE.finditer(
-                                        mask_inline_code_spans(shard_scan)))
-                shard_round_start = shard_range.start() if shard_earlier else 0
-                shard_window = _blank_declared_lists(
-                    mask_inline_code_spans(mask_closed_markdown_fences(shard_findings_body)))
-                require_zero_findings(
-                    shard_window[shard_round_start:shard_section_end],
-                    f"CodeRabbit App review comment {shard_findings_comment.get('id')} on shard PR #{number_for_shard}",
-                    pre_masked=True,
-                )
+        # Round 1 on #899 (shard findings independence): the zero-findings
+        # policy applies to shards too, independent of coverage-eligibility.
+        scan_current_app_comment_for_findings(
+            client, number_for_shard, shard_head, f" on shard PR #{number_for_shard}")
         if shard_declares_in_body:
             require_zero_findings(
                 r.get("body", ""),
@@ -3462,6 +3486,21 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             selected_files, skipped_files = processed_files(
                 r.get("body", ""), with_skipped=True)
         else:
+            # Round 1 on #900 (declaration parsing on demand): the App
+            # comment's coverage declaration is parsed ONLY when the shard
+            # review body supplied none — an invalid App declaration must
+            # not veto a valid body declaration, mirroring the candidate
+            # path. The findings scan above already ran independently.
+            shard_comment, shard_comment_declaration = declaring_bot_comment(
+                client,
+                client.issue_comments(number_for_shard),
+                reviews,
+                shard_head,
+                BOT,
+                head_pushed_at=shard_head_pushed_at,
+                expected_range_start_sha=expected_start_sha,
+                with_skipped=True,
+            )
             need(shard_comment is not None,
                  f"shard PR #{number_for_shard} review has no verified processed-file declaration")
             selected_files, skipped_files = shard_comment_declaration
@@ -3572,7 +3611,13 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     # re-read AFTER the final alternative-check reads, so a CodeRabbit
     # thread reopened on a shard during those requests cannot survive a
     # stale PASS; the candidate's own thread re-read below still follows.
+    # Round 1 on #900 (final App-comment re-scan): each shard's App-comment
+    # findings scan is re-run after those same reads, regardless of the
+    # shard's coverage-declaration source.
     for shard in shard_review_items:
+        scan_current_app_comment_for_findings(
+            client, shard["pr_number"], shard["head_sha"],
+            f" on shard PR #{shard['pr_number']}")
         require_zero_findings_in_unresolved_threads(
             client.review_threads(shard["pr_number"]),
             f"final review shard PR #{shard['pr_number']}")
@@ -3670,6 +3715,12 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
     # above can overlap a reopened CodeRabbit thread on the candidate.
     # Re-read the thread store after the last of them, keeping the candidate
     # identity read as the final remote request before PASS.
+    # Round 1 on #900 (final App-comment re-scan): the App-comment findings
+    # scan is re-run after those same reads — the coverage declaration's
+    # source never gates it, and app_declaration being absent (body-sourced
+    # coverage) must not skip it.
+    scan_current_app_comment_for_findings(
+        client, number, candidate["head"]["sha"])
     require_zero_findings_in_unresolved_threads(
         client.review_threads(number), f"final candidate PR #{number}")
 

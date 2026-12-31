@@ -2196,6 +2196,9 @@ class FinalCandidateStateTests(unittest.TestCase):
         class Client:
             def review_threads(self, number):
                 return []
+            def issue_comments(self, number):
+                return []
+
             def pull(self, number):
                 calls.append(("pull", number))
                 return candidate if calls.count(("pull", number)) == 1 else moved
@@ -2238,6 +2241,9 @@ class FinalCandidateStateTests(unittest.TestCase):
         class Client:
             def review_threads(self, number):
                 return []
+            def issue_comments(self, number):
+                return []
+
             def pull(self, number):
                 calls.append(("pull", number))
                 return shard_pull if number == 51 else candidate
@@ -2292,6 +2298,9 @@ class FinalCandidateStateTests(unittest.TestCase):
                 # CodeRabbit thread reopened during those requests.
                 return reopened_thread if len(thread_reads) > 1 else []
 
+            def issue_comments(self, number):
+                return []
+
             def pull(self, number):
                 return shard_pull if number == 51 else candidate
 
@@ -2326,6 +2335,9 @@ class FinalCandidateStateTests(unittest.TestCase):
                 # observes a clean store; the re-read after them observes a
                 # CodeRabbit thread reopened during those requests.
                 return reopened_thread if len(thread_reads) > 1 else []
+
+            def issue_comments(self, number):
+                return []
 
             def pull(self, number):
                 return candidate
@@ -2435,6 +2447,9 @@ class FinalCandidateStateTests(unittest.TestCase):
         class Client:
             def review_threads(self, number):
                 return []
+            def issue_comments(self, number):
+                return []
+
             def pull(self, number):
                 return shard_pull if number == 51 else candidate
 
@@ -4350,6 +4365,146 @@ class RunPathTests(ManifestTests):
         with self.assertRaisesRegex(gate.GateError, "zero-findings"):
             self.run_gate(client)
 
+    def test_candidate_app_comment_marker_is_scanned_even_when_a_later_comment_is_clean(self):
+        # Round 1 on #900 (scan all matching comments): creation order does
+        # not pick a winner — a marker published in an EARLIER App comment
+        # bound to the head is not erased by a LATER clean comment on the
+        # same head; every matching comment is scanned.
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        marker_body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                       "Reviewing files that changed from the base of the PR and between "
+                       + self.trusted_base + " and head-A.\n\n"
+                       "<!-- severity:major -->\n"
+                       "A major finding in the earlier candidate App comment.\n")
+        clean_body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                      "Reviewing files that changed from the base of the PR and between "
+                      + self.trusted_base + " and head-A.\n\n"
+                      "Clean summary — no findings published in this round.\n")
+        client._comments.setdefault(50, []).append({
+            "id": 801, "node_id": "IC_candidate_marker",
+            "user": {"login": gate.BOT},
+            "performed_via_github_app": {"slug": "coderabbitai"},
+            "body": marker_body,
+            "created_at": "2026-12-12T12:10:00Z",
+            "updated_at": "2026-12-12T12:10:00Z",
+        })
+        client._comments[50].append({
+            "id": 802, "node_id": "IC_candidate_clean",
+            "user": {"login": gate.BOT},
+            "performed_via_github_app": {"slug": "coderabbitai"},
+            "body": clean_body,
+            "created_at": "2026-12-12T12:20:00Z",
+            "updated_at": "2026-12-12T12:20:00Z",
+        })
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            self.run_gate(client)
+
+    def test_invalid_candidate_app_declaration_is_not_parsed_when_body_declares(self):
+        # Round 1 on #900 (declaration parsing on demand): the App comment
+        # declares 2 files but lists 1 — declaring_bot_comment would reject
+        # it — yet the review body already declared the coverage, so the
+        # App declaration is never parsed and the gate passes. The findings
+        # scan still reads the comment (clean of markers here).
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        bad_declaration_body = (
+            "<!-- coderabbit-ai-generated:v1 -->\n\n"
+            "Reviewing files that changed from the base of the PR and between "
+            + self.trusted_base + " and head-A.\n\n"
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT2 + "src/A.java" + BT2 + "\n</dd></dl></details>")
+        client._comments.setdefault(50, []).append({
+            "id": 803, "node_id": "IC_candidate_bad_declaration",
+            "user": {"login": gate.BOT},
+            "performed_via_github_app": {"slug": "coderabbitai"},
+            "body": bad_declaration_body,
+            "created_at": "2026-12-12T10:30:00Z",
+            "updated_at": "2026-12-12T10:30:00Z",
+        })
+        self.assertIsNone(self.run_gate(client))
+
+    def test_invalid_shard_app_declaration_is_not_parsed_when_body_declares(self):
+        # Round 1 on #900 (shard mirror): the shard review body declares
+        # its coverage, so the shard's App comment — which would fail the
+        # declared-vs-listed consistency check — is never parsed.
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        bad_declaration_body = (
+            "<!-- coderabbit-ai-generated:v1 -->\n\n"
+            "Reviewing files that changed from the base of the PR and between "
+            + self.trusted_base + " and shard-head-A.\n\n"
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT2 + "src/B.java" + BT2 + "\n</dd></dl></details>")
+        client._comments.setdefault(51, []).append({
+            "id": 804, "node_id": "IC_shard_bad_declaration",
+            "user": {"login": gate.BOT},
+            "performed_via_github_app": {"slug": "coderabbitai"},
+            "body": bad_declaration_body,
+            "created_at": "2026-12-12T10:01:00Z",
+            "updated_at": "2026-12-12T10:01:00Z",
+        })
+        self.assertIsNone(self.run_gate(client))
+
+    def test_late_candidate_app_comment_marker_is_rejected_after_final_reads(self):
+        # Round 1 on #900 (final App-comment re-scan): the marker-bearing
+        # App comment appears only after the final review-history reads —
+        # the initial scan observes a clean store, so only the re-scan
+        # after the final reads can catch it, with the coverage sourced
+        # from the review body (app_declaration absent).
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        late_body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                     "Reviewing files that changed from the base of the PR and between "
+                     + self.trusted_base + " and head-A.\n\n"
+                     "<!-- severity:major -->\n"
+                     "A late finding published during the final reads.\n")
+        late_comment = {
+            "id": 805, "node_id": "IC_candidate_late_marker",
+            "user": {"login": gate.BOT},
+            "performed_via_github_app": {"slug": "coderabbitai"},
+            "body": late_body,
+            "created_at": "2026-12-12T12:30:00Z",
+            "updated_at": "2026-12-12T12:30:00Z",
+        }
+        orig = client.issue_comments
+
+        def late_marker(number):
+            if number == 50 and client.calls.count(("reviews", 50)) >= 2:
+                client.calls.append(("issue_comments", number))
+                return [late_comment]
+            return orig(number)
+
+        client.issue_comments = late_marker
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            self.run_gate(client)
+
+    def test_late_shard_app_comment_marker_is_rejected_after_final_reads(self):
+        # Round 1 on #900 (shard mirror of the final re-scan): the marker
+        # appears on the shard PR only after the shard's final
+        # review-history read inside the final verification loop.
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        late_body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                     "Reviewing files that changed from the base of the PR and between "
+                     + self.trusted_base + " and shard-head-A.\n\n"
+                     "<!-- severity:major -->\n"
+                     "A late shard finding published during the final reads.\n")
+        late_comment = {
+            "id": 806, "node_id": "IC_shard_late_marker",
+            "user": {"login": gate.BOT},
+            "performed_via_github_app": {"slug": "coderabbitai"},
+            "body": late_body,
+            "created_at": "2026-12-12T12:30:00Z",
+            "updated_at": "2026-12-12T12:30:00Z",
+        }
+        orig = client.issue_comments
+
+        def late_marker(number):
+            if number == 51 and client.calls.count(("reviews", 51)) >= 2:
+                client.calls.append(("issue_comments", number))
+                return [late_comment]
+            return orig(number)
+
+        client.issue_comments = late_marker
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            self.run_gate(client)
+
     def test_candidate_thread_reopened_after_the_final_review_reads_fails_closed(self):
         # A CodeRabbit thread reopened while the gate is already reading the
         # candidate's final review-history snapshots must still fail the
@@ -4704,6 +4859,7 @@ class RunPathTests(ManifestTests):
         self.assertEqual(
             [call for call in stable_client.calls if call == ("issue_comments", 50)],
             [("issue_comments", 50), ("issue_comments", 50),
+             ("issue_comments", 50), ("issue_comments", 50),
              ("issue_comments", 50), ("issue_comments", 50),
              ("issue_comments", 50), ("issue_comments", 50),
              ("issue_comments", 50), ("issue_comments", 50)],

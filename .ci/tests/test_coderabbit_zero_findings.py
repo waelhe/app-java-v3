@@ -153,6 +153,41 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
         gate.require_zero_findings(body, "test review")
         self.assertLess(time.perf_counter() - start, 1.0)
 
+    def test_long_quoted_prefix_scans_linearly(self):
+        # Round 1 on #900 (linear quote prefix): the repeated quote group
+        # ends at a quote mark and holds no trailing space class, so a
+        # deeply quoted walkthrough line cannot split its spaces across
+        # overlapping repetitions. Measured before the fix: "> " * 22 +
+        # "Walkthrough" cost ~5.9s (exponential); after: milliseconds.
+        import time
+        body = "> " * 500 + "Walkthrough\n"
+        start = time.perf_counter()
+        gate.require_zero_findings(body, "test review")
+        self.assertLess(time.perf_counter() - start, 1.0)
+
+    def test_long_space_run_before_heading_scans_linearly(self):
+        # Round 1 on #900: a long single run of spaces before a results
+        # heading is consumed by one unbounded space class — no
+        # per-position repetition split.
+        import time
+        body = " " * 4000 + "Nitpick comments (1)\n"
+        start = time.perf_counter()
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+        self.assertLess(time.perf_counter() - start, 1.0)
+
+    def test_quoted_heading_with_count_still_detected(self):
+        # Round 1 on #900 (regression guard for the linear prefix): quoted
+        # results headings — singly, multiply, and with a details block —
+        # still block.
+        for body in (
+            "> ## Nitpick comments (1)\n",
+            "> > > ## Outside diff range comments (2)\n",
+            "> <details><summary>Nitpick comments (3)</summary>\n",
+        ):
+            with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+                gate.require_zero_findings(body, "test review")
+
     def test_threadless_section_zero_counts_stay_clean(self):
         body = ("## Nitpick comments\n\n**Actionable comments posted: 0**\n"
                 "## Outside diff range comments\n\n**Actionable comments posted: 0**\n")
