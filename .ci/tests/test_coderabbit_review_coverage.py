@@ -4365,6 +4365,31 @@ class RunPathTests(ManifestTests):
         with self.assertRaisesRegex(gate.GateError, "zero-findings"):
             self.run_gate(client)
 
+    def test_candidate_app_comment_earlier_same_head_block_marker_is_scanned(self):
+        # Round 1 on #901 (every same-head block): a reused App comment
+        # carrying TWO review-range blocks ending at the current head —
+        # the earlier block holds a marker, the later block is clean. The
+        # newest block never erases the earlier round's finding.
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        range_line = ("Reviewing files that changed from the base of the PR and between "
+                     + self.trusted_base + " and head-A.\n\n")
+        two_block_body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                          + range_line
+                          + "<!-- severity:major -->\n"
+                          "A major finding in the earlier same-head block.\n\n"
+                          + range_line
+                          + "Clean re-review on the same head — no findings.\n")
+        client._comments.setdefault(50, []).append({
+            "id": 807, "node_id": "IC_candidate_two_blocks",
+            "user": {"login": gate.BOT},
+            "performed_via_github_app": {"slug": "coderabbitai"},
+            "body": two_block_body,
+            "created_at": "2026-12-12T12:05:00Z",
+            "updated_at": "2026-12-12T12:05:00Z",
+        })
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            self.run_gate(client)
+
     def test_candidate_app_comment_marker_is_scanned_even_when_a_later_comment_is_clean(self):
         # Round 1 on #900 (scan all matching comments): creation order does
         # not pick a winner — a marker published in an EARLIER App comment

@@ -188,6 +188,38 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
             with self.assertRaisesRegex(gate.GateError, "zero-findings"):
                 gate.require_zero_findings(body, "test review")
 
+    def test_unclosed_declaration_does_not_mask_later_markers(self):
+        # Round 1 on #901 (unclosed declaration): a declaration without
+        # </details> blanks only its bullet name lines — a severity marker
+        # published after the file list stays visible and rejects.
+        bt = chr(96)
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                "<details><summary>Files selected for processing: 1</summary>\n"
+                "<dl><dd>\n* " + bt + "src/A.java" + bt + "\n</dd></dl>\n\n"
+                "<!-- severity:major -->\n"
+                "A major finding after the unterminated declaration.\n")
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+
+    def test_unclosed_declaration_still_masks_listed_names(self):
+        # Round 1 on #901 (unclosed declaration, guard): the listed names
+        # themselves stay masked — an unterminated skipped-file list with a
+        # heading-shaped plain name must not read as a findings heading.
+        body = ("<details><summary>Files skipped from review: 1</summary>\n"
+                "<dl><dd>\n* src/Nitpick comments (2).java\n</dd></dl>\n"
+                "\nClean summary after the unterminated list.\n")
+        gate.require_zero_findings(body, "test review")
+
+    def test_unclosed_plain_name_list_with_marker_still_rejects(self):
+        # Round 1 on #901 (unclosed declaration): the plain-name form too —
+        # names masked, the marker after the list visible.
+        body = ("<details><summary>Files skipped from review: 1</summary>\n"
+                "<dl><dd>\n* src/Nitpick comments (2).java\n</dd></dl>\n\n"
+                "<!-- severity:major -->\n"
+                "A major finding after the unterminated skipped list.\n")
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+
     def test_threadless_section_zero_counts_stay_clean(self):
         body = ("## Nitpick comments\n\n**Actionable comments posted: 0**\n"
                 "## Outside diff range comments\n\n**Actionable comments posted: 0**\n")

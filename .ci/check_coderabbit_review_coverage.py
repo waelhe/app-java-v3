@@ -2307,6 +2307,9 @@ def _blank_declared_lists(text):
     entity-escaped, or plain headings) to find the declaration blocks, then
     blanks each block character-for-character (newlines preserved) so the
     badge checks can never read a LISTED FILE NAME as badge structure.
+    An UNCLOSED declaration (no ``</details>``) blanks only its bullet name
+    lines: the undelimited tail stays visible for the findings scan —
+    blanking it would swallow failure markers published after the list.
     """
     def _blank(match):
         return re.sub(r"[^\n]", " ", match.group(0))
@@ -2333,11 +2336,33 @@ def _blank_declared_lists(text):
             title_source = before_boundary[:closing.start()] if closing else before_boundary
             title = " ".join(unescape(re.sub(r"<[^>]*>", "", title_source)).split())
             if _is_processed_files_title(title) or re.match(r"^Files\s+skipped\b", title, re.I):
-                block_end = (discovery.find("</details>", opening.start())
-                             if details_close else next_open)
                 if details_close:
+                    # Well-formed declaration: blank the whole block through
+                    # its closing tag — bounded by the tag itself.
                     block_end = opening.end() + details_close.end()
-                replacements.append((opening.start(), block_end))
+                    replacements.append((opening.start(), block_end))
+                elif closing is not None:
+                    # Round 1 on #901 (unclosed declaration): blank ONLY the
+                    # bullet name lines of the section. The previous
+                    # whole-block blanking ran to the next summary or the
+                    # end of text, swallowing every failure marker published
+                    # after an unterminated declaration. Listed names stay
+                    # masked (they must not masquerade as headings or
+                    # badges), and the text after the list stays VISIBLE
+                    # for the findings scan — an undelimited declaration
+                    # fails visibly, the same deliberate-visibility rule
+                    # that governs unclosed Markdown fences.
+                    section_start = opening.end() + closing.end()
+                    section_text = discovery[section_start:next_open]
+                    for bullet in re.finditer(
+                            r"(?m)^[ \t]*[*-][ \t]+[^\n]*", section_text):
+                        replacements.append(
+                            (section_start + bullet.start(),
+                             section_start + bullet.end()))
+                # An unterminated <summary> title cannot open a name region:
+                # the title text itself is never a findings heading, and
+                # blanking past an unterminated summary would repeat the
+                # same fail-open swallow this round closes.
         if not replacements:
             return result
         # Capture the exact substrings BEFORE any splice: every replacement
@@ -3057,27 +3082,45 @@ def scan_current_app_comment_for_findings(client, number, sha, label_suffix=""):
     reads AND re-run after the final review-history and service-check
     reads (round 1 on #900): the coverage declaration's source never
     gates this scan — an App comment is mutable evidence independent of
-    which review supplied the coverage.
+    which review supplied the coverage. Round 1 on #901: EVERY block
+    ending at the current head is scanned as its own window — a reused
+    comment republishing the same head's range after a re-review carries
+    two same-head rounds, and the newest clean block never erases a
+    finding published in the earlier one.
     """
     comments = current_app_comments_for_findings(
         client, client.issue_comments(number), sha, BOT)
     for comment in comments:
         body = comment.get("body") or ""
-        block = head_bound_block(body, sha)
-        if block is None:
-            continue
-        selected_range, section_end, scan_text = block
-        earlier = any(match.start() < selected_range.start()
-                       for match in REVIEWED_HEAD_RANGE.finditer(
-                           mask_inline_code_spans(scan_text)))
-        round_start = selected_range.start() if earlier else 0
+        # Round 1 on #901 (every same-head block): a reused comment can
+        # carry MULTIPLE review-range blocks ending at the current head —
+        # a re-review on the same head republishes the range line in the
+        # same reused comment. The newest block alone (head_bound_block's
+        # declaration selection) is not the whole round story: an EARLIER
+        # same-head block carrying a finding must not be erased by a later
+        # clean block. Every block ending at this head is scanned as its
+        # own window — the FIRST block's window starts at the comment start
+        # (its preamble is current-round content, the #884/#885 measured
+        # shape), any other block's window starts at its own range line
+        # (the preceding text belongs to other rounds), and each window
+        # ends where the next range block begins. The coverage
+        # declaration's own selection in head_bound_block is unchanged.
+        scan_text = mask_closed_html_comments(mask_closed_markdown_fences(body))
+        markup_text = mask_inline_code_spans(scan_text)
+        ranges = list(REVIEWED_HEAD_RANGE.finditer(markup_text))
         window_basis = _blank_declared_lists(
             mask_inline_code_spans(mask_closed_markdown_fences(body)))
-        require_zero_findings(
-            window_basis[round_start:section_end],
-            f"CodeRabbit App review comment {comment.get('id')}{label_suffix}",
-            pre_masked=True,
-        )
+        for index, selected_range in enumerate(ranges):
+            if selected_range.group(2) != sha:
+                continue
+            section_end = (ranges[index + 1].start()
+                           if index + 1 < len(ranges) else len(scan_text))
+            round_start = selected_range.start() if index > 0 else 0
+            require_zero_findings(
+                window_basis[round_start:section_end],
+                f"CodeRabbit App review comment {comment.get('id')}{label_suffix}",
+                pre_masked=True,
+            )
 
 
 def exact_review(reviews, review_id, sha, login, states):
