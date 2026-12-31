@@ -2095,7 +2095,7 @@ def has_actionable_findings(body):
         # long quoted or space-padded prefix cannot split its spaces across
         # overlapping repetitions (measured exponential blowup: "> " * 22 +
         # "Walkthrough" cost ~5.9s under the old shape).
-        r"""(?is)(?:^|\n)(?:[ \t]*>)*(?:[ \t]*<details\b[^>]*>\s*<summary\b[^>]*>\s*)?(?:[ \t]*(?:#{2,5}|\*\*|<strong>))?[ \t]*[^\n<]{0,40}?(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
+        r"""(?is)(?:^|\n)(?:[ \t]*>)*(?:[ \t]*<details\b[^>]*>(?:[ \t]*\n[ \t]*>)*(?:[ \t]*\n)*[ \t]*<summary\b[^>]*>\s*)?(?:[ \t]*(?:#{2,5}|\*\*|<strong>))?[ \t]*[^\n<]{0,40}?(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
         # Round 1 on #898 + #899 (listed names, ordinary comments): the
         # heading check runs on the declaration-blanked, comment-masked
         # basis — a listed file named "src/Nitpick comments (2).java" must
@@ -2208,7 +2208,7 @@ def has_actionable_findings_pre_masked(masked_body):
         # long quoted or space-padded prefix cannot split its spaces across
         # overlapping repetitions (measured exponential blowup: "> " * 22 +
         # "Walkthrough" cost ~5.9s under the old shape).
-        r"""(?is)(?:^|\n)(?:[ \t]*>)*(?:[ \t]*<details\b[^>]*>\s*<summary\b[^>]*>\s*)?(?:[ \t]*(?:#{2,5}|\*\*|<strong>))?[ \t]*[^\n<]{0,40}?(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
+        r"""(?is)(?:^|\n)(?:[ \t]*>)*(?:[ \t]*<details\b[^>]*>(?:[ \t]*\n[ \t]*>)*(?:[ \t]*\n)*[ \t]*<summary\b[^>]*>\s*)?(?:[ \t]*(?:#{2,5}|\*\*|<strong>))?[ \t]*[^\n<]{0,40}?(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
         line_anchors,
     ):
         return True
@@ -3348,18 +3348,22 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         # comment for this head. declaring_bot_comment's own identity,
         # head, and round rules exclude stale comments; a comment failing
         # those rules (None) is not evidence of anything.
-        expected_start_sha = expected_review_range_start(
-            client, candidate_reviews, head_sha, BOT,
-            candidate_merge_base, candidate_head_repo)
-        candidate_head_pushed_at = _head_pushed_at(client, head_sha, candidate)
         # Round 1 on #900 (declaration parsing on demand): the App
         # comment's coverage declaration is parsed ONLY when the review
         # body supplied none — declaring_bot_comment enforces the
         # declared-vs-listed file consistency and can reject an App
         # comment whose declaration the valid body declaration never
         # needed. The findings scan below stays independent and runs in
-        # both branches.
+        # both branches. Round 1 on #902 (freshness data on demand): the
+        # range-baseline and branch-push computations moved INSIDE the
+        # no-body-declaration branch — an unreadable branch activity must
+        # not reject coverage that never uses App-comment freshness; the
+        # findings scan needs neither value.
         if declaration is None:
+            expected_start_sha = expected_review_range_start(
+                client, candidate_reviews, head_sha, BOT,
+                candidate_merge_base, candidate_head_repo)
+            candidate_head_pushed_at = _head_pushed_at(client, head_sha, candidate)
             comment, comment_declaration = declaring_bot_comment(
                 client, client.issue_comments(number), candidate_reviews, head_sha, BOT,
                 head_pushed_at=candidate_head_pushed_at,
@@ -3514,11 +3518,13 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         # and the scan runs whether the declaration came from the review
         # body or the comment; a stale comment never qualifies.
         shard_declares_in_body = declares_processed_files(r.get("body", ""))
-        expected_start_sha = expected_review_range_start(
-            client, reviews, shard_head, BOT, shard_merge_base, shard_head_repo)
-        shard_head_pushed_at = _head_pushed_at(client, shard_head, pull)
         # Round 1 on #899 (shard findings independence): the zero-findings
         # policy applies to shards too, independent of coverage-eligibility.
+        # Round 1 on #902 (freshness data on demand): the range-baseline and
+        # branch-push computations moved inside the no-body-declaration
+        # branch below — an unreadable branch activity must not reject
+        # coverage that never uses App-comment freshness; the findings
+        # scan needs neither value.
         scan_current_app_comment_for_findings(
             client, number_for_shard, shard_head, f" on shard PR #{number_for_shard}")
         if shard_declares_in_body:
@@ -3534,6 +3540,9 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             # review body supplied none — an invalid App declaration must
             # not veto a valid body declaration, mirroring the candidate
             # path. The findings scan above already ran independently.
+            expected_start_sha = expected_review_range_start(
+                client, reviews, shard_head, BOT, shard_merge_base, shard_head_repo)
+            shard_head_pushed_at = _head_pushed_at(client, shard_head, pull)
             shard_comment, shard_comment_declaration = declaring_bot_comment(
                 client,
                 client.issue_comments(number_for_shard),

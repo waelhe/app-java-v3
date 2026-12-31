@@ -220,6 +220,41 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "zero-findings"):
             gate.require_zero_findings(body, "test review")
 
+    def test_quoted_details_summary_heading_detected(self):
+        # Round 1 on #902: a quoted <details> whose <summary> starts its own
+        # quoted line — the quote prefix between the two tags was not
+        # consumed before. The heading's own positive count blocks.
+        body = ("**Actionable comments posted: 0**\n"
+                "> <details>\n"
+                "> <summary>⚠️ Outside diff range comments (2)</summary>\n"
+                "> Finding text\n"
+                "> </details>\n")
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+
+    def test_quoted_details_summary_zero_count_stays_clean(self):
+        # Round 1 on #902 (guard): the same quoted shape with a zero count
+        # stays acceptable — zero never blocks.
+        body = ("**Actionable comments posted: 0**\n"
+                "> <details>\n"
+                "> <summary>⚠️ Outside diff range comments (0)</summary>\n"
+                "> Nothing found in the outside range.\n"
+                "> </details>\n")
+        gate.require_zero_findings(body, "test review")
+
+    def test_quoted_blank_lines_between_details_and_summary_detected(self):
+        # Round 1 on #902 (linearity + coverage): multiple quoted lines —
+        # including blank quoted lines — between <details> and <summary>
+        # are consumed linearly and the heading still blocks.
+        body = ("> <details>\n"
+                "> \n"
+                "> \n"
+                "> <summary>Nitpick comments (2)</summary>\n"
+                "> Nit text\n"
+                "> </details>\n")
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            gate.require_zero_findings(body, "test review")
+
     def test_threadless_section_zero_counts_stay_clean(self):
         body = ("## Nitpick comments\n\n**Actionable comments posted: 0**\n"
                 "## Outside diff range comments\n\n**Actionable comments posted: 0**\n")

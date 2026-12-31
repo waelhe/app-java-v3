@@ -4365,6 +4365,31 @@ class RunPathTests(ManifestTests):
         with self.assertRaisesRegex(gate.GateError, "zero-findings"):
             self.run_gate(client)
 
+    def test_unreadable_branch_activity_does_not_reject_body_declared_candidate(self):
+        # Round 1 on #902 (freshness data on demand): the range-baseline and
+        # branch-push computations run only in the App-declaration branch —
+        # a body-declaring candidate with APPROVED review passes even when
+        # branch activity is unreadable.
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+
+        def raising_push_time(branch, head_sha, source_repo=None):
+            raise gate.GateError("branch activity unreadable (test)")
+
+        client.branch_push_time = raising_push_time
+        self.assertIsNone(self.run_gate(client))
+
+    def test_unreadable_branch_activity_does_not_reject_body_declared_shard(self):
+        # Round 1 on #902 (shard mirror): same rule on the shard path — the
+        # shard review body declares its coverage, so the shard's branch
+        # activity is never consulted.
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+
+        def raising_push_time(branch, head_sha, source_repo=None):
+            raise gate.GateError("branch activity unreadable (test)")
+
+        client.branch_push_time = raising_push_time
+        self.assertIsNone(self.run_gate(client))
+
     def test_candidate_app_comment_earlier_same_head_block_marker_is_scanned(self):
         # Round 1 on #901 (every same-head block): a reused App comment
         # carrying TWO review-range blocks ending at the current head —
