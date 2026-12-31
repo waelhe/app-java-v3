@@ -4316,6 +4316,40 @@ class RunPathTests(ManifestTests):
                 "unresolved CodeRabbit inline comment in final review shard PR #51"):
             self.run_gate(client)
 
+    def test_shard_app_comment_findings_scanned_independent_of_coverage_eligibility(self):
+        # Round 1 on #899 (shard findings independence): a shard whose
+        # review body declares coverage (so the App comment is NOT the
+        # coverage source) still has its App comment scanned for findings
+        # through the lightweight finder — a real marker there rejects.
+        client = self._partial_direct_candidate_with_shard(["src/B.java"])
+        # Shard App comment: bound to the shard head, carries a marker.
+        shard_app_body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                          "Reviewing files that changed from the base of the PR and between "
+                          + self.trusted_base + " and shard-head-A.\n\n"
+                          "<!-- severity:major -->\n"
+                          "A major finding in the shard App comment.\n\n"
+                          "<details><summary>Files selected for processing: 1</summary>\n"
+                          "<dl><dd>\n* `src/B.java`\n</dd></dl></details>")
+        client._comments.setdefault(51, []).append({
+            "id": 811, "node_id": "IC_shard_findings",
+            "user": {"login": gate.BOT},
+            "performed_via_github_app": {"slug": "coderabbitai"},
+            "body": shard_app_body,
+            "created_at": "2026-12-12T12:00:00Z",
+            "updated_at": "2026-12-12T12:00:00Z",
+        })
+        orig = client.comment_editors
+        def ce(comments):
+            result = orig(comments)
+            for c in comments:
+                if c.get("node_id") == "IC_shard_findings" and c["node_id"] not in result:
+                    result[c["node_id"]] = {"editor": None, "last_edited_at": None,
+                                            "body": c["body"], "updated_at": c["updated_at"]}
+            return result
+        client.comment_editors = ce
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            self.run_gate(client)
+
     def test_candidate_thread_reopened_after_the_final_review_reads_fails_closed(self):
         # A CodeRabbit thread reopened while the gate is already reading the
         # candidate's final review-history snapshots must still fail the

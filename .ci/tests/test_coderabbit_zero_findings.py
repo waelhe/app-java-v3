@@ -132,6 +132,27 @@ class CodeRabbitZeroFindingsTests(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, "zero-findings"):
             gate.require_zero_findings(body, "test review")
 
+    def test_heading_quoted_inside_ordinary_html_comment_stays_clean(self):
+        # Round 1 on #899: a findings heading quoted inside an ordinary
+        # HTML comment must not read as a section heading — the heading
+        # check runs on the comment-masked basis.
+        body = "<!--\n## Nitpick comments (1)\n-->\n"
+        gate.require_zero_findings(body, "test review")
+
+    def test_long_hidden_path_in_declaration_scans_without_slowness(self):
+        # Round 1 on #899 (overlapping space groups): the heading regex
+        # parses the line prefix once — a long single path accepted by the
+        # declaration parser scans fast (measured ~22ms for a 2000-char
+        # path, linear).
+        import time
+        bt = chr(96)
+        long_path = "src/" + "a" * 2000 + "/deep/Nitpick comments (2).java"
+        body = ("<details><summary>Files selected for processing: 1</summary>\n"
+                "<dl><dd>\n* " + bt + long_path + bt + "\n</dd></dl></details>")
+        start = time.perf_counter()
+        gate.require_zero_findings(body, "test review")
+        self.assertLess(time.perf_counter() - start, 1.0)
+
     def test_threadless_section_zero_counts_stay_clean(self):
         body = ("## Nitpick comments\n\n**Actionable comments posted: 0**\n"
                 "## Outside diff range comments\n\n**Actionable comments posted: 0**\n")

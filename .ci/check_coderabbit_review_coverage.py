@@ -2074,12 +2074,15 @@ def has_actionable_findings(body):
     # cannot see them. The count line may be quoted ("> "); the section
     # heading may be a Markdown heading or bold.
     if re.search(
-        r"""(?is)(?:^|\n)[ \t]*(?:>[ \t]*)*(?:<details\b[^>]*>\s*(?:<summary\b[^>]*>\s*)?)?(?:#{2,5}|\*\*|<strong>)?[ \t]*(?:[^\n<]{0,40}?)[ \t]*(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
-        # Round 1 on #898 (listed names): the heading check runs on the
-        # declaration-blanked basis — a listed file named "src/Nitpick
-        # comments (2).java" must not read as a section heading. Blanking
-        # keeps headings (they are not inside declaration lists) intact.
-        badge_text,
+        r"""(?is)(?:^|\n)(?:[ \t]*>[ \t]*)*(?:<details\b[^>]*>\s*<summary\b[^>]*>\s*)?(?:#{2,5}|\*\*|<strong>)?[ \t]*[^\n<]{0,40}?(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
+        # Round 1 on #898 + #899 (listed names, ordinary comments): the
+        # heading check runs on the declaration-blanked, comment-masked
+        # basis — a listed file named "src/Nitpick comments (2).java" must
+        # not read as a heading, and a heading quoted inside an ordinary
+        # HTML comment must not either. Blanking keeps headings (they are
+        # not inside declaration lists) intact; special CodeRabbit markers
+        # keep their comment-preserving basis elsewhere.
+        badge_scan,
     ):
         return True
 
@@ -2177,7 +2180,7 @@ def has_actionable_findings_pre_masked(masked_body):
     # whether or not an "Actionable comments posted" line follows; a zero
     # heading never blocks.
     if re.search(
-        r"""(?is)(?:^|\n)[ \t]*(?:>[ \t]*)*(?:<details\b[^>]*>\s*(?:<summary\b[^>]*>\s*)?)?(?:#{2,5}|\*\*|<strong>)?[ \t]*(?:[^\n<]{0,40}?)[ \t]*(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
+        r"""(?is)(?:^|\n)(?:[ \t]*>[ \t]*)*(?:<details\b[^>]*>\s*<summary\b[^>]*>\s*)?(?:#{2,5}|\*\*|<strong>)?[ \t]*[^\n<]{0,40}?(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
         line_anchors,
     ):
         return True
@@ -3246,9 +3249,12 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             head_pushed_at=candidate_head_pushed_at,
             expected_range_start_sha=expected_start_sha,
             with_skipped=True)
-        if comment is not None:
-            if declaration is None:
-                declaration = comment_declaration
+        # Round 1 on #899 (source identity): app_declaration is created ONLY
+        # when the comment actually supplies the coverage (no review-body
+        # declaration exists); a review-body declaration keeps its own
+        # source identity. The findings scan below stays independent.
+        if comment is not None and declaration is None:
+            declaration = comment_declaration
             review, declaration_source = comment, "CodeRabbit app comment"
             selected, skipped = declaration
             app_declaration = {
@@ -3421,6 +3427,33 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             expected_range_start_sha=expected_start_sha,
             with_skipped=True,
         )
+        # Round 1 on #899 (shard findings independence): the shard's App
+        # comment is scanned for findings through the lightweight finder —
+        # independent of its eligibility as coverage evidence, exactly as
+        # the candidate path does. A declared finding affects the gate's
+        # verdict: the zero-findings policy applies to shards too.
+        shard_findings_comment = current_app_comment_for_findings(
+            client,
+            client.issue_comments(number_for_shard),
+            shard_head,
+            BOT,
+        )
+        if shard_findings_comment is not None:
+            shard_findings_body = shard_findings_comment.get("body") or ""
+            shard_block = head_bound_block(shard_findings_body, shard_head)
+            if shard_block is not None:
+                shard_range, shard_section_end, shard_scan = shard_block
+                shard_earlier = any(match.start() < shard_range.start()
+                                    for match in REVIEWED_HEAD_RANGE.finditer(
+                                        mask_inline_code_spans(shard_scan)))
+                shard_round_start = shard_range.start() if shard_earlier else 0
+                shard_window = _blank_declared_lists(
+                    mask_inline_code_spans(mask_closed_markdown_fences(shard_findings_body)))
+                require_zero_findings(
+                    shard_window[shard_round_start:shard_section_end],
+                    f"CodeRabbit App review comment {shard_findings_comment.get('id')} on shard PR #{number_for_shard}",
+                    pre_masked=True,
+                )
         if shard_declares_in_body:
             require_zero_findings(
                 r.get("body", ""),
