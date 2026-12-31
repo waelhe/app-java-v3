@@ -1996,6 +1996,12 @@ def has_actionable_findings(body):
     # file names from impersonating markers.
     badge_text = _blank_declared_lists(
         mask_inline_code_spans(mask_closed_markdown_fences(body)))
+    # Round 1 on #898 (ordinary comments): the badge/pre-merge STRUCTURE
+    # checks run on the comment-masked variant of the blanked basis —
+    # quoted examples inside ordinary HTML comments must not read as
+    # badges or pre-merge failures. The SPECIAL CodeRabbit markers above
+    # and below keep their comment-preserving basis (they ARE comments).
+    badge_scan = mask_closed_html_comments(badge_text)
 
     # Round 1 on #887 (structure anchoring): the markers are matched in the
     # structure the provider actually emits — an HTML comment
@@ -2021,14 +2027,14 @@ def has_actionable_findings(body):
 
     if re.search(
         r"""<img\b[^>]*\balt=["'](?:critical|major|minor|nitpick|trivial|additional comments)["']""",
-        badge_text,
+        badge_scan,
         re.I,
     ):
         return True
     if re.search(
         r"""!\[[^\]]*\]\([^)\s]*(?:critical|major|minor|nitpick|trivial)[^)\s]*\)"""
         r"""|<img\b[^>]*src=["'][^"']*(?:critical|major|minor|nitpick|trivial)""",
-        badge_text,
+        badge_scan,
     ):
         return True
 
@@ -2069,7 +2075,11 @@ def has_actionable_findings(body):
     # heading may be a Markdown heading or bold.
     if re.search(
         r"""(?is)(?:^|\n)[ \t]*(?:>[ \t]*)*(?:<details\b[^>]*>\s*(?:<summary\b[^>]*>\s*)?)?(?:#{2,5}|\*\*|<strong>)?[ \t]*(?:[^\n<]{0,40}?)[ \t]*(?:Outside diff range comments|Nitpick comments)(?:\)?[ \t]*[:=]?[ \t]*\(?[1-9]\d*\)?|\b(?:.{0,2000}?^[ \t]*(?:>[ \t]*)*(?:\*{1,2})?Actionable comments posted:[ \t]*[1-9]\d*[ \t]*(?:\*{1,2})?\r?$))""",
-        scan_text,
+        # Round 1 on #898 (listed names): the heading check runs on the
+        # declaration-blanked basis — a listed file named "src/Nitpick
+        # comments (2).java" must not read as a section heading. Blanking
+        # keeps headings (they are not inside declaration lists) intact.
+        badge_text,
     ):
         return True
 
@@ -2083,7 +2093,7 @@ def has_actionable_findings(body):
     # (pre-merge-checks-warning.svg), emitted only by pre-merge rows.
     if re.search(
         r"""(?im)^[ \t]*\*{0,2}[ \t]*Pre-merge checks:[ \t]*[1-9]\d*[ \t]+failed\b""",
-        scan_text,
+        badge_scan,
     ):
         return True
     # Round 1 on #888 + #891 (badge structure): the warning badge is matched
@@ -2095,7 +2105,7 @@ def has_actionable_findings(body):
     if re.search(
         r"""!\[[^\]]*\]\([^)\s]*pre-merge-checks-warning\.svg[^)]*\)"""
         r"""|<img\b[^>]*src=["'][^"']*pre-merge-checks-warning\.svg""",
-        badge_text,
+        badge_scan,
     ):
         return True
 
@@ -2128,15 +2138,19 @@ def has_actionable_findings_pre_masked(masked_body):
     # a visible "<!-- marker" here is a REAL marker.
     if any(f"<!-- {marker}" in body.lower() for marker in markers):
         return True
+    # Round 1 on #898: the STRUCTURE checks run on the comment-masked
+    # variant — ordinary-comment quoting must not read as badges; the
+    # SPECIAL markers above keep the comment-preserving basis.
+    structure_scan = mask_closed_html_comments(body)
     if re.search(
         r"""<img\b[^>]*\balt=["'](?:critical|major|minor|nitpick|trivial|additional comments)["']""",
-        body, re.I,
+        structure_scan, re.I,
     ):
         return True
     if re.search(
         r"""!\[[^\]]*\]\([^)\s]*(?:critical|major|minor|nitpick|trivial)[^)\s]*\)"""
         r"""|<img\b[^>]*src=["'][^"']*(?:critical|major|minor|nitpick|trivial)""",
-        body,
+        structure_scan,
     ):
         return True
     # Round 1 on #896 (ordinary-comment masking): the count/heading checks
@@ -2174,13 +2188,13 @@ def has_actionable_findings_pre_masked(masked_body):
         return True
     if re.search(
         r"""(?im)^[ \t]*\*{0,2}[ \t]*Pre-merge checks:[ \t]*[1-9]\d*[ \t]+failed\b""",
-        body,
+        structure_scan,
     ):
         return True
     if re.search(
         r"""!\[[^\]]*\]\([^)\s]*pre-merge-checks-warning\.svg[^)]*\)"""
         r"""|<img\b[^>]*src=["'][^"']*pre-merge-checks-warning\.svg""",
-        body,
+        structure_scan,
     ):
         return True
     return False
@@ -2969,6 +2983,35 @@ def declaring_bot_comment(client, comments, reviews, sha, login, head_pushed_at=
     return comment, selected
 
 
+def current_app_comment_for_findings(client, comments, sha, login):
+    """Find the CURRENT CodeRabbit App issue comment bound to this head, for FINDINGS.
+
+    Separated from declaring_bot_comment's declaration-eligibility rules
+    (round 1 on #898): a comment posted AFTER the newest review is exactly
+    the live comment a new finding would land in — the declaration path
+    rejects it as unbound to a review round, but the findings scan must
+    still see it. Identity rules stay: authored by the bot, published
+    through the official CodeRabbit App, carrying the auto-generated
+    marker, and containing a review-range block bound to this exact head.
+    Returns the comment dict or None.
+    """
+    marker = "coderabbit-ai-generated"
+    newest = None
+    for item in comments:
+        if (item.get("user") or {}).get("login") != login:
+            continue
+        if not (item.get("performed_via_github_app") or {}).get("slug") == "coderabbitai":
+            continue
+        body = item.get("body") or ""
+        if marker not in body:
+            continue
+        block = head_bound_block(body, sha)
+        if block is None:
+            continue
+        newest = item  # comments arrive chronologically; keep the last match
+    return newest
+
+
 def exact_review(reviews, review_id, sha, login, states):
     found = [item for item in reviews if item.get("id") == review_id]
     need(len(found) == 1, f"review {review_id} not found exactly once")
@@ -3187,34 +3230,62 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
                 review.get("body", ""),
                 f"CodeRabbit direct review {review.get('id')} on head {head_sha[:10]}",
             )
-        if review is None:
-            # Provider drift fallback (measured 2026-12-12 on #867/#860, see
-            # declaring_bot_comment): the newest provider shape posts the
-            # substantive declaration as a CodeRabbit App issue comment and
-            # an empty-bodied APPROVED review object. The verdict gate above
-            # already ran (GOOD_STATES enforced from the review objects);
-            # the comment only supplies the declaration. Its lower time bound
-            # comes from GitHub's server-recorded activity for this exact
-            # branch ref + head SHA, never from mutable commit timestamps.
-            expected_start_sha = expected_review_range_start(
-                client, candidate_reviews, head_sha, BOT,
-                candidate_merge_base, candidate_head_repo)
-            candidate_head_pushed_at = _head_pushed_at(client, head_sha, candidate)
-            comment, declaration = declaring_bot_comment(
-                client, client.issue_comments(number), candidate_reviews, head_sha, BOT,
-                head_pushed_at=candidate_head_pushed_at,
-                expected_range_start_sha=expected_start_sha,
-                with_skipped=True)
-            if comment is not None:
-                review, declaration_source = comment, "CodeRabbit app comment"
-                selected, skipped = declaration
-                app_declaration = {
-                    "head_pushed_at": candidate_head_pushed_at,
-                    "expected_range_start_sha": expected_start_sha,
-                    "comment_id": review.get("id"),
-                    "selected": selected,
-                    "skipped": sorted(skipped),
-                }
+        # Round 1 on #898 (findings/coverage separation): the CURRENT App
+        # comment is looked up and scanned whether or not the coverage
+        # declaration came from the review body — a valid review-body
+        # declaration must not hide a real marker published in the App
+        # comment for this head. declaring_bot_comment's own identity,
+        # head, and round rules exclude stale comments; a comment failing
+        # those rules (None) is not evidence of anything.
+        expected_start_sha = expected_review_range_start(
+            client, candidate_reviews, head_sha, BOT,
+            candidate_merge_base, candidate_head_repo)
+        candidate_head_pushed_at = _head_pushed_at(client, head_sha, candidate)
+        comment, comment_declaration = declaring_bot_comment(
+            client, client.issue_comments(number), candidate_reviews, head_sha, BOT,
+            head_pushed_at=candidate_head_pushed_at,
+            expected_range_start_sha=expected_start_sha,
+            with_skipped=True)
+        if comment is not None:
+            if declaration is None:
+                declaration = comment_declaration
+            review, declaration_source = comment, "CodeRabbit app comment"
+            selected, skipped = declaration
+            app_declaration = {
+                "head_pushed_at": candidate_head_pushed_at,
+                "expected_range_start_sha": expected_start_sha,
+                "comment_id": review.get("id"),
+                "selected": selected,
+                "skipped": sorted(skipped),
+            }
+        # Round 1 on #898 (findings/coverage separation): the CURRENT App
+        # comment for this head is scanned for findings through the
+        # lightweight lookup — its identity/head rules exclude stale
+        # comments, and it is NOT bound to declaring_bot_comment's
+        # review-round ordering (a comment posted after the newest review
+        # is the live one a new finding would land in).
+        findings_comment = current_app_comment_for_findings(
+            client, client.issue_comments(number), head_sha, BOT)
+        if findings_comment is not None:
+            findings_body = findings_comment.get("body") or ""
+            block = head_bound_block(findings_body, head_sha)
+            if block is not None:
+                selected_range, section_end, scan_text = block
+                earlier = any(match.start() < selected_range.start()
+                              for match in REVIEWED_HEAD_RANGE.finditer(
+                                  mask_inline_code_spans(scan_text)))
+                round_start = selected_range.start() if earlier else 0
+                window_basis = _blank_declared_lists(
+                    mask_inline_code_spans(mask_closed_markdown_fences(findings_body)))
+                require_zero_findings(
+                    window_basis[round_start:section_end],
+                    f"CodeRabbit App review comment {findings_comment.get('id')}",
+                    pre_masked=True,
+                )
+        # No review-body declaration AND no App-comment declaration:
+        # coverage evidence is missing; the verdict gate above already ran
+        # (GOOD_STATES enforced from the review objects). The need() below
+        # fails closed on that case.
         if declaration is not None:
             selected, skipped = declaration
         else:
@@ -3332,7 +3403,25 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
         shard_merge_base = client.merge_base(base_sha, shard_head, shard_head_repo)
 
         shard_app_declaration = None
-        if declares_processed_files(r.get("body", "")):
+        # Round 1 on #898 (findings/coverage separation): the shard's App
+        # comment is looked up and scanned whether the declaration came
+        # from the review body or the comment — same identity/head/round
+        # rules as the candidate path; a stale comment never qualifies.
+        shard_declares_in_body = declares_processed_files(r.get("body", ""))
+        expected_start_sha = expected_review_range_start(
+            client, reviews, shard_head, BOT, shard_merge_base, shard_head_repo)
+        shard_head_pushed_at = _head_pushed_at(client, shard_head, pull)
+        shard_comment, shard_comment_declaration = declaring_bot_comment(
+            client,
+            client.issue_comments(number_for_shard),
+            reviews,
+            shard_head,
+            BOT,
+            head_pushed_at=shard_head_pushed_at,
+            expected_range_start_sha=expected_start_sha,
+            with_skipped=True,
+        )
+        if shard_declares_in_body:
             require_zero_findings(
                 r.get("body", ""),
                 f"CodeRabbit direct review {r.get('id')} on shard PR #{number_for_shard}",
@@ -3340,26 +3429,10 @@ def run(repo, number, manifest_path, alternative_config, trusted_base_sha, token
             selected_files, skipped_files = processed_files(
                 r.get("body", ""), with_skipped=True)
         else:
-            # CodeRabbit may publish the declaration in its authenticated App
-            # issue comment and leave the formal review body empty. Bind that
-            # comment to this shard head, its GitHub push activity, and the
-            # review-range baseline exactly as on the candidate PR.
-            expected_start_sha = expected_review_range_start(
-                client, reviews, shard_head, BOT, shard_merge_base, shard_head_repo)
-            shard_head_pushed_at = _head_pushed_at(client, shard_head, pull)
-            comment, declaration = declaring_bot_comment(
-                client,
-                client.issue_comments(number_for_shard),
-                reviews,
-                shard_head,
-                BOT,
-                head_pushed_at=shard_head_pushed_at,
-                expected_range_start_sha=expected_start_sha,
-                with_skipped=True,
-            )
-            need(comment is not None,
+            need(shard_comment is not None,
                  f"shard PR #{number_for_shard} review has no verified processed-file declaration")
-            selected_files, skipped_files = declaration
+            selected_files, skipped_files = shard_comment_declaration
+            comment = shard_comment
             shard_app_declaration = {
                 "head_pushed_at": shard_head_pushed_at,
                 "expected_range_start_sha": expected_start_sha,

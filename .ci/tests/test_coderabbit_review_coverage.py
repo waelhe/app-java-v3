@@ -4237,6 +4237,47 @@ class RunPathTests(ManifestTests):
             comments=comments,
         )
 
+    def test_review_body_declaration_does_not_hide_app_comment_findings(self):
+        # Round 1 on #898 (findings/coverage separation): a valid review-BODY
+        # declaration must not hide a real marker published in the CURRENT
+        # App comment for the same head — the App comment is looked up and
+        # scanned on every run, not only as a declaration fallback. The
+        # candidate's own review body fully declares the changed files, so
+        # coverage comes from the body; the App comment adds a real marker.
+        client = self._partial_direct_candidate_with_shard(
+            ["src/B.java"], app_comment=True)
+        # Make the candidate's own review-body declaration cover ALL changed
+        # paths, so the body (not the comment) is the coverage source.
+        changed_two = ["src/A.java", "src/B.java"]
+        client._reviews[50][0]["body"] = (
+            "<details><summary>Files selected for processing: 2</summary>\n"
+            "<dl><dd>\n* " + BT2 + "src/A.java" + BT2 + "\n"
+            "* " + BT2 + "src/B.java" + BT2 + "\n</dd></dl></details>")
+        # Rewrite the App comment: same head-bound range and file list
+        # (so it qualifies as the current comment) plus a REAL marker.
+        app_body = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                    "Reviewing files that changed from the base of the PR and between "
+                    + self.trusted_base + " and head-A.\n\n"
+                    "<!-- severity:major -->\n"
+                    "A major finding in the App comment.\n\n"
+                    "<details><summary>Files selected for processing: 2</summary>\n"
+                    "<dl><dd>\n* " + BT2 + "src/A.java" + BT2 + "\n"
+                    "* " + BT2 + "src/B.java" + BT2 + "\n</dd></dl></details>")
+        comment = client._comments[50][0] if 50 in client._comments else None
+        # The helper posts the shard's declaration comment on PR 51; the
+        # candidate comment is what the gate reads — install one for PR 50.
+        client._comments.setdefault(50, []).append({
+            "id": 810,
+            "node_id": "IC_candidate_app",
+            "user": {"login": gate.BOT},
+            "performed_via_github_app": {"slug": "coderabbitai"},
+            "body": app_body,
+            "created_at": "2026-12-12T11:30:00Z",
+            "updated_at": "2026-12-12T11:30:00Z",
+        })
+        with self.assertRaisesRegex(gate.GateError, "zero-findings"):
+            self.run_gate(client)
+
     def test_partial_direct_coverage_combines_with_non_overlapping_shard_app_declaration(self):
         client = self._partial_direct_candidate_with_shard(
             ["src/B.java"], app_comment=True)
@@ -4631,7 +4672,7 @@ class RunPathTests(ManifestTests):
             [("issue_comments", 50), ("issue_comments", 50),
              ("issue_comments", 50), ("issue_comments", 50),
              ("issue_comments", 50), ("issue_comments", 50),
-             ("issue_comments", 50)],
+             ("issue_comments", 50), ("issue_comments", 50)],
         )
 
         disappearing_client = self.client(**common)
@@ -5314,7 +5355,7 @@ class RunPathTests(ManifestTests):
         client.issue_comments = comments_changed_after_first_read
         with self.assertRaisesRegex(gate.GateError, "declared 2 files but listed 1"):
             self.run_gate(client)
-        self.assertEqual(comment_reads, 2)
+        self.assertEqual(comment_reads, 3)
 
     def test_app_declaration_is_rechecked_after_final_review_history(self):
         small = ["src/A.java"]
@@ -5351,7 +5392,7 @@ class RunPathTests(ManifestTests):
         def comments_edited_after_final_review(number):
             nonlocal comment_reads
             comment_reads += 1
-            if comment_reads < 3:
+            if comment_reads < 4:
                 return original_comments(number)
             client.calls.append(("issue_comments", number))
             changed = dict(
@@ -5370,7 +5411,7 @@ class RunPathTests(ManifestTests):
                 gate.GateError,
                 "CodeRabbit App declaration changed after final review-history read"):
             self.run_gate(client)
-        self.assertEqual(comment_reads, 3)
+        self.assertEqual(comment_reads, 4)
         calls = client.calls
         final_review_index = max(
             i for i, call in enumerate(calls) if call == ("reviews", 50))
@@ -5436,7 +5477,7 @@ class RunPathTests(ManifestTests):
 
         def review_blocker_after_final_app_read(number):
             result = original_reviews(number)
-            if number == 50 and comment_reads >= 5:
+            if number == 50 and comment_reads >= 6:
                 return result + [blocker]
             return result
 
@@ -5448,7 +5489,7 @@ class RunPathTests(ManifestTests):
                 "latest CodeRabbit review changed during the final App declaration read"):
             self.run_gate(client)
 
-        self.assertGreaterEqual(comment_reads, 5)
+        self.assertGreaterEqual(comment_reads, 6)
 
     def test_app_comment_requires_consistent_rest_graphql_snapshot(self):
         """A REST body and GraphQL editor metadata must describe one version.
